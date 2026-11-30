@@ -6,6 +6,7 @@ the condition is checked first and the task only suspends when it must.
 
 from ._coro import suspend_into
 from .executor import current_executor, _cont_slot
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .task import Status, rec_at, WAKE_CANCEL
 
 
@@ -64,12 +65,12 @@ def sleep_until(deadline_ns: Int) -> SleepUntil:
 
 @always_inline
 def sleep_ns(ns: Int) -> SleepUntil:
-    return SleepUntil(current_executor()[].now() + ns)
+    return SleepUntil(deadline_after(current_executor()[].now(), ns))
 
 
 @always_inline
 def sleep_ms(ms: Int) -> SleepUntil:
-    return sleep_ns(ms * 1_000_000)
+    return sleep_ns(ms_to_ns(ms))
 
 
 @always_inline

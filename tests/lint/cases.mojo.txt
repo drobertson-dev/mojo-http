@@ -135,3 +135,319 @@ def silenced(text: StringSpan) -> Int:
     var owned = String(text)
     var p = Int(owned.unsafe_ptr())  # lint: ok
     return read_at(p)
+
+
+# ------------------------------- an owner the `var` line does not build
+
+
+def make(n: Int) -> List[UInt8]:
+    return List[UInt8](length=n, fill=7)
+
+
+def header_of(req: Request) -> StringSpan:
+    return req.header("host")
+
+
+struct Record:
+    var data: List[UInt8]
+
+    def take(self) -> List[UInt8]:
+        return self.data.copy()
+
+    def text(self) -> String:
+        return String("a")
+
+
+struct Other:
+    def text(self) -> StringSpan:
+        return "a"
+
+    def peek(self) -> Span[UInt8, _]:
+        return Span(self.data)
+
+
+def from_a_function(n: Int) -> Int:
+    var bytes = make(n)
+    return strnlen(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def from_a_function_kept_alive(n: Int) -> Int:
+    var bytes = make(n)
+    var got = strnlen(Int(bytes.unsafe_ptr()), len(bytes))
+    _ = bytes^
+    return got
+
+
+def from_a_method(rec: Record) -> Int:
+    var bytes = rec.take()
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def a_view_from_a_function(req: Request) -> Int:
+    var host = header_of(req)
+    return read_n(Int(host.unsafe_ptr()), host.byte_length())
+
+
+def a_view_from_a_method(other: Other) -> Int:
+    var bytes = other.peek()
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))
+
+
+def a_name_two_defs_disagree_on(rec: Record) -> Int:
+    var text = rec.text()
+    return read_n(Int(text.unsafe_ptr()), text.byte_length())
+
+
+def from_a_function_nobody_showed(n: Int) -> Int:
+    var bytes = made_elsewhere(n)
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))
+
+
+def of_a_declared_type(n: Int) -> Int:
+    var bytes: List[UInt8] = made_elsewhere(n)
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def moved_in(n: Int) -> Int:
+    var first = make(n)
+    var bytes = first^
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def awaited(n: Int) -> Int:
+    var bytes = __await make(n)
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def one_of_two(ip: List[UInt8], n: Int) -> Int:
+    var bytes = ip.copy() if len(ip) > 0 else make(n)
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def lowered(text: StringSpan) -> Int:
+    var owned = String(text).lower()
+    return read_n(Int(owned.unsafe_ptr()), owned.byte_length())  # want: last-use-address
+
+
+def a_parameter_taken(var bytes: List[UInt8]) -> Int:
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def a_parameter_taken_in_a_long_signature(
+    n: Int,
+    owned bytes: List[UInt8],
+) -> Int:
+    return read_n(Int(bytes.unsafe_ptr()), n)  # want: last-use-address
+
+
+def a_parameter_lent(bytes: List[UInt8], var n: Int) -> Int:
+    return read_n(Int(bytes.unsafe_ptr()), n)
+
+
+def a_view_taken(var bytes: Span[UInt8, _]) -> Int:
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))
+
+
+# ------------------------------------ members, views, pointers, helpers
+
+
+def a_member(n: Int) -> Int:
+    var rec = Record(n)
+    return read_n(Int(rec.data.unsafe_ptr()), n)  # want: last-use-address
+
+
+def a_member_of_what_is_lent(rec: Record, n: Int) -> Int:
+    return read_n(Int(rec.data.unsafe_ptr()), n)
+
+
+def a_member_through_a_pointer(addr: Int, n: Int) -> Int:
+    var rec = RecordPtr(unsafe_from_address=addr)
+    return read_n(Int(rec[].data.unsafe_ptr()), n)
+
+
+def a_temporary(n: Int) -> Int:
+    return read_n(Int(make(n).unsafe_ptr()), n)  # want: last-use-address
+
+
+def a_temporary_view(req: Request) -> Int:
+    return read_n(Int(req.chunk_bytes().unsafe_ptr()), 1) + read_n(Int(header_of(req).unsafe_ptr()), 1)
+
+
+def a_span_of_an_owner(n: Int) -> Int:
+    var bytes = make(n)
+    var view = Span(bytes)
+    return read_n(Int(view.unsafe_ptr()), len(view))  # want: last-use-address
+
+
+def a_span_of_an_owner_kept_alive(n: Int) -> Int:
+    var bytes = make(n)
+    var view = Span[UInt8, _](bytes)
+    var got = read_n(Int(view.unsafe_ptr()), len(view))
+    _ = bytes^
+    return got
+
+
+def the_bytes_of_an_owner(text: StringSpan) -> Int:
+    var owned = String(text)
+    var view = owned.as_bytes()
+    return read_n(Int(view.unsafe_ptr()), len(view))  # want: last-use-address
+
+
+def a_slice_of_an_owner(n: Int) -> Int:
+    var bytes = make(n)
+    var view = bytes[1:]
+    return read_n(Int(view.unsafe_ptr()), len(view))  # want: last-use-address
+
+
+def a_span_of_what_is_lent(bytes: List[UInt8]) -> Int:
+    var view = Span(bytes)
+    return read_n(Int(view.unsafe_ptr()), len(view))
+
+
+def a_reference_into_an_owner(n: Int) -> Int:
+    var all = [make(n)]
+    ref bytes = all[0]
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))  # want: last-use-address
+
+
+def a_reference_into_what_is_lent(self_buffers: Buffers, i: Int) -> Int:
+    ref bytes = self_buffers.all[i]
+    return read_n(Int(bytes.unsafe_ptr()), len(bytes))
+
+
+def a_typed_pointer(n: Int) -> Int:
+    var bytes = make(n)
+    return memchr(bytes.unsafe_ptr(), 255, len(bytes))
+
+
+def a_typed_pointer_kept(n: Int) -> Int:
+    var bytes = make(n)
+    var p = bytes.unsafe_ptr()
+    return memchr(p, 255, n)
+
+
+def a_typed_pointer_made_an_int(n: Int) -> Int:
+    var bytes = make(n)
+    var p = bytes.unsafe_ptr()
+    return read_n(Int(p), n)  # want: last-use-address
+
+
+def addr(b: List[UInt8]) -> Int:
+    return Int(b.unsafe_ptr())
+
+
+def through_a_helper(n: Int) -> Int:
+    var bytes = make(n)
+    var other = make(n)
+    var got = ct_equal(addr(other), addr(bytes), n)  # want: last-use-address
+    _ = other^
+    return got
+
+
+def through_a_helper_kept_alive(n: Int) -> Int:
+    var bytes = make(n)
+    var got = read_n(addr(bytes), n)
+    _ = bytes^
+    return got
+
+
+# ------------------------------------------- statements, and what follows
+
+
+def length_on_the_next_line(n: Int) -> Int:
+    var bytes = make(n)
+    return read_n(
+        Int(bytes.unsafe_ptr()),  # want: last-use-address
+        len(bytes),
+    )
+
+
+def mentioned_after_a_call_of_several_lines(n: Int) -> Int:
+    var bytes = make(n)
+    return (
+        read_n(
+            Int(bytes.unsafe_ptr()),
+            n,
+        )
+        + len(bytes)
+    )
+
+
+def its_own_address_and_then_itself(fd: Int) -> Bool:
+    var length = c_uint(16)
+    return (
+        getpeername(
+            fd,
+            Int(Pointer(to=length)),
+        )
+        == 0
+        and length == 16
+    )
+
+
+def a_hash_in_a_string(n: Int) -> Int:
+    var bytes = make(n)
+    return read_n(Int(bytes.unsafe_ptr()), note("#"), len(bytes))  # want: last-use-address
+
+
+def returned_from_a_branch(n: Int, first: Bool) -> Int:
+    var bytes = make(n)
+    if first:
+        return read_n(Int(bytes.unsafe_ptr()), n)  # want: last-use-address
+    return len(bytes)
+
+
+def mentioned_in_the_other_branch(n: Int, first: Bool) -> Int:
+    var bytes = make(n)
+    var got = 0
+    if first:
+        got = read_n(Int(bytes.unsafe_ptr()), n)  # want: last-use-address
+    elif n > 4:
+        got = len(bytes)
+    else:
+        got = len(bytes) + 1
+    return got
+
+
+def mentioned_after_the_branches(n: Int, first: Bool) -> Int:
+    var bytes = make(n)
+    var got = 0
+    if first:
+        got = read_n(Int(bytes.unsafe_ptr()), n)
+    else:
+        got = 1
+    return got + len(bytes)
+
+
+def in_a_loop(n: Int) -> Int:
+    var bytes = make(n)
+    var got = 0
+    for i in range(3):
+        got += read_n(Int(bytes.unsafe_ptr()), n) + i
+    return got
+
+
+def declared_in_the_loop(n: Int) -> Int:
+    var got = 0
+    for i in range(3):
+        var bytes = make(n)
+        got += read_n(Int(bytes.unsafe_ptr()), n) + i  # want: last-use-address
+    return got
+
+
+def in_a_loop_and_out_of_the_function(n: Int) -> Int:
+    var bytes = make(n)
+    var i = 0
+    while i < 3:
+        i += len(bytes)
+        if i == 1:
+            return read_n(Int(bytes.unsafe_ptr()), n)  # want: last-use-address
+    return i
+
+
+def kept_in_a_loop(n: Int) -> Int:
+    var bytes = make(n)
+    var p = 0
+    for i in range(3):
+        p = Int(bytes.unsafe_ptr()) + i  # want: last-use-address
+    return read_at(p)

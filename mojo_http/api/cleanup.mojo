@@ -34,6 +34,7 @@ from mojo_http.runtime.ops import cancel_requested
 from .json import quote, span
 
 from .multipart import _close_spool, _shed_spool
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .api import (
     _DependencyValue,
     _Depending,
@@ -612,7 +613,7 @@ def _phase_begin(rec: Int):
     var r = _record(rec)
     var live = app_work_track(r[].worker)
     var now = current_executor()[].now()
-    r[].deadline = now + r[].timeout_ms * 1_000_000 if r[].timeout_ms > 0 else 0
+    r[].deadline = deadline_after(now, ms_to_ns(r[].timeout_ms)) if r[].timeout_ms > 0 else 0
     var grace = worker_drain_deadline(r[].worker)
     if grace > 0 and (r[].deadline == 0 or grace < r[].deadline):
         r[].deadline = grace

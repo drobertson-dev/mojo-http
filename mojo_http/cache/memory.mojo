@@ -30,7 +30,7 @@ from std.ffi import c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 
-from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
 
 comptime _SHARDS = 64
 comptime _LOOKS = 8
@@ -184,7 +184,7 @@ struct MemoryCache(ImplicitlyCopyable):
         """Hold a copy of `value` under `key` for `ttl_ms`."""
         var s = self._shard(key)
         var now = monotonic_ns()
-        var entry = _Entry(String(key), List[UInt8](value), now + ttl_ms * 1_000_000, 0)
+        var entry = _Entry(String(key), List[UInt8](value), deadline_after(now, ms_to_ns(ttl_ms)), 0)
         var k = String(key)
         var cap = _StorePtr(unsafe_from_address=self._store)[].per_shard
         _lock(s)

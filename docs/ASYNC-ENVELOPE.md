@@ -40,28 +40,49 @@ address's life is:
 
 Keep the value alive past the read (`_ = x^` after the statement). An
 address with an origin is not affected: `f(x.unsafe_ptr(), n)`, an
-`external_call` given `x.unsafe_ptr()`, and `Span(x)` keep `x` alive
-through the call; only the conversion to `Int` loses it. Nor is the
-address of a view (`req.header(...)`, a `Span` into a buffer), which
-points at what somebody else keeps. Probe p31 shows the wrong read on both
-compilers.
+`external_call` given `x.unsafe_ptr()`, a typed pointer kept in a name
+(`var p = x.unsafe_ptr()`) for as long as the name is used, and `Span(x)`
+keep `x` alive through the call; only the conversion to `Int` loses it,
+and it loses it for the view and the pointer as well (`Int(p)`,
+`Int(view.unsafe_ptr())` at their last mention, with `x` not mentioned
+after). Nor is the address of a view of what somebody else keeps affected
+(`req.header(...)`, a `Span` into a buffer). Probe p31 shows the wrong
+read on both compilers.
 
 The lint reports it (`tools/lint.mojo`, rule `last-use-address`; `pixi run
 lint PATH...` in a checkout, `mojo-http-lint PATH...` from the conda
 package). It reads lines and indentation, not types, so it judges by name;
-a line that is right as it stands is silenced with `# lint: ok`. What it
-cannot see: inside a statement it reports only a local that its `var`
-line, or a later plain assignment, shows to be an owner (`String(...)`,
-`List[...](...)`, a list literal, a `.copy()`, any `Type(...)` that is not
-a view or a pointer), so an owner that came from a function or a method
-(`var x = make(n)`, `String(...).lower()`) or as an `owned` or `var`
-parameter is not reported there; and a statement is one line to it, so a
-mention on a call's continuation line counts as a later one. A local
-mentioned again in the same statement after the call has closed
+a statement that is right as it stands is silenced with `# lint: ok`.
+Inside a statement it reports only a local it can see is an owner:
+
+- one that its `var` line, or a later plain assignment, builds
+  (`String(...)`, `List[...](...)`, a list literal, a `.copy()`, any
+  `Type(...)` that is not a view or a pointer) or declares of such a type;
+- one that a function or a method returned (`var x = make(n)`), when every
+  `def` of that name in the files it was given returns such a type (the
+  same file's `def`s first);
+- one another owner was moved into, and a parameter taken `var` or
+  `owned`;
+- and with those, the address of a member of an owner, of a view of one
+  (`Span(x)`, `x.as_bytes()`, a slice, a `ref` into it), of a typed pointer
+  to one turned into an `Int`, of an owner given to a function that only
+  returns its address (`read(addr(x), n)`), and of a temporary
+  (`Int(make(n).unsafe_ptr())`).
+
+A local mentioned again in the same statement after the call has closed
 (`read(Int(x.unsafe_ptr()), n) + len(x)`) lives through the call and is
-not reported. The lint once had ten rules, E1 to E10: the other nine
-reported faults in the list below, and went when the compiler was
-repaired.
+not reported, nor is one declared before a loop and used in it; a mention
+after a `return`, or in another branch of the `if`, is not a later one.
+
+What it cannot see: an owner from a function whose `def` it was not given
+(the library's, when an application's sources are linted alone; the
+standard library's, but for `.lower()`, `.upper()` and `.replace(...)`),
+from a name that one `def` returns as an owner and another as a view, from
+an operator (`a + b`), a tuple or a `for`; an address that went through a
+function that does more than return it, or that a method gives as an `Int`
+(`buf.ptr()` at the last mention of `buf`). The lint once had ten rules,
+E1 to E10: the other nine reported faults in the list below, and went when
+the compiler was repaired.
 
 ## The record
 

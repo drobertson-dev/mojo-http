@@ -21,6 +21,8 @@ each write timeout for each response held, or all that is queued of it.
 Nothing here reads a clock: the caller says what time it is.
 """
 
+from mojo_http.platform.clock import deadline_after
+
 comptime STALL_PROGRESS = 16384
 """What is owed for a stopped response in each write timeout: a default
 frame's worth."""
@@ -48,7 +50,7 @@ struct StreamStall(ImplicitlyCopyable, Movable):
         """Its own window stops it, with body queued."""
         self.waiting = -1
         if self.until < 0:
-            self.until = now + timeout
+            self.until = deadline_after(now, timeout)
             self.sent = 0
 
     @always_inline
@@ -101,7 +103,7 @@ struct ConnStall(ImplicitlyCopyable, Movable):
         """A response waits for the connection's window."""
         if self.until < 0:
             self.since = now
-            self.until = now + timeout
+            self.until = deadline_after(now, timeout)
             self.sent = 0
 
     @always_inline
@@ -134,7 +136,7 @@ struct ConnStall(ImplicitlyCopyable, Movable):
         var shed = max(judged - self.sent // STALL_PROGRESS, 0)
         if waiting - shed > 0:
             self.since = now
-            self.until = now + timeout
+            self.until = deadline_after(now, timeout)
             self.sent = 0
         else:
             self.until = -1

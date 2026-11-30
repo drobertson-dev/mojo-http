@@ -119,14 +119,15 @@ def test_dfa_state_already_cached_is_not_charged_again() raises:
 
 
 def test_a_search_goes_back_to_the_dfa_when_its_states_settle() raises:
-    """`x{1,2000}y` looked for anywhere in 40,000 `x`s. An unanchored search
-    has one more copy of `x` alive at each character for 2000 characters,
-    which fills the DFA's cache many times over, and from then on the same
-    2000 at every character, which is one DFA state. The NFA does the
-    stretches between the tries at the DFA, and the DFA the rest: under two
-    million threads' steps, where finishing the text on the NFA once the
-    cache had filled was 76 million."""
-    var rx = compile_regex("x{1,2000}y")
+    """`(?:xx){1,1000}y` looked for anywhere in 40,000 `x`s. An unanchored
+    search has one more of the 2000 `x` alive at each character for 2000
+    characters, which fills the DFA's cache many times over, and from then
+    on the same 2000 at every character, which is one DFA state. The NFA
+    does the stretches between the tries at the DFA, and the DFA the rest:
+    under two million threads' steps, where finishing the text on the NFA
+    once the cache had filled was 76 million. (The operand is two states:
+    a repetition of one set keeps one thread, and never fills the cache.)"""
+    var rx = compile_regex("(?:xx){1,1000}y")
     assert_true(rx.ok)
     var cps = _codepoints("x" * 40000)
     var held = 0
@@ -146,6 +147,12 @@ def test_a_search_goes_back_to_the_dfa_when_its_states_settle() raises:
     assert_true(rx.search_with("x" * 6000 + "y", True))
     assert_false(rx.search_with("y" + "x" * 6000, True))
     assert_false(rx.search_with("y" + "x" * 6000, False))
+    assert_false(rx.search_with("zx" + "y" * 6000, True))
+    var one = compile_regex("x{1,2000}y")
+    assert_true(one.search_with("x" * 40000 + "y", True))
+    assert_true(one.search_with("x" * 6000 + "y", False))
+    assert_false(one.search_with("y" + "x" * 6000, True))
+    assert_false(one.search_with("y" + "x" * 6000, False))
     var at_end = compile_regex("x{1,2000}$")
     assert_true(at_end.search_with("x" * 40000, True))
     assert_false(at_end.search_with("x" * 40000 + "y", True))
@@ -160,6 +167,8 @@ def test_both_engines_agree_where_the_dfa_is_left_and_taken_up_again() raises:
     var patterns: List[String] = [
         "[ab]{1,1500}y",
         "[ab]{1,1300}c",
+        "(?:[ab][ab]){1,750}y",
+        "(?:[ab]b?){1,1300}c",
         "a.{1400}b",
         "(?:ab|a){1,1200}$",
         "[a-c]{2,1600}d[a-c]{0,3}$",
@@ -197,7 +206,7 @@ def test_both_engines_agree_where_the_dfa_is_left_and_taken_up_again() raises:
             assert_true(held <= _DFA_HELD, String(patterns[p], ": ", held))
             if walked > 0:
                 left_the_dfa += 1
-    assert_true(left_the_dfa >= 6, String("searches that left the DFA for a while: ", left_the_dfa, " of 24"))
+    assert_true(left_the_dfa >= 8, String("searches that left the DFA for a while: ", left_the_dfa, " of 32"))
 
 
 def _changed_over(pattern: String, text: String, expected: Bool, least: Int, mut matched_after: Int) raises:
@@ -239,10 +248,10 @@ def test_what_a_search_carries_when_it_changes_engine() raises:
     _changed_over("x{1200,}\\b", "x" * 3000, True, 2, after)
     # A line's start is after a newline and nowhere else: not where
     # either engine takes over. The second alternative is what fills the
-    # cache.
-    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b" + "a" * 3000, False, 2, after)
-    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b\n" + "a" * 3000, True, 2, after)
-    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b\n" + "a" * 3001, False, 2, after)
+    # cache (its operand is two states, so every count begun is a thread).
+    _changed_over("(?m)^a{1,3000}$|(?:aa){1,750}c", "b" + "a" * 3000, False, 2, after)
+    _changed_over("(?m)^a{1,3000}$|(?:aa){1,750}c", "b\n" + "a" * 3000, True, 2, after)
+    _changed_over("(?m)^a{1,3000}$|(?:aa){1,750}c", "b\n" + "a" * 3001, False, 2, after)
     # The position. A count that is exact: the one thread that can match
     # began at the text's start, and a character taken twice, or not at
     # all, at a change puts it one copy out.
@@ -269,6 +278,221 @@ def test_what_a_search_carries_when_it_changes_engine() raises:
     _changed_over("x{555,}\\b", text, False, 2, after)
     _changed_over("x{555,}\\b", text + "x" * 369, True, 2, after)
     assert_equal(after, 9, "searches that matched after they had left the DFA")
+
+
+def _every_thread(rx: Regex, text: String, mut dropped: Int) -> Bool:
+    """A search of `text` that keeps every thread: the simulation with
+    nothing dropped. `dropped` goes up by one if the text has a position
+    where two optional copies of one repetition of a set are alive
+    together, which is where the engine keeps one of them."""
+    var cps = _codepoints(text)
+    var n = len(cps)
+    var seen = List[Int](length=len(rx.kind), fill=-1)
+    var have = List[Int](length=rx.chains, fill=-1)
+    var cur = List[Int]()
+    var stack = List[Int]()
+    var seeds = List[Int]()
+    var prev = _B_EDGE
+    var twice = False
+    var found = False
+    for pos in range(n + 1):
+        var next = _B_EDGE if pos == n else rx._bits(cps[pos])
+        cur.clear()
+        for s in seeds:
+            if rx._close(s, pos + 1, seen, cur, stack, prev, next):
+                found = True
+                break
+        if not found and rx._close(rx.start, pos + 1, seen, cur, stack, prev, next):
+            found = True
+        if found or pos == n:
+            break
+        for s in cur:
+            var c = rx.chain[s]
+            if c >= 0:
+                if have[c] == pos:
+                    twice = True
+                have[c] = pos
+        seeds.clear()
+        for s in cur:
+            if _contains(rx.sets[rx.x[s]], cps[pos]):
+                seeds.append(rx.y[s])
+        prev = next
+    if twice:
+        dropped += 1
+    return found
+
+
+def _nfa_steps(rx: Regex, text: String) -> Int:
+    """The steps the NFA's threads take over `text`, on the NFA alone."""
+    var at = 0
+    var seeds = List[Int]()
+    var prev = _B_EDGE
+    var walked = 0
+    _ = rx._nfa_some(_codepoints(text), at, seeds, prev, -1, walked)
+    return walked
+
+
+def test_a_text_of_runs_costs_a_few_steps_a_character_whatever_the_bound() raises:
+    """`x{1,2000}$` looked for anywhere in runs of 2000 `x` with a `z`
+    between them. Every count begun at an earlier `x` of a run was a
+    thread: a thousand a character on average, the cache filled by each
+    run, and the whole text on the NFA at the bound a character (40
+    million steps for these 40,000 characters). The optional copies of a
+    repetition of one set now keep one thread among them: the NFA alone
+    takes four steps a character, and the DFA needs five transitions and
+    never fills."""
+    var rx = compile_regex("x{1,2000}$")
+    assert_true(rx.ok)
+    assert_equal(rx.chains, 1)
+    var text = ("x" * 2000 + "z") * 20
+    var chars = 20 * 2001
+    var steps = _nfa_steps(rx, text)
+    assert_true(steps <= 5 * chars, String("NFA threads' steps over ", chars, " characters of runs: ", steps))
+    var held = 0
+    var built = 0
+    var walked = 0
+    var tries = 0
+    assert_false(rx._dfa(_codepoints(text), held, built, walked, tries))
+    assert_equal(walked, 0, "the DFA's cache never filled")
+    assert_equal(tries, 1)
+    assert_true(built <= 8, String("DFA transitions computed: ", built))
+    assert_true(held <= 16, String("NFA states in the DFA's cache: ", held))
+    assert_true(rx.search(text + "x"))
+    assert_true(rx.search(text + "x" * 2000))
+    assert_true(rx.search(text + "x" * 5000))
+    # The same whatever the bound, the set, the least count of none, and
+    # with something to follow: steps by the character, not by the bound.
+    var patterns: List[String] = ["[a-z]{1,8000}@", "\\w{0,5000}!", "(?i)é{1,3000}\\b!", "x{1,2000}?y", ".{1,6000}\\d"]
+    var units: List[String] = ["a", "b", "É", "x", "q"]
+    for p in range(len(patterns)):
+        var other = compile_regex(patterns[p])
+        assert_true(other.ok, patterns[p])
+        assert_equal(other.chains, 1, patterns[p])
+        var runs = (units[p] * 3000 + " ") * 5
+        steps = _nfa_steps(other, runs)
+        assert_true(steps <= 6 * 5 * 3001, String(patterns[p], ": NFA threads' steps over 15,005 characters of runs: ", steps))
+        held = 0
+        built = 0
+        walked = 0
+        tries = 0
+        assert_false(other._dfa(_codepoints(runs), held, built, walked, tries), patterns[p])
+        assert_equal(walked, 0, patterns[p])
+        assert_true(built <= 12, String(patterns[p], ": DFA transitions computed: ", built))
+
+
+def _both(pattern: String, text: String, expected: Bool) raises:
+    var rx = compile_regex(pattern)
+    var what = String(pattern, " over ", text)
+    assert_true(rx.ok, what)
+    assert_equal(rx.search_with(text, False), expected, String("the NFA: ", what))
+    assert_equal(rx.search_with(text, True), expected, String("the DFA: ", what))
+
+
+def test_an_answer_a_dropped_thread_would_make_is_made_by_the_one_kept() raises:
+    """Where a repetition of one set is entered at a few places and not at
+    every character, its threads differ in what they can still take, and
+    the one kept is the one with the most copies after it: the longest
+    run the pattern takes is the last entry's, the shortest the first's,
+    and both are still answered. (Keeping the thread with the fewest
+    copies left would refuse the two longest of the first group below.)"""
+    # Entered after none, one or two of `[ab]`: one to seven `a`.
+    for k in range(10):
+        _both("^[ab]{0,2}a{1,5}y", "a" * k + "y", k >= 1 and k <= 7)
+        _both("^[ab]{0,2}?a{1,5}?y", "a" * k + "y", k >= 1 and k <= 7)
+        _both("^[ab]{0,2}a{1,5}y", "b" + "a" * k + "y", k >= 1 and k <= 6)
+        _both("^[ab]{0,2}a{1,5}y", "bb" + "a" * k + "y", k >= 1 and k <= 5)
+        # Two repetitions of one set side by side: two to seven.
+        _both("^a{1,3}a{1,4}y", "a" * k + "y", k >= 2 and k <= 7)
+        _both("^a{1,3}a{1,4}$", "a" * k, k >= 2 and k <= 7)
+        # The least count is not among the copies a thread is kept from.
+        _both("^a?a{3,6}y", "a" * k + "y", k >= 3 and k <= 7)
+        _both("(?:^|y)b?a{2,4}$", "yb" + "a" * k, k >= 2 and k <= 4)
+        # The thread kept leaves later than the one dropped could: what
+        # follows is found at the earlier place all the same.
+        _both("^a{0,2}a{1,6}(?:y|aab)$", "a" * k + "y", k >= 1 and k <= 8)
+        _both("^a{0,2}a{1,6}(?:y|aab)$", "a" * k + "b", k >= 3 and k <= 10)
+        _both("^a{0,2}[ab]{1,4}\\b ay", "a" * k + " ay", k >= 1 and k <= 6)
+    # Looked for anywhere: any run long enough has a count that fits.
+    _both("x{1,3}y", "xxxxy", True)
+    _both("x{1,3}y", "xxxxxxxx", False)
+    _both("zx{1,3}y", "zxxxxy", False)
+    _both("zx{1,3}y", "zxxxxyzxxxy", True)
+    _both("zx{0,3}?y", "zxxxxzy", True)
+    # Every text over `aby` of up to seven characters against a simulation
+    # that keeps every thread, for repetitions entered early and late.
+    var patterns: List[String] = [
+        "^[ab]{0,2}a{1,4}y", "^a?a{0,3}b", "(?:^|y)a{1,3}[ab]{0,3}$", "^b?[ab]{2,5}?y$", "a{1,4}b{0,3}a{1,3}$",
+        "^(?:a{0,3}y|[ab]{1,4})$", "^.{0,2}a{0,4}\\by", "(?:^|b)a?[^y]{1,5}y", "^(?:a{0,2}b?){1,3}$", "\\ba{0,3}a{1,2}b",
+    ]
+    var texts = List[String]()
+    var count = 1
+    for length in range(8):
+        for v in range(count):
+            var t = String()
+            var d = v
+            for _ in range(length):
+                t += "a" if d % 3 == 0 else ("b" if d % 3 == 1 else "y")
+                d //= 3
+            texts.append(t)
+        count *= 3
+    var dropped = 0
+    var matching = 0
+    for p in range(len(patterns)):
+        var rx = compile_regex(patterns[p])
+        assert_true(rx.ok and rx.chains >= 1, patterns[p])
+        for i in range(len(texts)):
+            var expected = _every_thread(rx, texts[i], dropped)
+            if expected:
+                matching += 1
+            assert_equal(rx.search_with(texts[i], False), expected, String("the NFA: ", patterns[p], " over ", texts[i]))
+            assert_equal(rx.search_with(texts[i], True), expected, String("the DFA: ", patterns[p], " over ", texts[i]))
+    assert_true(dropped >= 5000, String("searches in which a thread was dropped: ", dropped))
+    assert_true(matching >= 2000, String("searches that matched: ", matching))
+
+
+def test_only_the_optional_copies_of_one_set_keep_one_thread() raises:
+    """An operand of more than one state, the copies a match must count,
+    and a single optional copy are no chain: every one of their threads
+    is a different count, and they are answered as they were. A
+    repetition inside a repeated group is a chain for each copy of the
+    group."""
+    assert_equal(compile_regex("^(?:ab){1,50}$").chains, 0)
+    assert_equal(compile_regex("^(?:a|aa){1,50}$").chains, 0)
+    assert_equal(compile_regex("a{50}b").chains, 0)
+    assert_equal(compile_regex("a{50,}b").chains, 0)
+    assert_equal(compile_regex("a{49,50}b").chains, 0)
+    assert_equal(compile_regex("a{48,50}b").chains, 1)
+    assert_equal(compile_regex("(?:a{1,3}b){1,4}c").chains, 4)
+    assert_equal(compile_regex("a{1,3}{1,4}c").chains, 4)
+    assert_equal(compile_regex("a{0,3}|[bc]{2,9}|\\d{0,1}").chains, 2)
+    for k in range(12):
+        # Several states: two to four of `ab`, and nothing else.
+        _both("^(?:ab){2,4}$", "ab" * k, k >= 2 and k <= 4)
+        _both("^x?(?:ab){2,4}$", "ab" * k + "a", False)
+        _both("(?:a|aa){2,3}b", "a" * k + "b", k >= 2)
+        _both("^(?:a|aa){2,3}b", "a" * k + "b", k >= 2 and k <= 6)
+        # A count a match must reach.
+        _both("^a{5}b", "a" * k + "b", k == 5)
+        _both("^a?a{5}b", "a" * k + "b", k == 5 or k == 6)
+        _both("a{5}b", "a" * k + "b", k >= 5)
+        _both("^a{4,5}b", "a" * k + "b", k == 4 or k == 5)
+        _both("^a{3,7}b", "a" * k + "b", k >= 3 and k <= 7)
+        # Nested: one to two groups of one to three `a` and a `b`.
+        _both("^(?:a{1,3}b){1,2}$", "a" * k + "b", k >= 1 and k <= 3)
+        _both("^(?:a{1,3}b){1,2}$", "a" * k + "b" + "aab", k >= 1 and k <= 3)
+        _both("^(?:a{1,3}b){1,2}$", "ab" * k, k == 1 or k == 2)
+        _both("^a{1,3}{1,2}$", "a" * k, k >= 1 and k <= 6)
+        _both("^(?:a{1,3}b?){2,3}$", "a" * k, k >= 2 and k <= 9)
+        _both("^(?:a{0,2}b){2}a{0,3}$", "ab" + "a" * k + "b" + "a" * k, k <= 2)
+    # And over long texts: the counts are exact at both ends.
+    _both("^(?:ab){1,1500}$", "ab" * 1500, True)
+    _both("^(?:ab){1,1500}$", "ab" * 1501, False)
+    _both("^a?a{1500}b", "a" * 1501 + "b", True)
+    _both("^a?a{1500}b", "a" * 1502 + "b", False)
+    _both("^(?:a{1,40}b){1,50}$", ("a" * 40 + "b") * 50, True)
+    _both("^(?:a{1,40}b){1,50}$", ("a" * 40 + "b") * 49 + "a" * 41 + "b", False)
+    _both("^b?a{0,3}a{1,2000}$", "b" + "a" * 2003, True)
+    _both("^b?a{0,3}a{1,2000}$", "b" + "a" * 2004, False)
 
 
 def _never_settles(length: Int) -> Int:

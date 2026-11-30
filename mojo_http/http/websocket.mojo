@@ -132,6 +132,7 @@ handler returned 0 and the connection (the stream) didn't fail.
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
+from mojo_http.platform.clock import deadline_after
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import exec_at
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
@@ -1313,7 +1314,7 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         c[].stream_out.clear()
         c[].stream_out.append(c[].out.read_ptr(), c[].out.readable())
         c[].out.clear()
-        w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
+        w[].send_deadline = deadline_after(_now_ns(c), cx[].write_ns)
     c[].deadline = _ws(c)[].send_deadline
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
     if r == IO_PENDING:
@@ -1408,7 +1409,7 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
         # messages a WebSocket may idle indefinitely.
         if w[].in_frame or w[].opcode != 0 or c[].raw_pos < c[].inbuf.end:
             if w[].msg_deadline == 0:
-                w[].msg_deadline = _now_ns(c) + _ctx(c[].ctx)[].config.ws_message_timeout_ms * 1_000_000
+                w[].msg_deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].ws_message_ns)
         else:
             w[].msg_deadline = 0
         c[].deadline = w[].msg_deadline if w[].msg_deadline > 0 else -1
@@ -1489,7 +1490,7 @@ def _send_step(h: Int, g: Int, op: Int, code: Int, data: Int, n: Int, resumed: B
             if op != _OP_PING and not _tunnel(c) and c[].stream_out.readable() < _DEFER_MAX:
                 _defer_flush(c, w, h, g)  # out with the others, before the worker polls
                 return 0
-        w[].send_deadline = _now_ns(c) + cx[].config.write_timeout_ms * 1_000_000
+        w[].send_deadline = deadline_after(_now_ns(c), cx[].write_ns)
     c[].deadline = w[].send_deadline
     var r = _send(c)
     if r == IO_PENDING:

@@ -262,7 +262,9 @@ def ws_answer(addr: Int) -> Int:
     if not c[].upgraded:
         return r.status
     var upgrade = _field(r, "upgrade")
-    if not eq_ignore_case(Int(upgrade.unsafe_ptr()), upgrade.byte_length(), "websocket"):
+    var is_websocket = eq_ignore_case(Int(upgrade.unsafe_ptr()), upgrade.byte_length(), "websocket")
+    _ = upgrade^  # keep alive: the Int address does not extend its lifetime
+    if not is_websocket:
         c[].fail(ERR_HTTP_CLIENT, "the server switched to something other than a WebSocket")
         return 0
     if _field(r, "sec-websocket-accept") != w[].accept:

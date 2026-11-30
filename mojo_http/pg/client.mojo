@@ -43,7 +43,20 @@ in. A query's wait has a deadline (30 s by default); a query given up on
 (the deadline, or its task cancelled) still runs, and its result is
 dropped. A connection lost mid-query fails what was sent (ERR_PG_LOST: it
 may or may not have run) and moves what wasn't to another. A server that
-refuses another connection (too many clients) lowers that worker's cap.
+refuses another connection (too many clients, 53300) lowers that worker's
+cap to what it has open, for 15 s: then `max_conns` is the cap again, and
+a server still full refuses the next connection and lowers it again. The
+refusal comes before the server has shown who it is, so it is believed
+for a while and not for good.
+
+A connection that fails (the lookup, the connect, TLS, the startup, the
+login) or is lost once it was up is replaced at once, the first time: a
+server that restarts, or closes an idle connection, costs nothing more.
+When the one after fails too, with no query answered in between, the
+next is begun 100 ms later, then 200 ms, doubling up to 5 s, and one at
+a time; the queries that need it wait for it, each until its own
+deadline. A query answered by a connection made since the last failure
+ends the waiting.
 
 On a graceful stop (`HttpServer.shutdown`) each connection closes once it
 has nothing outstanding; `stop` closes them at once. `close()` closes the
@@ -205,6 +218,7 @@ from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .auth import SCRAM_SHA_256, Scram, md5_password, new_nonce
 from .rows import Batch, BatchRows, Params, Rows
+from mojo_http.platform.clock import deadline_after, ms_to_ns, scaled
 from .wire import (
     AUTH_CLEARTEXT,
     AUTH_MD5,
@@ -275,6 +289,14 @@ comptime DEFAULT_DEADLINE_NS = 30_000_000_000
 comptime LISTEN_MAX_PENDING = 10_000
 """Notifications a listener keeps before dropping its oldest."""
 comptime _LISTEN_RETRY_NS = 1_000_000_000
+comptime RETRY_NS = 100_000_000
+"""The wait before a connection is begun when two in a row have failed;
+doubled for each failure after."""
+comptime RETRY_MAX_NS = 5_000_000_000
+"""The most that wait grows to."""
+comptime LIMIT_HOLD_NS = 15_000_000_000
+"""How long a worker keeps to the lower cap a server's refusal (53300)
+gave it, before `max_conns` is the cap again."""
 
 
 def sqlstate[T: Movable & Deinitable](outcome: TaskOutcome[T]) -> String:
@@ -453,7 +475,7 @@ struct PgConfig(Copyable, Movable):
                 if key == "application_name":
                     c.application = value
                 elif key == "connect_timeout":
-                    c.connect_timeout_ms = max(Int(value), 1) * 1000
+                    c.connect_timeout_ms = scaled(max(Int(value), 1), 1000)
                 elif key == "sslmode":
                     if value == "disable":
                         c.sslmode = SSL_DISABLE
@@ -545,6 +567,20 @@ struct _Worker(Movable):
     var conns: List[Int]
     var connecting: Int
     var max_conns: Int
+    """The cap now: the configuration's, or what was open when the server
+    last refused a connection for want of slots, until `limit_until`."""
+    var limit_until: Int
+    """When the server's lower cap gives way to the configuration's again
+    (0: none in force)."""
+    var fails: Int
+    """Connections that failed one after another, none since having
+    answered a query (`_conn_failed`)."""
+    var epoch: Int
+    """Goes up with each failure counted: a connection knows which it was
+    made in, so several lost together are one failure, and only one made
+    since the last failure can say the server is well again."""
+    var retry_at: Int
+    """No connection is begun before then (0: no wait)."""
     var closed: Bool
     """`close()`: no new queries; connections end when idle."""
     var draining: Bool
@@ -571,6 +607,10 @@ struct _Worker(Movable):
         self.conns = List[Int]()
         self.connecting = 0
         self.max_conns = max(self.config.max_conns, 1)
+        self.limit_until = 0
+        self.fails = 0
+        self.epoch = 0
+        self.retry_at = 0
         self.closed = False
         self.draining = False
         self.watcher = RawTask(0, 0)
@@ -654,6 +694,20 @@ __async def _watch(worker: Int) -> Int:
     var st = __await wait_drain()
     _watch_end(worker, st.code)
     return 0
+
+
+def _limit_over(w_addr: Int):
+    """A cap the server gave has had its time (LIMIT_HOLD_NS): the
+    configuration's is back, and what waited under the lower one goes on.
+    Looked at when a query or a transaction's statement arrives: nothing
+    else would use the room."""
+    var w = _worker(w_addr)
+    if w[].limit_until == 0 or exec_at(w[].executor)[].now() < w[].limit_until:
+        return
+    w[].limit_until = 0
+    w[].max_conns = max(w[].config.max_conns, 1)
+    _lease_serve(w_addr)
+    _unpark(w_addr)
 
 
 def _stmt_index(w: _WorkerPtr, sql: StringSpan) -> Int:
@@ -819,6 +873,7 @@ def _query_new(shared: Int, sql: StringSpan, params: Params, has_params: Bool, d
     put_execute(q[].msg)
     put_sync(q[].msg)
     q[].state = _Q_QUEUED
+    _limit_over(w_addr)
     _route(w_addr, addr, 0)
     return addr
 
@@ -859,6 +914,7 @@ def _batch_new(shared: Int, batch: Batch, deadline_ns: Int) -> Int:
         put_execute(q[].msg)
     put_sync(q[].msg)
     q[].state = _Q_QUEUED
+    _limit_over(w_addr)
     _route(w_addr, addr, 0)
     return addr
 
@@ -959,6 +1015,9 @@ comptime _C_READY = 3
 comptime _C_DEAD = 4
 comptime _C_SSL = 5
 """SSLRequest sent: the server's one-byte answer is due."""
+comptime _C_HOLD = 6
+"""Not begun yet: it waits for the worker's `retry_at` (`hold_until`),
+with the queries that wait for it queued."""
 
 comptime _MAX_CONNECTING = 4
 """Connections a worker opens at once."""
@@ -986,6 +1045,10 @@ struct _Conn(Movable):
     (`mojo_http/client/link.mojo`)."""
     var deadline: Int
     """Connecting and the startup exchange end by then."""
+    var hold_until: Int
+    """When it may begin to connect (`_C_HOLD`)."""
+    var epoch: Int
+    """The worker's `epoch` when it was made."""
     var ctl: List[UInt8]
     """Startup and authentication messages to send."""
     var out: List[UInt8]
@@ -1032,6 +1095,8 @@ struct _Conn(Movable):
         self.state = _C_CONNECT
         self.link = Link()
         self.deadline = deadline
+        self.hold_until = 0
+        self.epoch = 0
         self.ctl = List[UInt8]()
         self.out = List[UInt8]()
         self.out_sent = 0
@@ -1083,10 +1148,18 @@ def _conn_new(w_addr: Int, listen: Int = 0, lease: Int = 0) -> Int:
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
-    mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
+    mem.unsafe_write(_Conn(w_addr, deadline_after(ex[].now(), ms_to_ns(w[].config.connect_timeout_ms))))
     var addr = Int(mem)
     var c = _conn(addr)
-    if link_begin(_link(c), w[].config.host):
+    c[].epoch = w[].epoch
+    if listen == 0 and w[].retry_at > ex[].now():
+        # Connections have been failing: this one begins when the wait is
+        # over (`_conn_held`). What is queued on it waits with it, each
+        # query until its own deadline. (A listener keeps its own time:
+        # once a second.)
+        c[].state = _C_HOLD
+        c[].hold_until = w[].retry_at
+    elif link_begin(_link(c), w[].config.host):
         c[].state = _C_LOOKUP
     if listen != 0:
         c[].listen = listen
@@ -1142,7 +1215,8 @@ def _route(w_addr: Int, q_addr: Int, avoid: Int):
                 waiting_depth = depth
     var target = best
     if best == 0 or best_depth > 0:
-        var room = len(w[].conns) + w[].leased < w[].max_conns and w[].connecting < _MAX_CONNECTING
+        # After a failure, one at a time until one has answered a query.
+        var room = len(w[].conns) + w[].leased < w[].max_conns and w[].connecting < (1 if w[].fails > 0 else _MAX_CONNECTING)
         if room and not (w[].draining and len(w[].conns) > 0):
             var fresh = _conn_new(w_addr)
             if best == 0 and (waiting == 0 or waiting_depth > 0):
@@ -1176,6 +1250,21 @@ def _remove_conn(c: _ConnPtr, addr: Int):
         c[].counted_connecting = False
 
 
+def _conn_failed(w: _WorkerPtr, c: _ConnPtr):
+    """A connection failed or was lost: the next is begun at once after one
+    failure, and after each failure that follows with nothing answered in
+    between, RETRY_NS later, twice that, and so on up to RETRY_MAX_NS.
+    Connections made before the last failure counted are part of it (a
+    server that restarts takes them all): they don't count again."""
+    if c[].epoch != w[].epoch:
+        return
+    w[].epoch += 1
+    w[].fails += 1
+    if w[].fails > 1:
+        var wait = min(RETRY_NS << min(w[].fails - 2, 16), RETRY_MAX_NS)
+        w[].retry_at = exec_at(w[].executor)[].now() + wait
+
+
 def _die(addr: Int, code: Int, var message: String):
     """The connection is done: what was sent fails, what wasn't goes to
     another connection (or fails, if this one never got going and no other
@@ -1189,6 +1278,10 @@ def _die(addr: Int, code: Int, var message: String):
     link_close(_link(c))
     _remove_conn(c, addr)
     var w = _worker(c[].worker)
+    if c[].listen == 0 and code != ERR_CLOSED and code != ERR_CANCELLED:
+        # Not one this side closed. Counted before what it had queued is
+        # moved, so that the connection made for that waits its turn.
+        _conn_failed(w, c)
     var queue = List[Int]()
     swap(queue, c[].queue)
     var sent = c[].sent
@@ -1253,6 +1346,7 @@ comptime _STEP_DONE = 0
 comptime _STEP_LOOKUP = 1
 comptime _STEP_CONNECT = 2
 comptime _STEP_WAIT = 3
+comptime _STEP_HOLD = 4
 
 
 @no_inline
@@ -1655,8 +1749,13 @@ def _on_startup(addr: Int, t: Int, p: Int, n: Int) -> Bool:
         var e = parse_error(p, n)
         var w = _worker(c[].worker)
         if _too_many(e):
-            # Keep what's open; ask no more of this server.
+            # Keep what's open, and ask no more of this server for a
+            # while. Not for good: nothing has authenticated whoever says
+            # this, and a server that was full for a moment would leave
+            # the worker with the connections it had then until the
+            # process ended.
             w[].max_conns = max(len(w[].conns) + w[].leased - 1, 1)
+            w[].limit_until = exec_at(w[].executor)[].now() + LIMIT_HOLD_NS
         _die(addr, ERR_PG, e.text())
         return False
     _die(addr, ERR_PG_PROTOCOL, String("an unexpected message during startup (", t, ")"))
@@ -1714,6 +1813,13 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             _die(addr, ERR_PG_PROTOCOL, "fewer results from the database than the transaction has statements")
             return False
         c[].txn = get_u8(p) if n >= 1 else 73
+        var w = _worker(c[].worker)
+        if w[].fails != 0 and c[].listen == 0 and c[].epoch == w[].epoch:
+            # A connection made since the last failure has answered a
+            # query: the server is well, and the next connection lost is
+            # replaced at once.
+            w[].fails = 0
+            w[].retry_at = 0
         _ = c[].queue.pop(0)
         c[].sent -= 1
         _deliver(qa)
@@ -1788,6 +1894,8 @@ def _drive(addr: Int) -> Int:
     var c = _conn(addr)
     if c[].state == _C_DEAD:
         return _STEP_DONE
+    if c[].state == _C_HOLD:
+        return _STEP_HOLD
     if c[].state == _C_LOOKUP:
         return _STEP_LOOKUP
     if c[].state == _C_CONNECT:
@@ -1868,6 +1976,70 @@ struct _Wait:
         return code
 
 
+def _held_for_nothing(c: _ConnPtr) -> Bool:
+    """Whether a connection that waits to begin has nothing to begin for:
+    the pool closed or the worker draining, and no query queued that
+    somebody still waits for."""
+    var w = _worker(c[].worker)
+    if c[].lease != 0 or not (w[].closed or w[].draining):
+        return False
+    for i in range(len(c[].queue)):
+        if _query(c[].queue[i])[].state != _Q_ABANDONED:
+            return False
+    return True
+
+
+@no_inline
+def _hold_step(addr: Int, resumed: Bool) -> Int:
+    """0 once the wait before connecting is over (or there is nothing to
+    connect for), IO_PENDING, or ERR_CANCELLED."""
+    var c = _conn(addr)
+    var ex = exec_at(_worker(c[].worker)[].executor)
+    if resumed:
+        c[].notify = WaitToken(0, 0, 0)
+        if io_wake_check(Int(ex)) == ERR_CANCELLED:
+            return ERR_CANCELLED
+    if rec_at(ex[].current)[].cancel_requested:
+        return ERR_CANCELLED
+    if c[].hold_until <= ex[].now() or _held_for_nothing(c):
+        return 0
+    var tok = ex[].begin_wait()
+    c[].notify = tok
+    ex[].arm_timer(c[].hold_until, tok)
+    return IO_PENDING
+
+
+struct _Hold:
+    var addr: Int
+
+    def __init__(out self, addr: Int):
+        self.addr = addr
+
+    @always_inline
+    def __await__(self) -> Int:
+        var code = _hold_step(self.addr, False)
+        while code == IO_PENDING:
+            suspend_into(io_slot(_worker(_conn(self.addr)[].worker)[].executor))
+            code = _hold_step(self.addr, True)
+        return code
+
+
+@no_inline
+def _conn_held(addr: Int, code: Int):
+    """The wait is over: the connection begins, as `_conn_new` would have
+    begun it, its time to connect counted from now."""
+    var c = _conn(addr)
+    var w = _worker(c[].worker)
+    if code == ERR_CANCELLED:
+        _die(addr, ERR_CANCELLED, "the worker stopped")
+        return
+    if _held_for_nothing(c):
+        _die(addr, ERR_CLOSED, "the database client is closed")
+        return
+    c[].deadline = deadline_after(exec_at(w[].executor)[].now(), ms_to_ns(w[].config.connect_timeout_ms))
+    c[].state = _C_LOOKUP if link_begin(_link(c), w[].config.host) else _C_CONNECT
+
+
 @no_inline
 def _conn_woke(addr: Int, code: Int):
     var c = _conn(addr)
@@ -1897,7 +2069,10 @@ __async def _driver(addr: Int) -> Int:
         var step = _drive(addr)
         if step == _STEP_DONE:
             break
-        if step == _STEP_LOOKUP:
+        if step == _STEP_HOLD:
+            var held = __await _Hold(addr)
+            _conn_held(addr, held)
+        elif step == _STEP_LOOKUP:
             var st = __await wait_notice_until(_conn_lookup(addr), _conn_deadline(addr))
             _conn_looked(addr, st.code)
         elif step == _STEP_CONNECT:
@@ -1993,6 +2168,18 @@ struct Postgres(ImplicitlyCopyable):
         if w_addr == 0 or w_addr == _GONE:
             return 0
         return len(_worker(w_addr)[].conns) + _worker(w_addr)[].leased
+
+    def limit(self) -> Int:
+        """The connections this worker may have now: `max_conns`, or fewer
+        while a server's refusal of another (53300) holds."""
+        var configured = max(_SharedPtr(unsafe_from_address=self._shared)[].config.max_conns, 1)
+        var w_addr = _slot(self._shared)
+        if w_addr == 0 or w_addr == _GONE:
+            return configured
+        var w = _worker(w_addr)
+        if w[].limit_until == 0 or exec_at(w[].executor)[].now() >= w[].limit_until:
+            return configured
+        return w[].max_conns
 
     @always_inline
     __async def query(self, sql: StringSpan, params: Params, deadline_ns: Int = -1) -> TaskOutcome[Rows]:
@@ -2396,6 +2583,7 @@ def _lease_queue(lease: Int, q_addr: Int):
         return
     l[].pending.append(q_addr)
     if not l[].asked:
+        _limit_over(l[].worker)
         _lease_grant(lease)
 
 

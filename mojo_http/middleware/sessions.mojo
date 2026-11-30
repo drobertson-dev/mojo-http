@@ -260,7 +260,7 @@ struct Sessions(Copyable, Middleware):
         if not good:
             return
         var written = _digits(parts[2])
-        if written < 0 or (self._max_age > 0 and unix_time_seconds() > written + self._max_age):
+        if written < 0 or (self._max_age > 0 and unix_time_seconds() - written > self._max_age):
             return
         var payload = List[UInt8]()
         if not base64url_decode(parts[1].as_bytes(), payload):

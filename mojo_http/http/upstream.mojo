@@ -195,6 +195,7 @@ from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from .parser import ChunkedDecoder, eq_ignore_case, parse_decimal
 from .relay import hop_by_hop, relay_exchange, relay_websocket
 from .relay_h2 import H2X_UNREACHED, relay_h2
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .server import Request, Response, _body_step
 
 comptime ERR_UPSTREAM = 7500
@@ -837,7 +838,7 @@ def _conn_new(w_addr: Int) -> Int:
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
-    mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
+    mem.unsafe_write(_Conn(w_addr, deadline_after(ex[].now(), ms_to_ns(w[].config.connect_timeout_ms))))
     var addr = Int(mem)
     var c = _conn(addr)
     if link_begin(_link(c), w[].config.host):
@@ -1259,7 +1260,7 @@ def _drive(addr: Int) -> Int:
                 var w = _worker(c[].worker)
                 var now = exec_at(w[].executor)[].now()
                 if c[].grace == 0:
-                    c[].grace = now if _is_stream(_call(c[].queue[0])) else now + w[].config.stream_after_ms * 1_000_000
+                    c[].grace = now if _is_stream(_call(c[].queue[0])) else deadline_after(now, ms_to_ns(w[].config.stream_after_ms))
                 if c[].grace <= now:
                     if not _lend(addr):
                         return _STEP_DONE
@@ -1598,7 +1599,7 @@ def _lent_wait_step(addr: Int, resumed: Bool) -> Int:
         return ERR_TIMED_OUT
     if not resumed:
         var idle = _worker(q[].worker)[].config.stream_idle_ms
-        q[].deadline = ex[].now() + idle * 1_000_000 if idle > 0 else 0
+        q[].deadline = deadline_after(ex[].now(), ms_to_ns(idle)) if idle > 0 else 0
     var tok = ex[].begin_wait()
     s[].set_reader(tok)
     if q[].deadline > 0:

@@ -277,5 +277,22 @@ def test_all_the_workers_count_together() raises:
     assert_true(len(workers) > 1, String("one worker answered them all: ", len(workers)))
 
 
+def test_a_period_too_long_for_the_clock_still_limits() raises:
+    # One request in a period written as long as a number goes: one request.
+    # (In nanoseconds the period used to wrap round to less than nothing, which
+    # made it a nanosecond: no limit at all.)
+    for seconds in [Int.MAX, Int.MAX // 1_000_000_000 + 1]:
+        var app = WithMiddleware(routes())
+        app.add(RateLimit(1, per_seconds=seconds))
+        var client = TestClient(app^)
+        var first = client.get("/hello")
+        assert_equal(first.status, 200)
+        assert_equal(first.header("ratelimit-remaining"), "0")
+        assert_true(Int(first.header("ratelimit-reset")) > 0, first.header("ratelimit-reset"))
+        var over = client.get("/hello")
+        assert_equal(over.status, 429, String(seconds))
+        assert_true(Int(over.header("retry-after")) > 1_000_000_000, over.header("retry-after"))
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

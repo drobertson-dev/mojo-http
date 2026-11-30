@@ -227,6 +227,25 @@ def path_info(path: StringSpan, mut info: FileInfo) -> Bool:
     return True
 
 
+comptime _STAMP_CLOCK = c_int(platform_map["STAMP_CLOCK", linux=5, macos=0]())
+"""The clock a file's times are taken from: CLOCK_REALTIME_COARSE on Linux
+(the kernel stamps a file with the time of its last tick, not of the
+write), CLOCK_REALTIME on macOS."""
+
+
+def stamp_clock_ns() -> Int:
+    """What a file written now would be stamped with at the earliest, in
+    nanoseconds since the epoch: the wall clock as the kernel reads it for
+    a file's times, which on Linux is as of its last tick (1 to 10 ms
+    apart) and is read without a system call. Not a monotonic clock: a
+    file's times aren't either, and are compared with this one. It goes
+    back when the wall clock is set back. 0 if it can't be read."""
+    var ts = Array[Int, 2](fill=0)
+    if external_call["clock_gettime", c_int](_STAMP_CLOCK, ts.unsafe_ptr()) != 0:
+        return 0
+    return ts[0] * 1_000_000_000 + ts[1]
+
+
 def open_lock_file(path: StringSpan) -> Int:
     """Open `path` for a lock (`try_lock`), made if it isn't there (mode
     0600, closed on exec): its fd, or -1."""

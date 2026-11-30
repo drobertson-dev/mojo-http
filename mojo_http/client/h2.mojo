@@ -154,6 +154,7 @@ from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PE
 from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from mojo_http.tls.client import (
     VERIFY_FULL,
     tls_alpn_chosen,
@@ -673,7 +674,7 @@ def _conn_new(pool: Int) -> Int:
     var p = _pool(pool)
     var ex = exec_at(p[].executor)
     var mem = unsafe_alloc[_Conn](1)
-    mem.unsafe_write(_Conn(pool, p[].executor, ex[].now() + p[].origin.connect_timeout_ms * 1_000_000))
+    mem.unsafe_write(_Conn(pool, p[].executor, deadline_after(ex[].now(), ms_to_ns(p[].origin.connect_timeout_ms))))
     var addr = Int(mem)
     var c = _conn(addr)
     # (A host that ends in a number and isn't `a.b.c.d` gets no address,

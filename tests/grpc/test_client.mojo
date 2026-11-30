@@ -25,11 +25,13 @@ from mojo_http.grpc import (
     GrpcReply,
     ProtoWriter,
     grpc_status,
+    grpc_timeout_ns,
 )
 from mojo_http.compress import Gzip
 from mojo_http.compress.deflate import deflaters_made
 from mojo_http.grpc.call import _GZIP, _decode
 from mojo_http.http import HttpServer, Request, Response, Router
+from mojo_http.platform.clock import NEVER_NS
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 
@@ -502,6 +504,22 @@ def test_a_gzip_message_is_decoded_without_an_encoder() raises:
     var another = Gzip()
     assert_equal(deflaters_made() - before, 1)
     _ = another^
+
+
+def test_a_timeout_longer_than_the_clock_counts_is_no_deadline_passed() raises:
+    # `grpc-timeout` has eight digits and a unit: in hours that is past what
+    # nanoseconds hold, and the product isn't left to wrap round.
+    assert_equal(grpc_timeout_ns("1H"), 3_600_000_000_000)
+    assert_equal(grpc_timeout_ns("1281023H"), 1_281_023 * 3_600_000_000_000)  # the most that fits
+    assert_equal(grpc_timeout_ns("1281024H"), NEVER_NS)
+    assert_equal(grpc_timeout_ns("99999999M"), NEVER_NS)
+    assert_equal(grpc_timeout_ns("76861434M"), NEVER_NS)
+    assert_equal(grpc_timeout_ns("99999999S"), 99_999_999_000_000_000)
+    assert_equal(grpc_timeout_ns("5m"), 5_000_000)
+    # (585 years of hours used to come round to 25 minutes, and the most there
+    # can be to less than nothing.)
+    for hours in ["5124096H", "10248192H", "99999999H"]:
+        assert_equal(grpc_timeout_ns(hours), NEVER_NS, hours)
 
 
 def main() raises:

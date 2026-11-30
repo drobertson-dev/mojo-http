@@ -81,6 +81,7 @@ from mojo_http.runtime.io_wait import io_budget_yield, io_slot
 from mojo_http.runtime.ops import sleep_until
 from mojo_http.runtime.task import rec_at
 
+from mojo_http.platform.clock import deadline_after, scaled
 from .proto import ProtoReader, ProtoWriter
 
 comptime GRPC_OK = 0
@@ -216,9 +217,9 @@ def grpc_timeout_ns(v: StringSpan) -> Int:
         value = value * 10 + (c - 48)
     var unit = Int(b[n - 1])
     if unit == 72:  # H
-        return value * 3600 * 1_000_000_000
+        return scaled(value, 3600 * 1_000_000_000)
     if unit == 77:  # M
-        return value * 60 * 1_000_000_000
+        return scaled(value, 60 * 1_000_000_000)
     if unit == 83:  # S
         return value * 1_000_000_000
     if unit == 109:  # m
@@ -233,7 +234,7 @@ def grpc_timeout_ns(v: StringSpan) -> Int:
 def _deadline(req: Request) -> Int:
     """The call's deadline on the worker's clock (monotonic ns), or 0."""
     var t = grpc_timeout_ns(req.header("grpc-timeout"))
-    return req.context().now_ns() + t if t > 0 else 0
+    return deadline_after(req.context().now_ns(), t) if t > 0 else 0
 
 
 # --------------------------------------------------------------------------

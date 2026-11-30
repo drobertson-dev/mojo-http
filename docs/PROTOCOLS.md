@@ -987,8 +987,30 @@ the startup message it would end the value and begin another parameter.
 - **Pipelining:** a query goes to the connection with the fewest
   outstanding; what's queued goes out in one write, and the results come
   back in order. The pool grows while every connection is busy, up to
-  four connecting at once; a server out of slots (`53300`) lowers the
-  cap.
+  four connecting at once. A server out of slots (`53300`) lowers the
+  worker's cap to the connections it has open (one at least) for 15 s
+  (`LIMIT_HOLD_NS`); then `max_conns` is the cap again, looked at when
+  the next query arrives, and a server still full refuses the next
+  connection and lowers it for another 15 s. The refusal comes before
+  anything about the server is authenticated, so it is not kept for
+  good. `Postgres.limit()` is the calling worker's cap now.
+- **Reconnecting:** a connection that fails (the lookup, the connect,
+  TLS, the startup, the login) or is lost once it was up is replaced at
+  once the first time: a server that restarts, or closes an idle
+  connection, costs no wait. When the one after fails too, with no query
+  answered in between, the next is begun 100 ms later (`RETRY_NS`), then
+  200 ms, doubling up to 5 s (`RETRY_MAX_NS`), and one at a time rather
+  than four. The queries that need that connection are queued on it and
+  wait with it, each until its own deadline; if it then fails before it
+  was ever ready and no other is up, they fail with its error, as they
+  did. A query answered by a connection made since the last failure
+  ends the waiting. Connections lost together count as one failure. So
+  a server that takes connections and ends each (or refuses each) is
+  asked again a handful of times in a query's deadline, where it was
+  asked as fast as it answered; and with the database down, a query may
+  wait up to 5 s for the attempt that fails it, or that finds the server
+  back. A transaction's connection (`begin`) waits the same way; a
+  listener's keeps its own time, once a second.
 - **Transactions:** a `Batch` of statements, each with its parameters,
   run by `transaction` as one pipeline under a single Sync, which the
   server runs as one implicit transaction: all commit (`BatchRows`, one
@@ -1039,7 +1061,8 @@ the startup message it would end the value and begin another parameter.
   (`sqlstate` takes the code out, or gives "" for a code that isn't
   five digits or upper-case letters; an error's fields are text, with
   U+FFFD where the server's bytes weren't UTF-8); a connection lost mid-query fails what
-  it had sent (`ERR_PG_LOST`) and moves the rest; a query given up on
+  it had sent (`ERR_PG_LOST`) and moves the rest (to a connection that
+  is up, else to a new one: "Reconnecting", above); a query given up on
   (its deadline, 30 s by default, or its task cancelled) still runs, its
   result dropped. Results past `max_result` (64 MiB) are refused.
 - **Sizes:** what one message may be goes by where the connection is.
@@ -1452,6 +1475,26 @@ passes everything else to the wrapped application.
   hit costs the `stat`, one more for a twin. A miss costs the `realpath` and the read. Requests and HTTP/2 streams hold references to
   the copy they send, so a replacement never disturbs a response under
   way.
+- **A copy as new as its file:** the kernel stamps a write with its clock
+  as of the last tick (1 to 10 ms apart), cut to what the file system
+  keeps, so two writes of one length within a tick leave the same times,
+  and a copy read between them matches the file by `stat`. A copy made
+  while its file's modification or change time was less than 20 ms old
+  (two ticks of the slowest clock; 2 s if either time is a whole second
+  or the file system is another machine's), or ahead of the clock, is
+  therefore not believed by its times: a check that finds them unchanged
+  reads the file again, until it has been read with them old. This is
+  git's rule for an index entry as new as its index ("racily clean"). A
+  copy of an older file, and any copy while nothing happens under the
+  root, costs what it did; a new one costs a read of its file per check
+  (per event under the root where it is watched, per request where it
+  isn't) for those 20 ms (2 s), a file whose times are ahead of the
+  clock for as long as they are. The times are compared with the clock
+  files are stamped by (`CLOCK_REALTIME_COARSE`), which follows the wall
+  clock when it is set. Not covered: a network file system whose server's
+  clock is more than two seconds from this machine's. The ETag is the
+  modification time and size and so the same for both contents; it is
+  weak for that reason.
 - **Reading:** a cached copy goes out from where it is: over TLS its records
   are sealed straight from it (HTTP/2: DATA frame headers and payloads
   sealed together, `seal_gather`); in the clear HTTP/1.1 sends from it and

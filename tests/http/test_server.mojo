@@ -106,6 +106,12 @@ def handler(req: Request, res: Response):
         while i < 200_000:
             res.write("0123456789")
             i += 1
+    elif path == "/vast":
+        # More than a socket's buffers hold (16 MB): sending it waits for the reader.
+        var i = 0
+        while i < 1_600_000:
+            res.write("0123456789")
+            i += 1
     elif path == "/stream":
         res.text("head;")  # sent as the first piece
         res.stream[slow_ticker]()
@@ -840,6 +846,77 @@ def test_idle_and_slow_request_timeouts() raises:
     assert_true(idle_ms >= 90 and idle_ms < 1500, String("idle close after ", idle_ms, " ms"))
     # Partial head: 408 after the request timeout.
     assert_true(slow.startswith("HTTP/1.1 408 "), slow)
+
+
+__async def unhurried(port: Int, req: String, before_ms: Int, between_ms: Int) -> Int:
+    """Connect, send `req` after `before_ms`, start reading `between_ms` after
+    that, and read until the server closes: the bytes of the response's body,
+    or less than none if the response's head never came whole (-1) or wasn't
+    a 200 (-2)."""
+    var p = Int(req.unsafe_ptr())
+    var n = req.byte_length()
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    if not c.ok():
+        return -3
+    _ = __await sleep_ms(before_ms)
+    _ = __await c.stream.write_all(p, n)
+    _ = __await sleep_ms(between_ms)
+    var buf = alloc_buf()
+    var deadline = now_ns() + 60_000_000_000
+    var head = -1
+    var body = 0
+    while True:
+        var w = buf_room(buf, 65536)
+        var r = __await c.stream.read_until(w, buf_writable(buf), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        if head >= 0:
+            body += r.n  # counted, not kept
+            continue
+        buf_commit(buf, r.n)
+        var text = buf_string(buf)
+        var end = text.find("\r\n\r\n")
+        if end >= 0:
+            head = 0 if text.startswith("HTTP/1.1 200 ") else -2
+            body = text.byte_length() - end - 4
+    c.stream.close()
+    _ = take_buf(buf)
+    return body if head == 0 else head
+
+
+def _unhurried(config: ServerConfig, path: StringSpan, before_ms: Int, between_ms: Int) raises -> Int:
+    var server = start_server(config)
+    var rt = Runtime()
+    var req = String("GET ", path, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var got = rt.block_on(unhurried(server.port(), req, before_ms, between_ms))
+    server.stop()
+    _ = server.join()
+    return got
+
+
+def test_a_timeout_too_long_for_the_clock_is_no_timeout() raises:
+    # A timeout written very large, to mean never, is one that doesn't come.
+    # (In nanoseconds each of these figures used to wrap round to nothing, or to
+    # a millisecond or two less: a time already past, so the first wait that
+    # had the timeout on it failed at once.) What shows it is what the client
+    # is answered, not how long anything took.
+    for ms in [Int.MAX, 1 << 58, Int.MAX - 1]:
+        # A connection that sends nothing at first is kept, and answered when it does.
+        var idle = ServerConfig.default()
+        idle.idle_timeout_ms = ms
+        assert_equal(_unhurried(idle, "/", 100, 0), 5, String("idle_timeout_ms ", ms))
+        # A response its reader is slow to take is sent whole.
+        var write = ServerConfig.default()
+        write.write_timeout_ms = ms
+        assert_equal(_unhurried(write, "/vast", 0, 100), 16_000_000, String("write_timeout_ms ", ms))
+        # A request that comes in pieces is waited for.
+        var slow = ServerConfig.default()
+        slow.request_timeout_ms = ms
+        var server = start_server(slow)
+        var resp = run_exchange(server.port(), "GET /query?whole HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", chunk=7, delay_ms=5)
+        server.stop()
+        _ = server.join()
+        assert_true(resp.startswith("HTTP/1.1 200 ") and resp.endswith("whole"), String("request_timeout_ms ", ms, ": ", resp))
 
 
 def now_ns_outside() -> Int:

@@ -43,7 +43,7 @@ from mojo_http.net.transport import (
     TransportOps,
     transport_ops,
 )
-from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.clock import NEVER_NS, deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
@@ -134,7 +134,6 @@ from .server import (
     ServerConfig,
     ServerCtx,
     ServerStats,
-    _NO_LIMIT,
     _Stats,
     _StatsPtr,
     _conn,
@@ -243,7 +242,7 @@ struct _ServeArgs(Movable):
         self.accepting = Atomic[Int](workers)
         self.fd_closed = False
         self.own_fds = List[Int]()
-        self.drain_deadline = Atomic[Int](_NO_LIMIT)
+        self.drain_deadline = Atomic[Int](NEVER_NS)
         self.unix_path = String()
         self.h3_tls = 0
         self.h3_fds = List[Int]()
@@ -1104,9 +1103,7 @@ def grace_deadline_ns(now_ns: Int, grace_ms: Int) -> Int:
     not left to wrap into the past."""
     if grace_ms <= 0:
         return now_ns
-    if grace_ms >= (_NO_LIMIT - now_ns) // 1_000_000:
-        return _NO_LIMIT
-    return now_ns + grace_ms * 1_000_000
+    return deadline_after(now_ns, ms_to_ns(grace_ms))
 
 
 def _stop_on_signal(mut server: HttpServer, grace_ms: Int):

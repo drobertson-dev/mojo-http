@@ -17,7 +17,9 @@ which are Rust's `regex` crate as pydantic-core 2.50.2 bundles it
 - **Matching is a search** (unanchored; `$` is the end of the text) in
   linear time: a Thompson NFA run as a set of states, each state at most
   once per position, the start state added at each one. No backtracking,
-  no captures.
+  no captures: the answer is match or no match, with no position or
+  length, which is what lets a search drop a thread another one stands
+  for (`Regex._keep_longest`).
 
 The parser follows regex-syntax's (its `ast/parse.rs`), the translation
 its `hir/translate.rs`, and property lookups its `unicode.rs`; the tables
@@ -2035,6 +2037,16 @@ struct Regex(Copyable, Movable):
     var reps: List[Int]
     """Each class's first character, which stands for all of it."""
     var class_bits: List[Int]
+    var chain: List[Int]
+    """For a set state that is one of the optional copies of a bounded
+    repetition of a single set (`x{m,n}`, `[a-z]{1,n}`, `.{0,n}`), which
+    such repetition it belongs to (as written out: a repetition inside a
+    repeated group is one for each copy of the group); -1 for every other
+    state. The copies of one repetition are numbered as they are made,
+    last copy first: of two, the one with the larger state number has more
+    copies after it."""
+    var chains: Int
+    """How many such repetitions the pattern has."""
 
     def __init__(out self):
         self.ok = False
@@ -2049,11 +2061,14 @@ struct Regex(Copyable, Movable):
         self.bounds = List[Int]()
         self.reps = List[Int]()
         self.class_bits = List[Int]()
+        self.chain = List[Int]()
+        self.chains = 0
 
     def state(mut self, kind: Int, x: Int, y: Int = 0) -> Int:
         self.kind.append(kind)
         self.x.append(x)
         self.y.append(y)
+        self.chain.append(-1)
         return len(self.kind) - 1
 
     def search(self, text: StringSpan) -> Bool:
@@ -2129,6 +2144,7 @@ struct Regex(Copyable, Movable):
         steps."""
         var n = len(cps)
         var seen = List[Int](length=len(self.kind), fill=-1)
+        var top = List[Int](length=self.chains, fill=-1)
         var cur = List[Int]()
         var stack = List[Int]()
         var mark = 0
@@ -2149,6 +2165,10 @@ struct Regex(Copyable, Movable):
                 return 1
             if pos == n:
                 break
+            done += len(cur) + 1
+            walked += len(cur) + 1
+            if self.chains > 0:
+                self._keep_longest(cur, top)
             seeds.clear()
             # (A repetition's copies share their set, and lie together: the
             # character is looked up in a set once for a run of them.)
@@ -2160,8 +2180,6 @@ struct Regex(Copyable, Movable):
                     last_in = _contains(self.sets[last_set], cps[pos])
                 if last_in:
                     seeds.append(self.y[s])
-            done += len(cur) + 1
-            walked += len(cur) + 1
             prev = next
             pos += 1
         return 0
@@ -2178,9 +2196,16 @@ struct Regex(Copyable, Movable):
         rest of the text: after a stretch of the NFA's work the DFA is
         tried again from the state the search is in then, and the stretch
         doubles each time it fails. A pattern whose states grow for a while
-        and then settle (`x{1,2000}` in an unanchored search: one more copy
-        alive at each character, then all of them at every character)
-        fills the cache while they grow and needs one state afterwards.
+        and then settle (`(?:ab){1,1000}` in an unanchored search: one
+        more of its 2000 states alive at each character, then all of them
+        at every character) fills the cache while they grow and needs one
+        state afterwards. (`x{1,2000}` did the same, and never settled on
+        a text of runs of `x`: the optional copies of a repetition of one
+        set now keep one thread, `_keep_longest`, and it is a few small
+        states. What still grows with a count: the copies a match must
+        reach (`x{2000}`, the 1000 of `x{1000,2000}`), an operand of
+        several states, and a repetition of a group, each copy of which
+        has its own states.)
 
         A try takes the search one character on for each transition it
         builds, from the closure the NFA would have taken there, with a
@@ -2227,6 +2252,7 @@ struct Regex(Copyable, Movable):
         var trans = Dict[Int, Int]()
         var seen = List[Int](length=len(self.kind), fill=-1)
         var step_seen = List[Int](length=len(self.kind), fill=-1)
+        var top = List[Int](length=self.chains, fill=-1)
         var closed = List[Int]()
         var stack = List[Int]()
         var mark = 0
@@ -2263,6 +2289,8 @@ struct Regex(Copyable, Movable):
                 return 1
             if pos == n:
                 return 0
+            if self.chains > 0:
+                self._keep_longest(closed, top)
             var rep = self.reps[cls]
             var target = List[Int]()
             var last_set = -1
@@ -2315,6 +2343,53 @@ struct Regex(Copyable, Movable):
             cur = nx
             pos += 1
         return 0
+
+    def _keep_longest(self, mut cur: List[Int], mut top: List[Int]):
+        """Of the threads in `cur` (set states, at one position) that are
+        optional copies of one bounded repetition of a single set, keep
+        the one with the most copies after it and drop the others. `top`
+        has a place for each such repetition, -1 on entry and on return.
+
+        Nothing a search answers changes. The copies of one repetition
+        test the same set and leave to the same state: a thread at the
+        copy with j after it takes one to j + 1 more characters of the set
+        and is then where the repetition ends; a thread at a copy with
+        fewer after it can only be there after some of the same counts of
+        the same characters, at the same places in the text, where the
+        looks see the same characters either side. So whatever the
+        dropped thread could go on to match, the kept one does. That
+        holds for an answer of match or no match, which is all this
+        engine gives: there is no position, length or capture that could
+        tell which thread made it, and no preference between a greedy and
+        a lazy repetition to keep.
+
+        What it saves: `x{1,2000}` looked for anywhere in a run of `x` had
+        a thread for every count begun at an earlier character, up to 2000
+        of them a character, each DFA state a different set of them; it
+        now has the one begun last, and the one a new start adds."""
+        var several = False
+        for s in cur:
+            var c = self.chain[s]
+            if c >= 0:
+                if top[c] < 0:
+                    top[c] = s
+                else:
+                    several = True
+                    if s > top[c]:
+                        top[c] = s
+        if several:
+            var kept = 0
+            for i in range(len(cur)):
+                var s = cur[i]
+                var c = self.chain[s]
+                if c < 0 or top[c] == s:
+                    cur[kept] = s
+                    kept += 1
+            cur.shrink(kept)
+        for s in cur:
+            var c = self.chain[s]
+            if c >= 0:
+                top[c] = -1
 
     def _close(self, s: Int, mark: Int, mut seen: List[Int], mut out: List[Int], mut stack: List[Int], prev: Int, next: Int) -> Bool:
         """Add `s`'s epsilon closure at a position (between characters with
@@ -2523,6 +2598,15 @@ struct _Compiler(Movable):
             # that chain put every remaining copy in each thread's closure,
             # so `^x{1,N}$` cost N states per position (N^2 for a text of
             # N characters, in time and in the DFA's cache).
+            #
+            # Where the operand is a single set, the copies are marked as
+            # one chain (`Regex.chain`): a search keeps one thread among
+            # them (`_keep_longest`). Two copies at least: one has nothing
+            # to be kept in place of.
+            var chain = -1
+            if hi - lo >= 2 and t.hir[kid].kind == _H_SET:
+                chain = self.r.chains
+                self.r.chains += 1
             for _ in range(hi - lo):
                 var states = len(self.r.kind)
                 var body = self.compile(t, kid, at)
@@ -2530,6 +2614,8 @@ struct _Compiler(Movable):
                     return -1
                 if body == at and len(self.r.kind) == states:
                     break  # an empty operand: every further copy is nothing too
+                if chain >= 0:
+                    self.r.chain[body] = chain
                 at = self.r.state(_N_SPLIT, body, next)
         for _ in range(lo):
             var states = len(self.r.kind)

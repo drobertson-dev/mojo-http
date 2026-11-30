@@ -53,6 +53,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.time import perf_counter_ns
 
 from mojo_http.http import Middleware, ProxyHeaders, Request, Response
+from mojo_http.platform.clock import deadline_after, scaled
 from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
 
 comptime _NOTE = "*rate_limit"
@@ -134,8 +135,8 @@ struct RateLimit(Copyable, Middleware):
         slots: Int = 65536,
     ):
         self._limit = max(requests, 1)
-        self._interval = max(max(per_seconds, 1) * 1_000_000_000 // self._limit, 1)
-        self._tolerance = self._interval * (max(burst if burst > 0 else self._limit, 1) - 1)
+        self._interval = max(scaled(max(per_seconds, 1), 1_000_000_000) // self._limit, 1)
+        self._tolerance = scaled(max(burst if burst > 0 else self._limit, 1) - 1, self._interval)
         self._proxy = proxy.copy()
         self._by = by_header
         self._exempt = exempt.copy()
@@ -267,7 +268,7 @@ struct RateLimit(Copyable, Middleware):
                 # No limiter in front of this one adds its fields to the refusal.
                 req._note(_NOTE, 0, 0)
                 return False
-            var next = base + self._interval
+            var next = deadline_after(base, self._interval)
             if table[unsafe_offset=i + 1].compare_exchange[
                 success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
             ](whole, next):
@@ -279,7 +280,7 @@ struct RateLimit(Copyable, Middleware):
                     var stands = 0
                     var whose = 0
                     if not (req._noted(_NOTE, 0, stands, whose) and (stands & _LEFT_MASK) <= left):
-                        req._note(_NOTE, left | (reset << 32), self._table)
+                        req._note(_NOTE, left | (min(reset, 0x7FFFFFFF) << 32), self._table)
                 return True
             # (Another worker counted a request of this client's: again.)
 

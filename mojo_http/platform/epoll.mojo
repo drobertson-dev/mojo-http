@@ -160,7 +160,7 @@ struct EpollPoller(PollerBackend):
         )
         _ = ts  # keep the timespec alive across the call
         if n < 0 and errno() == ENOSYS:
-            var ms = -1 if timeout_ns < 0 else (timeout_ns + 999_999) // 1_000_000
+            var ms = -1 if timeout_ns < 0 else min((timeout_ns + 999_999) // 1_000_000, 2147483647)  # (a c_int: longer wakes early, to wait again)
             n = Int(external_call["epoll_wait", c_int](self.fd, events, c_int(self._cap), c_int(ms)))
         if n < 0:
             var e = errno()

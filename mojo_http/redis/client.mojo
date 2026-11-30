@@ -138,6 +138,7 @@ from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .resp import R_ARRAY, R_ERROR, Cmd, Reply, ReplyScan
 
 comptime ERR_REDIS = 7600
@@ -729,7 +730,7 @@ def _conn_new(w_addr: Int, sub: Int = 0, apart: Bool = False) -> Int:
     var w = _worker(w_addr)
     var ex = exec_at(w[].executor)
     var mem = unsafe_alloc[_Conn](1)
-    mem.unsafe_write(_Conn(w_addr, ex[].now() + w[].config.connect_timeout_ms * 1_000_000))
+    mem.unsafe_write(_Conn(w_addr, deadline_after(ex[].now(), ms_to_ns(w[].config.connect_timeout_ms))))
     var addr = Int(mem)
     var c = _conn(addr)
     if link_begin(_link(c), w[].config.host):

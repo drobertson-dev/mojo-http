@@ -110,6 +110,9 @@ def test_x25519_exchange_agrees() raises:
     _ = priv^
     _ = pub^
     _ = client_secret^
+    _ = server_share^
+    _ = server_secret^
+    _ = again^
 
 
 struct P256Client(Movable):

@@ -28,6 +28,46 @@ def monotonic_ns() -> Int:
     return monotonic()
 
 
+comptime NEVER_NS = 1 << 62
+"""A time on the monotonic clock that doesn't come (146 years from its start), and
+the longest span there is: what a setting too large for the clock comes to. A
+deadline there is armed, compared and waited for like any other; it is not a
+value that reads as "already passed" or as "none" anywhere."""
+
+
+@always_inline
+def scaled(count: Int, unit: Int) -> Int:
+    """`count` units of `unit` (more than 0) each, as one number: seconds as
+    milliseconds, milliseconds or hours as nanoseconds. A product past
+    `NEVER_NS` either way is `NEVER_NS`, or less than none by as much: it isn't
+    left to wrap round, which made a figure written very large to mean "never"
+    a time already past."""
+    var most = NEVER_NS // unit
+    if count > most:
+        return NEVER_NS
+    if count < -most:
+        return -NEVER_NS
+    return count * unit
+
+
+@always_inline
+def ms_to_ns(ms: Int) -> Int:
+    """A setting in milliseconds as a span in nanoseconds: no more than
+    `NEVER_NS` (see `scaled`). For where the setting is read, so that what
+    runs for each request only adds (`deadline_after`)."""
+    return scaled(ms, 1_000_000)
+
+
+@always_inline
+def deadline_after(now_ns: Int, span_ns: Int) -> Int:
+    """The time `span_ns` after `now_ns` on the same clock; `NEVER_NS` if that
+    is past the clock's end. A span less than none gives a time before
+    `now_ns`, as the sum does."""
+    if span_ns >= NEVER_NS - now_ns:
+        return NEVER_NS
+    return now_ns + span_ns
+
+
 comptime _PROCESS_CPU = 2 if CompilationTarget.is_linux() else 12
 """CLOCK_PROCESS_CPUTIME_ID."""
 

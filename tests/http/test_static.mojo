@@ -14,9 +14,19 @@ from std.time import sleep
 
 from mojo_http.http import HttpServer, Request, Response, Router, Static
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX, content_type
+from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX, content_type, stamps_racy
 from mojo_http.net import connect
-from mojo_http.platform.fs import FileInfo, close_file, descriptor_under, open_read, path_info, real_path
+from mojo_http.platform.fs import (
+    FileInfo,
+    S_IFREG,
+    close_file,
+    descriptor_under,
+    open_read,
+    path_info,
+    real_path,
+    watch_read,
+    watchable,
+)
 from mojo_http.runtime import Runtime, now_ns
 
 comptime ROOT = "/tmp/mojo-http-static-test/public"
@@ -382,7 +392,8 @@ def follows_the_disk(cache_bytes: Int) raises:
     set_mtime(ROOT + "/tmp.txt", old)
     rename(ROOT + "/tmp.txt", ROOT + "/a.txt")
     var renamed = get(p, req("GET", "/a.txt"))
-    sleep(0.05)  # past the file system's coarsest change-time tick
+    # No wait here: the rewrite may fall in the tick the copy was made in,
+    # and then leaves every time the copy was known by.
     var before = stat(ROOT + "/a.txt")
     write_file(ROOT + "/a.txt", "hello, FILE")
     set_mtime(ROOT + "/a.txt", before)
@@ -458,6 +469,199 @@ def test_follows_the_disk_along_the_path() raises:
     assert_equal(swapped_again.text(), "new c")
     assert_equal(edited.text(), "newer")
     assert_equal(unmoved.text(), "newer")
+
+
+def test_two_writes_in_one_tick() raises:
+    """A file rewritten in place, to the same length, as soon as it has
+    been served: where the kernel stamps files by a coarse clock the second
+    write leaves the first one's times, and nothing `stat` gives tells the
+    cached copy from the file. The answer is the file's all the same. The
+    rounds go on until five such ties have been seen (a kernel that stamps
+    finer once a time has been read makes none; the answers are held to
+    the disk either way)."""
+    setup()
+    var server = start(workers=1)
+    var p = server.port()
+    var ties = 0
+    var stale = 0
+    var wrong = String()
+    for round in range(200):
+        var first = String("first  ", 1000 + round)
+        var second = String("second ", 1000 + round)
+        write_file(ROOT + "/a.txt", first)
+        var one = get(p, req("GET", "/a.txt"))
+        var before = stat(ROOT + "/a.txt")
+        write_file(ROOT + "/a.txt", second)
+        var after = stat(ROOT + "/a.txt")
+        var two = get(p, req("GET", "/a.txt"))
+        if after.same_file(before):
+            ties += 1
+        if one.text() != first or two.text() != second:
+            stale += 1
+            if wrong.byte_length() == 0:
+                wrong = String("round ", round, ": '", one.text(), "' then '", two.text(), "'")
+        if ties >= 5:
+            break
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(wrong, "")
+    assert_equal(stale, 0)
+
+
+def info_at(modified_ns: Int, changed_ns: Int) -> FileInfo:
+    comptime second = 1_000_000_000
+    return FileInfo(5, modified_ns // second, S_IFREG, 7, modified_ns % second, changed_ns)
+
+
+def test_times_too_new_to_know_a_file_by() raises:
+    """`stamps_racy`: a copy's times are believed afterwards only if they
+    were older than two ticks when it was read (two seconds for whole
+    seconds and for another machine's), by the clock given, whichever way
+    that clock has gone since the file was written."""
+    comptime second = 1_000_000_000
+    comptime ms = 1_000_000
+    var now = 1_800_000_000 * second + 123_456_789
+    var hour = 3600 * second
+    # Old, with fractions of a second: known by its times.
+    assert_false(stamps_racy(info_at(now - hour, now - hour), now, True))
+    assert_false(stamps_racy(info_at(now - 2 * hour, now - hour), now, True))
+    # Written in the tick it is read in, or within two of the slowest.
+    assert_true(stamps_racy(info_at(now, now), now, True))
+    assert_true(stamps_racy(info_at(now - 20 * ms, now - 20 * ms), now, True))
+    assert_false(stamps_racy(info_at(now - 20 * ms - 1, now - 20 * ms - 1), now, True))
+    # Either time new is enough: put back with an old modification time
+    # just now, or changed long ago and given a new one by hand.
+    assert_true(stamps_racy(info_at(now - hour, now - ms), now, True))
+    assert_true(stamps_racy(info_at(now - ms, now - hour), now, True))
+    # Ahead of the clock: a time set by hand, a clock set back since the
+    # write, a time no clock will reach.
+    assert_true(stamps_racy(info_at(now + 365 * 24 * hour, now - hour), now, True))
+    assert_true(stamps_racy(info_at(now + hour, now + hour), now, True))
+    assert_true(stamps_racy(FileInfo(5, 1 << 62, S_IFREG, 7, 1, now - hour), now, True))
+    assert_true(stamps_racy(info_at(now - hour, now - hour), now - 2 * hour, True))
+    # Whole seconds: the file system may keep no more (two apart at most).
+    var whole = 1_800_000_000 * second
+    assert_true(stamps_racy(info_at(whole - second, now - hour), whole + 500 * ms, True))
+    assert_true(stamps_racy(info_at(whole - hour + 1, whole - second), whole + 500 * ms, True))
+    assert_false(stamps_racy(info_at(whole - 3 * second, whole - 3 * second), whole + 500 * ms, True))
+    # Another machine's clock.
+    assert_true(stamps_racy(info_at(now - 1500 * ms, now - 1500 * ms), now, False))
+    assert_false(stamps_racy(info_at(now - 3 * second, now - 3 * second), now, False))
+    # Before 1970, and a clock that can't be read.
+    assert_false(stamps_racy(FileInfo(5, -86400, S_IFREG, 7, 5, now - hour), now, True))
+    assert_true(stamps_racy(info_at(now - hour, now - hour), 0, True))
+
+
+comptime IN_OPEN = UInt32(0x20)
+
+
+def _watch_z(fd: Int, z: List[UInt8]) -> Int:
+    return Int(external_call["inotify_add_watch", c_int](c_int(fd), z.unsafe_ptr(), IN_OPEN))
+
+
+def count_opens(fd: Int, wds: List[Int]) -> List[Int]:
+    """How many times each watched file has been opened since the last
+    call (one of several opens nobody read in between would count once:
+    read after each request)."""
+    var counts = List[Int](length=len(wds), fill=0)
+    var events = List[UInt8](length=4096, fill=0)
+    while True:
+        var n = watch_read(fd, Int(events.unsafe_ptr()), len(events))
+        if n <= 0:
+            break
+        var at = 0
+        while at + 16 <= n:
+            var e = Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=Int(events.unsafe_ptr()) + at)
+            var wd = Int(Int32(e[unsafe_offset=0]))
+            var name_len = Int(e[unsafe_offset=3])
+            for k in range(len(wds)):
+                if wds[k] == wd:
+                    counts[k] += 1
+            at += 16 + name_len
+    _ = events^
+    return counts^
+
+
+def wait_until_older(path: String) raises:
+    """Until the file's times are old by the clock files are stamped by,
+    which is read off a file written now. A wait for that clock, however
+    long it takes; the caller's assertions are of counts."""
+    comptime second = 1_000_000_000
+    var info = stat(path)
+    var newest = max(info.ctime, info.mtime * second + info.mtime_ns)
+    var margin = 100_000_000
+    if info.mtime_ns == 0 or info.ctime % second == 0:
+        margin = 2_500_000_000
+    while True:
+        write_file(ROOT + "/tmp.txt", "x")
+        if stat(ROOT + "/tmp.txt").ctime > newest + margin:
+            return
+        sleep(0.005)
+
+
+def test_a_copy_as_new_as_its_file_is_read_again() raises:
+    """What a check costs, counted in opens of the files (the test's own
+    watch on each): a copy made when its file's times were new, or ahead
+    of the clock, is read again by a check that finds those times
+    unchanged, a twin's like a file's, and no longer once it has been read
+    with them old; a copy of an old file is never read again, and no copy
+    is while nothing happens under the root."""
+    comptime if not CompilationTarget.is_linux():
+        return
+    else:
+        setup()
+        if not watchable(ROOT):
+            teardown()
+            return
+        comptime second = 1_000_000_000
+        var ahead = FileInfo(0, 4_102_444_800, S_IFREG, 0, 500, 0)  # 2100
+        var old = FileInfo(0, 1_000_000_000, S_IFREG, 0, 500, 0)  # 2001
+        write_file(ROOT + "/a.txt.br", "BR-ONE")
+        set_mtime(ROOT + "/a.txt.br", ahead)
+        set_mtime(ROOT + "/sub/b.css", ahead)
+        wait_until_older(ROOT + "/a.txt")
+        var server = start_precompressed()
+        var p = server.port()
+        var fd = Int(external_call["inotify_init1", c_int](c_int(0x800 | 0x80000)))
+        var wds = List[Int]()
+        wds.append(_watch_z(fd, _cstr(ROOT + "/a.txt")))
+        wds.append(_watch_z(fd, _cstr(ROOT + "/a.txt.br")))
+        wds.append(_watch_z(fd, _cstr(ROOT + "/sub/b.css")))
+        var br = "Accept-Encoding: br\r\n"
+        var opens = List[String]()
+        var bodies = String()
+        # 0 the copies are made; 1 nothing has happened; 2 something has,
+        # elsewhere under the root; 3 the two files ahead of the clock are
+        # given old times, just now; 4 those times are old, and something
+        # happens; 5 something happens again.
+        for step in range(6):
+            if step == 2 or step == 5:
+                write_file(ROOT + "/tmp.txt", "y")
+            elif step == 3:
+                set_mtime(ROOT + "/a.txt.br", old)
+                set_mtime(ROOT + "/sub/b.css", old)
+            elif step == 4:
+                wait_until_older(ROOT + "/sub/b.css")
+            var twin = get(p, req("GET", "/a.txt", br))
+            var css = get(p, req("GET", "/sub/b.css", br))
+            var c = count_opens(fd, wds)
+            opens.append(String(c[0], " ", c[1], " ", c[2]))
+            if twin.text() != "BR-ONE" or css.text() != "body{}":
+                bodies += String(step, " ")
+        close_file(fd)
+        server.stop()
+        _ = server.join()
+        teardown()
+        assert_true(wds[0] >= 0 and wds[1] >= 0 and wds[2] >= 0)
+        assert_equal(bodies, "")
+        # a.txt, a.txt.br, sub/b.css
+        assert_equal(opens[0], "1 1 1")
+        assert_equal(opens[1], "0 0 0")
+        assert_equal(opens[2], "0 1 1")
+        assert_equal(opens[3], "0 1 1")
+        assert_equal(opens[4], "0 1 1")
+        assert_equal(opens[5], "0 0 0")
 
 
 def follows_another_link(cache_bytes: Int) raises:

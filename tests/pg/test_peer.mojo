@@ -17,16 +17,23 @@
 # doesn't have, read by the application. Bytes that aren't UTF-8 where
 # the driver reads text: SCRAM's messages, an error's fields, `sqlstate`,
 # a transaction's error.
+#
+# The pool, against a peer that takes every connection that comes and
+# counts them, on a clock the test moves: the cap a refusal for want of
+# slots (53300) leaves a worker with, and the cap it has once that
+# refusal's time is over; the connections opened, and the clock's time
+# gone, when a connection is lost and when one after another fails.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.client.outcome import TaskOutcome
-from mojo_http.net import SharedListener
+from mojo_http.net import SharedListener, TcpStream
 from mojo_http.http.parser import utf8_valid
 from mojo_http.pg import Batch, BatchRows, Postgres, Rows, sqlstate
-from mojo_http.pg.client import ERR_PG, ERR_PG_AUTH, ERR_PG_PROTOCOL, PgConfig
+from mojo_http.pg.client import ERR_PG, ERR_PG_AUTH, ERR_PG_PROTOCOL, LIMIT_HOLD_NS, PgConfig
 from mojo_http.pg.wire import begin, finish, get_i32, get_u8, put_bytes, put_cstr, put_i16, put_i32
-from mojo_http.runtime import Runtime, now_ns, spawn
+from mojo_http.runtime import Runtime, now_ns, sleep_ns, spawn
+from mojo_http.runtime.io import ERR_TIMED_OUT
 
 comptime PASSWORD = "sesame-in-the-clear"
 
@@ -131,10 +138,14 @@ comptime ScriptPtr = Pointer[Script, MutUntrackedOrigin]
 
 
 def _heard(ref s: Script, kind: Int) -> Int:
+    return _heard_in(s.heard, kind)
+
+
+def _heard_in(ref heard: List[UInt8], kind: Int) -> Int:
     """Messages of `kind` among the whole ones heard (kind 0: the startup
     message, which has no type byte and comes first)."""
-    var p = Int(s.heard.unsafe_ptr())
-    var n = len(s.heard)
+    var p = Int(heard.unsafe_ptr())
+    var n = len(heard)
     if n < 4 or n < get_i32(p):
         return 0
     if kind == 0:
@@ -1236,6 +1247,297 @@ def test_a_column_the_result_doesnt_have_reads_as_null() raises:
     play(nothing)
     assert_equal(nothing.results, 0)
     assert_equal(nothing.past, NOT_THERE)
+
+
+# ------------------------------------------------------------------ the pool
+
+comptime FAR_NS = 3_600_000_000_000
+"""Longer than any wait of the client's: the peer's own waits never end
+one of these tests."""
+
+
+struct Crowd(Movable):
+    """A peer for every connection that comes: what it does with each, and
+    what it and the test's task saw."""
+
+    var refuse: Int
+    """The first this many are refused when they start: FATAL, `code`."""
+    var code: String
+    var stray: Int
+    """A ReadyForQuery nothing asked for: 1 after each login, 2 after each
+    query's answer. The client ends a connection that says one."""
+    var most: Int
+    """Connections past this many are taken and told nothing."""
+    var heard: List[List[UInt8]]
+    """What each connection's client sent."""
+    var says: List[List[UInt8]]
+    """What each is being told now."""
+    var stage: List[Int]
+    """0: its startup message is due; 1: logged in; 2: nothing more."""
+    var answered: List[Int]
+    """The queries each has answered."""
+    var notes: List[Int]
+    """What the test's task wrote down, in order."""
+
+    def __init__(out self):
+        self.refuse = 0
+        self.code = String("53300")
+        self.stray = 0
+        self.most = 1000
+        self.heard = List[List[UInt8]]()
+        self.says = List[List[UInt8]]()
+        self.stage = List[Int]()
+        self.answered = List[Int]()
+        self.notes = List[Int]()
+
+    def came(self) -> Int:
+        """The connections taken."""
+        return len(self.heard)
+
+    def noted(self) -> String:
+        var out = String()
+        for i in range(len(self.notes)):
+            out += String(" " if i > 0 else "", self.notes[i])
+        return out^
+
+
+comptime CrowdPtr = Pointer[Crowd, MutUntrackedOrigin]
+
+
+@no_inline
+def _crowd_came(at: Int) -> Int:
+    """Another connection: its number, from 0."""
+    var c = CrowdPtr(unsafe_from_address=at)
+    c[].heard.append(List[UInt8]())
+    c[].says.append(List[UInt8]())
+    c[].stage.append(0)
+    c[].answered.append(0)
+    return len(c[].heard) - 1
+
+
+@no_inline
+def _crowd_keep(at: Int, k: Int, p: Int, n: Int):
+    put_bytes(CrowdPtr(unsafe_from_address=at)[].heard[k], p, n)
+
+
+@no_inline
+def _crowd_due(at: Int, k: Int) -> Int:
+    """What connection `k` is to be told now, made ready in `says[k]`: its
+    length, 0 for nothing yet."""
+    var c = CrowdPtr(unsafe_from_address=at)
+    var say = List[UInt8]()
+    if c[].stage[k] == 0:
+        if _heard_in(c[].heard[k], 0) == 0:
+            return 0
+        if k >= c[].most:
+            c[].stage[k] = 2
+        elif k < c[].refuse:
+            say = message("E", String("SFATAL\x00C", c[].code, "\x00Mnot now\x00\x00"))
+            c[].stage[k] = 2
+        else:
+            say = login()
+            if c[].stray == 1:
+                say.extend(Span(message("Z", "I")))
+            c[].stage[k] = 1
+    elif c[].stage[k] == 1:
+        # Each Sync is a query: one row, as a server would answer it.
+        var asked = _heard_in(c[].heard[k], 83)
+        while c[].answered[k] < asked:
+            say.extend(Span(described(1)))
+            var cells = List[String]()
+            cells.append("1")
+            say.extend(Span(row(cells)))
+            say.extend(Span(complete("SELECT 1")))
+            say.extend(Span(message("Z", "I")))
+            if c[].stray == 2:
+                say.extend(Span(message("Z", "I")))
+            c[].answered[k] += 1
+    var n = len(say)
+    c[].says[k] = say^
+    return n
+
+
+@no_inline
+def _crowd_say(at: Int, k: Int) -> Int:
+    return Int(CrowdPtr(unsafe_from_address=at)[].says[k].unsafe_ptr())
+
+
+@no_inline
+def _note(at: Int, value: Int):
+    CrowdPtr(unsafe_from_address=at)[].notes.append(value)
+
+
+__async def crowd_serve(stream: TcpStream, at: Int, k: Int) -> Int:
+    """One connection of the crowd's, until its client has gone."""
+    var room = List[UInt8](length=65536, fill=0)
+    var buf = Int(room.unsafe_ptr())
+    while True:
+        var n = _crowd_due(at, k)
+        if n > 0:
+            var w = __await stream.write_all(_crowd_say(at, k), n)
+            if not w.ok():
+                break
+            continue
+        var r = __await stream.read_until(buf, 65536, now_ns() + FAR_NS)
+        if not r.ok() or r.n == 0:
+            break
+        _crowd_keep(at, k, buf, r.n)
+    stream.close()
+    _ = room^
+    return 0
+
+
+__async def crowd(shared: SharedListener, at: Int) -> Int:
+    """Take connections until cancelled, each served by a task of its own."""
+    var l = shared.attach()
+    while True:
+        var a = __await l.accept()
+        if not a.ok():
+            break
+        spawn(crowd_serve(a.stream, at, _crowd_came(at))).detach()
+    l.close()
+    return 0
+
+
+__async def ask(db: Int, at: Int) -> Int:
+    """One query; how it ended goes in the notes (0: with rows)."""
+    var o = __await _Db(unsafe_from_address=db)[].query("SELECT 1", now_ns() + 5_000_000_000)
+    _note(at, 0 if o.is_success() else o.error.code)
+    return 0
+
+
+__async def three_at_once(db: Int, at: Int) -> Int:
+    """Three queries outstanding together: a pool with room opens a
+    connection for each that finds the others busy."""
+    var a = spawn(ask(db, at))
+    var b = spawn(ask(db, at))
+    var c = spawn(ask(db, at))
+    _ = __await a^.join()
+    _ = __await b^.join()
+    _ = __await c^.join()
+    return 0
+
+
+__async def refused_then_room(l: SharedListener, db: Int, at: Int) -> Int:
+    var taking = spawn(crowd(l, at))
+    _ = __await ask(db, at)  # the connection the server refuses
+    _note(at, _Db(unsafe_from_address=db)[].limit())
+    _ = __await three_at_once(db, at)
+    _note(at, _Db(unsafe_from_address=db)[].connections())
+    # The refusal's time, but for a millisecond: it still holds.
+    _ = __await sleep_ns(LIMIT_HOLD_NS - 1_000_000)
+    _note(at, _Db(unsafe_from_address=db)[].limit())
+    _ = __await three_at_once(db, at)
+    _note(at, _Db(unsafe_from_address=db)[].connections())
+    # Over: the configuration's cap again.
+    _ = __await sleep_ns(1_000_000)
+    _note(at, _Db(unsafe_from_address=db)[].limit())
+    _ = __await three_at_once(db, at)
+    _note(at, _Db(unsafe_from_address=db)[].connections())
+    _Db(unsafe_from_address=db)[].close()
+    taking.cancel()
+    _ = __await taking^.join()
+    return 0
+
+
+def test_a_refusal_for_want_of_slots_lowers_the_cap_for_a_while() raises:
+    # The first connection is refused with 53300 before anything is
+    # authenticated: the worker keeps to what it has open (one connection
+    # at least) for LIMIT_HOLD_NS, and then `max_conns` is its cap again.
+    # Kept for good, one such message, from whoever answered at the
+    # database's address or from a server full for a moment, left the
+    # worker with one connection until the process ended. The clock is
+    # the test's: it moves when every task waits.
+    var seen = Crowd()
+    seen.refuse = 1
+    var l = SharedListener.bind("127.0.0.1", 0)
+    var config = PgConfig.parse(String("postgres://app:", PASSWORD, "@127.0.0.1:", l.local_port(), "/app?sslmode=disable"))
+    config.max_conns = 4
+    var db = Postgres(config^)
+    assert_equal(db.limit(), 4)
+    var rt = Runtime(manual_clock=True)
+    _ = rt.block_on(refused_then_room(l, Int(Pointer(to=db)), Int(Pointer(to=seen))))
+    l.close()
+    _ = db  # lint: ok
+    # The refused query (ERR_PG); a cap of 1; three queries answered, on
+    # one connection; the same a millisecond before the time is over;
+    # then a cap of 4, three answered, and three connections: the one
+    # there was, and one for each query that found it busy.
+    assert_equal(seen.noted(), String(ERR_PG, " 1 0 0 0 1 1 0 0 0 1 4 0 0 0 3"))
+    # In all: the one refused, the one the lower cap allowed, two more.
+    assert_equal(seen.came(), 4)
+
+
+__async def one_after_another(l: SharedListener, db: Int, at: Int, queries: Int, deadline_ns: Int) -> Int:
+    """This many queries, each begun when the one before has ended, each
+    with `deadline_ns` to end in: how each ended, then the connections the
+    peer has taken and the milliseconds gone on the clock."""
+    var taking = spawn(crowd(l, at))
+    var began = now_ns()
+    var i = 0
+    while i < queries:
+        var o = __await _Db(unsafe_from_address=db)[].query("SELECT 1", now_ns() + deadline_ns)
+        _note(at, 0 if o.is_success() else o.error.code)
+        i += 1
+    _note(at, CrowdPtr(unsafe_from_address=at)[].came())
+    _note(at, (now_ns() - began) // 1_000_000)
+    _Db(unsafe_from_address=db)[].close()
+    taking.cancel()
+    _ = __await taking^.join()
+    return 0
+
+
+def crowded(mut seen: Crowd, queries: Int, deadline_ns: Int) raises:
+    """Run the queries, one worker and its pool, against a peer doing what
+    `seen` says, on a clock that moves when every task waits."""
+    var l = SharedListener.bind("127.0.0.1", 0)
+    var config = PgConfig.parse(String("postgres://app:", PASSWORD, "@127.0.0.1:", l.local_port(), "/app?sslmode=disable"))
+    config.max_conns = 4
+    var db = Postgres(config^)
+    var rt = Runtime(manual_clock=True)
+    _ = rt.block_on(one_after_another(l, Int(Pointer(to=db)), Int(Pointer(to=seen)), queries, deadline_ns))
+    l.close()
+    _ = db  # lint: ok
+
+
+def test_a_connection_lost_is_replaced_at_once() raises:
+    # Every connection answers one query and then says what ends it (a
+    # server that restarts between queries, or closes what is idle). Each
+    # query finds the pool empty and has a new connection at once: five
+    # queries, five connections, and no time gone, since each connection
+    # answered before it was lost.
+    var seen = Crowd()
+    seen.stray = 2
+    crowded(seen, 5, 2_000_000_000)
+    assert_equal(seen.noted(), "0 0 0 0 0 5 0")
+
+
+def test_a_connection_that_dies_ready_is_replaced_after_a_wait() raises:
+    # Every connection logs in and at once says what ends it, with the
+    # query still to send: the query goes to a new connection, which does
+    # the same. One after another as fast as the peer answered, that was
+    # as many connections as fit in the query's deadline. The second is
+    # made at once, the third 100 ms after the second failed, then 200,
+    # 400 and 800 ms: six in the query's two seconds (the seventh would
+    # begin at 3.1 s), and the deadline ends the query. The peer stops
+    # answering at forty, so that the count is one without the waits too.
+    var seen = Crowd()
+    seen.stray = 1
+    seen.most = 40
+    crowded(seen, 1, 2_000_000_000)
+    assert_equal(seen.noted(), String(ERR_TIMED_OUT, " 6 2000"))
+
+
+def test_a_server_that_refuses_is_asked_again_after_a_wait() raises:
+    # A server that is starting up refuses every connection (57P03). Each
+    # query fails with what the server said. The first two connect at
+    # once; the third waits 100 ms, the fourth 200, the fifth 400: five
+    # connections for five queries, in 700 ms of the clock.
+    var seen = Crowd()
+    seen.refuse = 1000
+    seen.code = String("57P03")
+    crowded(seen, 5, 2_000_000_000)
+    assert_equal(seen.noted(), String(ERR_PG, " ", ERR_PG, " ", ERR_PG, " ", ERR_PG, " ", ERR_PG, " 5 700"))
 
 
 def main() raises:

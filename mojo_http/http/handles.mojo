@@ -50,7 +50,7 @@ from mojo_http.net.transport import (
     TransportOps,
     transport_ops,
 )
-from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
@@ -769,7 +769,7 @@ struct Context(TrivialRegisterPassable):
         """Awaitable: `Status.OK` after `ms`, or `Status.CANCELLED` if the
         task is cancelled or the request is (or gets) over: a stale context
         doesn't wait at all."""
-        return CtxSleep(self._h, self._g, self.now_ns() + ms * 1_000_000)
+        return CtxSleep(self._h, self._g, deadline_after(self.now_ns(), ms_to_ns(ms)))
 
     def sleep_until(self, deadline_ns: Int) -> CtxSleep:
         return CtxSleep(self._h, self._g, deadline_ns)

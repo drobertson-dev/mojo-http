@@ -46,6 +46,7 @@ from mojo_http.http import ServerConfig, WebSocket
 from mojo_http.http.websocket import WsOp
 from mojo_http.pg import Params, Postgres, Rows, Transaction
 from mojo_http.runtime import Hub, Mailbox, now_ns, sleep_ms, spawn
+from mojo_http.platform.clock import deadline_after, scaled
 from mojo_http.tls.crypto import random_bytes
 
 
@@ -686,7 +687,7 @@ def last_event(events: ServerEvents, code: Int) -> String:
 
 @no_inline
 def soon(seconds: Int) -> Int:
-    return now_ns() + seconds * 1_000_000_000
+    return deadline_after(now_ns(), scaled(seconds, 1_000_000_000))
 
 
 @no_inline

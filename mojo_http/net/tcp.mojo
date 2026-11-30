@@ -84,6 +84,7 @@ from mojo_http.runtime.io import (
     errno_code,
     src_at,
 )
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from mojo_http.runtime.io_wait import (
     io_begin_sleep,
     io_begin_wait,
@@ -886,7 +887,7 @@ def _connect_retry_or_fail(op: _OpPtr, code: Int) -> Int:
         op[].attempts_left -= 1
         op[].phase = 2
         var ex = exec_at(op[].executor)
-        return io_begin_sleep(op[].executor, ex[].now() + op[].retry_delay_ns)
+        return io_begin_sleep(op[].executor, deadline_after(ex[].now(), op[].retry_delay_ns))
     return code
 
 
@@ -1019,5 +1020,5 @@ def connect(
         Int(current_executor()),
         deadline_ns,
         attempts,
-        retry_delay_ms * 1_000_000,
+        ms_to_ns(retry_delay_ms),
     )

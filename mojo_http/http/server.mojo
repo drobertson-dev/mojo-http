@@ -88,7 +88,7 @@ from mojo_http.net.transport import (
     TransportOps,
     transport_ops,
 )
-from mojo_http.platform.clock import monotonic_ns
+from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
@@ -434,6 +434,15 @@ struct ServerCtx(Movable):
     """The application (shared by every worker; see `app.mojo`)."""
     var resolve: Resolver
     var config: ServerConfig
+    var idle_ns: Int
+    var request_ns: Int
+    var write_ns: Int
+    var body_idle_ns: Int
+    var body_deadline_ns: Int
+    var ws_message_ns: Int
+    """`config`'s timeouts in nanoseconds (`ms_to_ns`: one too long for the
+    clock is `NEVER_NS`), worked out here once: a request's deadlines are each
+    the worker's clock and one of these (`deadline_after`)."""
     var date: DateCache
     var body_hint: Int
     """The size of the last buffered body a handler wrote on this worker: the next
@@ -518,6 +527,12 @@ struct ServerCtx(Movable):
         self.app = app
         self.resolve = resolve
         self.config = config
+        self.idle_ns = ms_to_ns(config.idle_timeout_ms)
+        self.request_ns = ms_to_ns(config.request_timeout_ms)
+        self.write_ns = ms_to_ns(config.write_timeout_ms)
+        self.body_idle_ns = ms_to_ns(config.body_idle_timeout_ms)
+        self.body_deadline_ns = ms_to_ns(config.body_deadline_ms)
+        self.ws_message_ns = ms_to_ns(config.ws_message_timeout_ms)
         self.date = DateCache(config.date_header)
         self.body_hint = 256
         self.alt_svc = ByteBuf(48)
@@ -1175,7 +1190,7 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
                 c[].ext_data = data
                 c[].ext_left = m
                 c[].resp_bytes += m
-                c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+                c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
                 var direct = _send_ext(c)
                 if direct == IO_PENDING and c[].ext_left > 0 and not stable:
                     c[].stream_out.append(c[].ext_data, c[].ext_left)
@@ -1200,7 +1215,7 @@ def _h1_send_step(ca: Int, data: Int, n: Int, fd: Int, offset: Int, resumed: Boo
             if c[].stream_chunked:
                 c[].stream_out.append_str("\r\n")
             c[].resp_bytes += m
-        c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+        c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
     if c[].ext_left > 0:
         return _send_ext(c)  # resumed: stream_out, then the caller's bytes
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
@@ -1547,9 +1562,9 @@ def _h1_body_step(c: ConnPtr, all: Bool, resumed: Bool) -> Int:
         var now = _now_ns(c)
         if c[].wait_since < 0:
             c[].wait_since = now
-        var deadline = c[].wait_since + cfg.body_idle_timeout_ms * 1_000_000
+        var deadline = deadline_after(c[].wait_since, _ctx(c[].ctx)[].body_idle_ns)
         if cfg.body_deadline_ms > 0:
-            deadline = min(deadline, c[].body_start + cfg.body_deadline_ms * 1_000_000)
+            deadline = min(deadline, deadline_after(c[].body_start, _ctx(c[].ctx)[].body_deadline_ns))
         if deadline <= now:
             return ERR_TIMED_OUT
         c[].deadline = deadline
@@ -1821,7 +1836,7 @@ def _error_response(c: ConnPtr, code: Int):
     c[].resp_body.append_str(reason_phrase(code))
     c[].resp_body.append_str("\n")
     _assemble(c)
-    c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
     c[].state = S_WRITE
 
 
@@ -1834,7 +1849,7 @@ def _dispatch(ca: Int):
     if c[].resp_overflow or (not c[].streaming and _declared_mismatch(c)):
         _error_response(c, 500)
         return
-    c[].deadline = _now_ns(c) + ctx[].config.write_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(_now_ns(c), ctx[].write_ns)
     var code = c[].status
     if c[].streaming and not (code == 204 or code == 304):
         _assemble_stream_head(c)
@@ -1944,7 +1959,7 @@ def _task_done(c: ConnPtr, returned_ok: Bool):
     if not _finish_body(c):
         c[].keep_alive = False
         c[].unread = True
-    c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
     if c[].head_out:
         c[].streaming = False
         var declared = c[].declared_len >= 0
@@ -1981,18 +1996,18 @@ def _start_next_request(c: ConnPtr):
 def _set_read_deadline(c: ConnPtr):
     """Request timeout once the next request's first byte is here, idle
     timeout before that."""
-    var cfg = _ctx(c[].ctx)[].config
+    var cx = _ctx(c[].ctx)
     var now = _now_ns(c)
     if c[].request_started:
-        c[].deadline = now + cfg.request_timeout_ms * 1_000_000
+        c[].deadline = deadline_after(now, cx[].request_ns)
     else:
-        c[].deadline = now + cfg.idle_timeout_ms * 1_000_000
+        c[].deadline = deadline_after(now, cx[].idle_ns)
 
 
 def _begin_flush(c: ConnPtr):
     """Send the pending responses (write timeout), then resume reading."""
     c[].flush_return = c[].state
-    c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
     c[].state = S_FLUSH
 
 
@@ -2001,7 +2016,7 @@ def _on_eof(c: ConnPtr):
     c[].peer_eof = True
     if c[].out.readable() > 0:
         c[].keep_alive = False
-        c[].deadline = _now_ns(c) + _ctx(c[].ctx)[].config.write_timeout_ms * 1_000_000
+        c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
         c[].state = S_WRITE
     else:
         c[].state = S_CLOSE
@@ -2101,7 +2116,7 @@ def _head_wait(c: ConnPtr, cfg: ServerConfig, avail: Int, undecided: Bool) -> In
     if r > 0 and not c[].request_started:
         c[].request_started = True
         c[].head_since = _now_ns(c)
-        c[].deadline = c[].head_since + cfg.request_timeout_ms * 1_000_000
+        c[].deadline = deadline_after(c[].head_since, _ctx(c[].ctx)[].request_ns)
     if r == 0:
         _on_eof(c)  # clean between requests
     elif r < 0:
@@ -2268,7 +2283,7 @@ def _in_stream_wait(c: ConnPtr, cfg: ServerConfig) -> Int:
     else:
         c[].keep_alive = False  # close-delimited (HTTP/1.0) or failed
     c[].resp_done = ok
-    c[].deadline = _now_ns(c) + cfg.write_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(_now_ns(c), _ctx(c[].ctx)[].write_ns)
     c[].state = S_WRITE
     return _RUN_ON
 
@@ -2436,7 +2451,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
     task_hint(c[].task, addr)
     c[].h2_probe = cx[].config.h2
-    c[].deadline = ex[].now() + cx[].config.idle_timeout_ms * 1_000_000
+    c[].deadline = deadline_after(ex[].now(), cx[].idle_ns)
     if tx_state < 0:
         c[].state = S_CLOSE  # the transport refused the connection
     return addr

@@ -101,6 +101,7 @@ from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws
 from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE, TcpTransport
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release, raw_set_joiner
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_budget_yield, io_wake_check
@@ -491,9 +492,9 @@ struct H2(Movable):
         self.max_head = cfg.max_head
         self.max_body = cfg.max_body
         self.max_requests = cfg.max_requests_per_conn
-        self.request_ns = cfg.request_timeout_ms * 1_000_000
-        self.idle_ns = cfg.idle_timeout_ms * 1_000_000
-        self.write_ns = cfg.write_timeout_ms * 1_000_000
+        self.request_ns = ms_to_ns(cfg.request_timeout_ms)
+        self.idle_ns = ms_to_ns(cfg.idle_timeout_ms)
+        self.write_ns = ms_to_ns(cfg.write_timeout_ms)
 
 
 comptime H2Ptr = Pointer[H2, MutUntrackedOrigin]
@@ -726,7 +727,7 @@ def _open_slot(h: H2Ptr, sid: Int) -> Int:
     s[].ctx = _ctx_get(h, i)
     s[].recv_window = DEFAULT_WINDOW
     s[].send_window = h[].peer_window
-    s[].deadline = _now(h) + h[].request_ns
+    s[].deadline = deadline_after(_now(h), h[].request_ns)
     h[].active.append(i)
     h[].open_count += 1
     h[].started += 1
@@ -2585,9 +2586,9 @@ def h2_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
     var now = _now(h)
     if sc[].wait_since < 0:
         sc[].wait_since = now
-    var deadline = sc[].wait_since + cfg.body_idle_timeout_ms * 1_000_000
+    var deadline = deadline_after(sc[].wait_since, _ctx(sc[].ctx)[].body_idle_ns)
     if cfg.body_deadline_ms > 0:
-        deadline = min(deadline, sc[].body_start + cfg.body_deadline_ms * 1_000_000)
+        deadline = min(deadline, deadline_after(sc[].body_start, _ctx(sc[].ctx)[].body_deadline_ns))
     if deadline <= now:
         return ERR_TIMED_OUT
     var tok = ex[].begin_wait()
@@ -2793,7 +2794,7 @@ def _next_deadline(h: H2Ptr) -> Int:
         return h[].linger_until
     var d = -1
     if h[].write_since >= 0:
-        d = h[].write_since + h[].write_ns
+        d = deadline_after(h[].write_since, h[].write_ns)
     if h[].stall.until >= 0 and (d < 0 or h[].stall.until < d):
         d = h[].stall.until
     for k in range(len(h[].active)):
@@ -2804,7 +2805,7 @@ def _next_deadline(h: H2Ptr) -> Int:
             if s[].stall.until >= 0 and (d < 0 or s[].stall.until < d):
                 d = s[].stall.until
     if h[].open_count == 0 and h[].closing == _RUNNING:
-        var idle = h[].idle_since + h[].idle_ns
+        var idle = deadline_after(h[].idle_since, h[].idle_ns)
         if d < 0 or idle < d:
             d = idle
     return d
@@ -2845,7 +2846,7 @@ def _on_timer(h: H2Ptr):
     if h[].lingering:
         h[].linger_left = 0  # long enough
         return
-    if h[].write_since >= 0 and now >= h[].write_since + h[].write_ns:
+    if h[].write_since >= 0 and now >= deadline_after(h[].write_since, h[].write_ns):
         _lost(h)  # the peer stopped reading
         return
     for k in range(len(h[].active)):
@@ -2862,7 +2863,7 @@ def _on_timer(h: H2Ptr):
                 _abort(h, i, CANCEL)  # a WebSocket's close didn't come
     if h[].stall.due(now):
         _settle_stall(h, now)
-    if h[].open_count == 0 and h[].closing == _RUNNING and now >= h[].idle_since + h[].idle_ns:
+    if h[].open_count == 0 and h[].closing == _RUNNING and now >= deadline_after(h[].idle_since, h[].idle_ns):
         _drain(h)
 
 

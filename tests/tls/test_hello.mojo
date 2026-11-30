@@ -505,6 +505,7 @@ def test_rsa_pss_hash_follows_the_client() raises:
         var chosen = Negotiated(0, 0, 0, 0, 0, 0, 0)
         assert_equal(negotiate(Int(msg.unsafe_ptr()), ch, 0x0804, HTTP11, chosen), 0)
         assert_equal(chosen.sig_scheme, scheme)
+        _ = msg^
 
 
 def digest_of(msg: List[UInt8]) -> String:

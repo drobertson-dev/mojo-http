@@ -367,6 +367,9 @@ spawning is the server's own (`mojo_http`) and outside the contract.
 | `idle_timeout_ms` | a keep-alive connection with no request in progress |
 | shutdown `grace_ms` | section 10 |
 
+A limit longer than the clock can count (146 years of milliseconds) is no
+limit: the time it would end at doesn't come.
+
 More on the body idle timer:
 - The idle limit runs while a read waits. It is renewed by body data
   arriving, not by framing alone and not by calling `read` again.

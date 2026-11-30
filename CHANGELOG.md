@@ -2,6 +2,190 @@
 
 ## Unreleased
 
+- **The lint reports an owner that a function returned, and reads a
+  statement of several lines as one.** Inside a statement the lint
+  (`last-use-address`) knew an owner only by the `var` line that built
+  it, so `var x = make(n)` followed by `read(Int(x.unsafe_ptr()), len(x))`
+  passed: `x` is freed before `read` is called there as much as when a
+  constructor made it. It now reads every `def` of the files it is given
+  first, and takes for an owner what a function or a method of an owning
+  type returned (when all the `def`s of that name agree), a local of a
+  declared owning type, one another owner was moved into, and a parameter
+  taken `var` or `owned`. With those it reports the address of a member
+  of an owner, of a view of one (`Span(x)`, `x.as_bytes()`, a slice, a
+  `ref` into it), of a typed pointer to one turned into an `Int`, of an
+  owner given to a function that only returns its address, and of a
+  temporary. A call spread over several lines is one statement: a mention
+  on a continuation line no longer counts as a later one, nor does one
+  after a `return` or in another branch of the `if`; a local declared
+  before a loop and used in it is not reported. A typed pointer keeps its
+  owner alive and is not reported. `tests/lint/cases.mojo.txt` has the
+  shapes (34 to report, from 10); `docs/ASYNC-ENVELOPE.md` and the lint's
+  header say what it still cannot see: an owner from a function whose
+  `def` it was not given, from an operator, or behind a method that
+  returns an `Int` address.
+
+- **Tests: two TLS tests keep the buffers they pass by address.**
+  `test_x25519_exchange_agrees` gave the key exchange the addresses of
+  two lists where it last mentioned them, through a helper that returns
+  an address, and `test_rsa_pss_hash_follows_the_client`'s hello was
+  last mentioned where its address was taken. They are kept alive after
+  the calls now.
+
+- **The WebSocket client keeps the handshake's `Upgrade` value until it
+  has been compared.** `ws_answer` copied the response's `Upgrade` field
+  into a `String` and compared it by address in the statement that
+  mentioned it last, so by the language's rule the `String` had ended
+  before the comparison read it. No handshake was seen answered wrongly
+  for it; the value now lives until the comparison is done.
+
+- **A timeout written very large is a long timeout, not one already
+  past.** Settings in milliseconds were turned into nanoseconds by a
+  multiplication, and a deadline made by adding that to the clock. A
+  figure past what nanoseconds in an `Int` hold (about 292 years of
+  milliseconds; someone's "never") wrapped round, and for many such
+  figures the deadline lay in the past: with `idle_timeout_ms` so set a
+  connection was closed as it was accepted, with `request_timeout_ms` a
+  request that came in two pieces was answered 408, with
+  `write_timeout_ms` a response its reader was a moment slow to take was
+  cut short. `shutdown_grace_ms` was put right before; now one
+  conversion serves every such place (`mojo_http/platform/clock.mojo`:
+  `ms_to_ns` and `scaled`, which stop at `NEVER_NS`, 146 years, and
+  `deadline_after`, a sum that stops there too), and `grace_deadline_ns`
+  is written with it. The places: the server's `idle_timeout_ms`,
+  `request_timeout_ms`, `write_timeout_ms`, `body_idle_timeout_ms`,
+  `body_deadline_ms` and `ws_message_timeout_ms` over HTTP/1.1, HTTP/2
+  (its stalled responses' periods too) and HTTP/3; `Context.sleep_ms`,
+  `sleep_ms` and `sleep_ns`; `connect`'s `retry_delay_ms`; the
+  `connect_timeout_ms` of the upstream pool, the HTTP/2 and gRPC
+  clients, PostgreSQL (and its URL's `connect_timeout`, seconds) and
+  Redis; the reverse proxy's `stream_after_ms` and `stream_idle_ms`;
+  `MemoryCache.set`'s `ttl_ms` (so large, the entry was gone at once);
+  an `Api`'s `cleanup_timeout_ms`; a `grpc-timeout` in hours or minutes
+  (eight digits of hours are more than the clock holds); `RateLimit`'s
+  `per_seconds` (so large, the period wrapped to a nanosecond and
+  nothing was limited) and its burst; and `Sessions`' `max_age`, where
+  the age is now compared and nothing added (so large, every session had
+  expired). A value less than nothing does what it did: a time already
+  past (or, where 0 means none, none). The server's six timeouts are
+  worked out once for each worker (`ServerCtx.idle_ns` and the rest), so
+  a request's deadlines are an addition each where they were a
+  multiplication and an addition. Where the kernel has no
+  `epoll_pwait2`, a wait longer than `epoll_wait`'s milliseconds hold
+  (24 days) is held to that, and waited again.
+
+- **PostgreSQL: connections that fail one after another are tried again
+  more and more slowly.** A connection lost with queries still to send
+  had them moved to a new connection at once, and so did that one: a
+  server (or whoever answered at its address, before any
+  authentication) that took each connection and ended it was connected
+  to as fast as it answered, for as long as a query's deadline lasted,
+  dozens of times in two seconds on one machine. With the database
+  refusing connections, every query made its own attempt. The first
+  replacement is still made at once, so a server that restarts or
+  closes an idle connection costs no wait. When that one fails too,
+  with no query answered in between, the next is begun 100 ms later,
+  then 200 ms, doubling up to 5 s, and one at a time; a query answered
+  by a connection made since the last failure ends the waiting, and
+  connections lost together count as one failure. The queries that
+  need the connection wait with it, each until its own deadline, which
+  ends it as before; so a query sent while the database is down may now
+  take up to 5 s to fail (or finds the server back) where it failed at
+  once. Transactions' connections wait the same way; a listener's
+  already kept to one a second. `test_peer.mojo` counts, on a clock
+  the test moves: six connections in a query's two seconds against a
+  peer that ends each after its login; five connections and 700 ms for
+  five queries against one that refuses each; five connections and no
+  wait for five queries against one that answers a query and then
+  drops the connection.
+
+- **PostgreSQL: a server's "too many connections" lowers a worker's cap
+  for 15 seconds, not for good.** A connection refused during startup
+  with SQLSTATE `53300` set the worker's cap to the connections it had
+  open, one at least, and nothing raised it again. The refusal is read
+  before anything about the server is authenticated: over a path that
+  isn't verified (`sslmode=disable`, `prefer`, `require` without
+  `sslrootcert`), whoever answered at the database's address once left
+  that worker with one connection until the process ended, and so did an
+  honest server that was full for a moment. The lower cap now holds for
+  15 s (`LIMIT_HOLD_NS`); then `max_conns` is the cap again, the queries
+  and transactions that waited under the lower one go on, and a server
+  still full refuses the next connection and lowers it for another 15 s.
+  `Postgres.limit()` gives the calling worker's cap. `test_peer.mojo`
+  has a peer that takes every connection and counts them, on a clock the
+  test moves: a cap of 1 and one connection for three queries at once
+  after the refusal and a millisecond before its time is over, a cap of
+  4 and three connections after.
+
+- **`Static` no longer believes the times of a file it read while they
+  were new.** A worker's cached copy is known from the file by inode,
+  size, and modification and change times, and the kernel stamps a write
+  with its clock as of the last tick (1 to 10 ms apart; a file system
+  may keep less). A file served and then rewritten in place, to the same
+  length, within that tick kept every one of them, and the copy read
+  between the two writes was served until something else about the file
+  changed: the watch heard the second write, and the `stat` it prompted
+  found nothing different. A kernel that stamps a file finer once its
+  time has been read doesn't show it. A copy is now marked when
+  it is made if its file's modification or change time is less than 20 ms
+  old (two ticks of the slowest clock; 2 s if either is a whole second or
+  the file system is another machine's) or ahead of the clock, and a
+  check that finds a marked copy's times unchanged reads the file again,
+  until it has been read with them old: git's rule for an index entry as
+  new as its index. The clock is the one files are stamped by
+  (`stamp_clock_ns`: `CLOCK_REALTIME_COARSE`, no system call), so a
+  clock set back keeps a copy marked until it has passed the file's
+  times. A twin (`.br`, `.gz`) is held to the same. A request for a file
+  that hasn't changed costs what it did (counted: 4 system calls a
+  request with nothing happening under the root and 6 with something,
+  before and after, for an old file and for one just written once its
+  20 ms are over; within them, a check costs the read, 23). The tests:
+  `test_a_copy_as_new_as_its_file_is_read_again` counts the opens of
+  files whose times are set ahead of the clock and back
+  (`utimensat`), `test_two_writes_in_one_tick` rewrites a file as soon
+  as it is served until the kernel has left the same times five times,
+  `test_times_too_new_to_know_a_file_by` holds the rule to its edges,
+  and `test_follows_the_disk` no longer waits 50 ms before rewriting a
+  file under its old modification time.
+  `test_follows_the_disk_along_the_path` failed on about half its runs
+  where the clock is coarse, for this reason.
+
+- **A bounded repetition of one set in a `pattern=` costs a
+  thread or two a character whatever its bound.** Since each optional
+  copy of a bounded repetition leaves it directly, a search that isn't
+  anchored at its start has a thread for every count begun at an
+  earlier character: up to N of them a character for `x{1,N}`, each
+  position a new DFA state while they grow. One long run settles, and
+  the search goes back to the DFA; a text of repeated runs never does,
+  and such a `pattern=` with a bound past a few hundred cost its bound
+  in steps for every character of it: a megabyte body against a
+  repetition bounded at 2000 held a worker some twenty seconds, and
+  over a minute at 8000. Among the optional copies of one repetition
+  whose operand is a single set (`x{1,N}`, `[a-z0-9]{0,N}`, `\w{8,N}`,
+  `.{1,N}`), a search now keeps one thread, the one with the most
+  copies still to come (`Regex._keep_longest`, in both step loops).
+  That thread takes every count of characters the others could and
+  leaves the repetition for the same state at the same places, and a
+  search answers only match or no match (the API layer's `pattern=`
+  and CORS's `allow_origin_regex` are its callers, and neither is
+  given a position, a length or a capture), so no answer changes. Such
+  a repetition is now a thread or two a character and a handful of DFA
+  states on any text: the megabyte above takes hundredths of a second,
+  and the two million steps `x{1,2000}` cost at the start of a long run
+  are gone too. What still costs a count where the text can make it,
+  and is what it was: the copies a match must reach (`x{N}`, the M of
+  `x{M,N}`), an operand of several states (`(?:ab){1,N}`), and a
+  repetition of a group that holds one. [docs/API.md](docs/API.md)
+  ("What a bounded repetition costs") says which shapes are which.
+  `tests/regex/test_regex.mojo` counts the steps of the NFA's threads
+  over a text of runs (four a character, where it was a thousand) and
+  the DFA's transitions (five), holds every text of up to seven
+  characters over three letters against a simulation that keeps every
+  thread, for repetitions entered early and late, and has the counts
+  that are exact at both ends for the shapes left as they were. The
+  tests of a search that changes engine use an operand of two states
+  where they need the states to grow.
+
 - **Tests: a test program is built again only when what it is built
   from has changed.** Each test file is a program of its own, and
   building all 106 was most of what a run took, whatever had changed.

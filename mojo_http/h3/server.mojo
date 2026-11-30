@@ -85,6 +85,7 @@ from mojo_http.platform.socket import AF_INET, Ipv6, SockAddrIn6
 from mojo_http.quic.conn import STATE_CLOSING, QuicConn
 from mojo_http.quic.packet import get_varint, put_varint, varint_size
 from mojo_http.net.udp import UdpSocket
+from mojo_http.platform.clock import deadline_after
 from mojo_http.runtime.executor import current_executor
 from mojo_http.quic.server import QuicServer
 from mojo_http.runtime.executor import RawTask, exec_at, raw_cancel, raw_done, raw_release
@@ -1402,9 +1403,9 @@ def h3_body_step(ca: Int, all: Bool, resumed: Bool) -> Int:
     var now = ex[].now()
     if sc[].wait_since < 0:
         sc[].wait_since = now
-    var deadline = sc[].wait_since + cx[].config.body_idle_timeout_ms * 1_000_000
+    var deadline = deadline_after(sc[].wait_since, cx[].body_idle_ns)
     if cx[].config.body_deadline_ms > 0:
-        deadline = min(deadline, sc[].body_start + cx[].config.body_deadline_ms * 1_000_000)
+        deadline = min(deadline, deadline_after(sc[].body_start, cx[].body_deadline_ns))
     if deadline <= now:
         return ERR_TIMED_OUT
     hs[].waiter = ex[].begin_wait()

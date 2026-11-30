@@ -56,6 +56,7 @@ from mojo_http.runtime.io import ERR_TIMED_OUT
 
 from .parser import eq_ignore_case
 from .server import Request, Response
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .websocket import WS_TEXT, WebSocket, WsOp, close_code_ok
 
 comptime _X_ANSWERED = 10
@@ -98,7 +99,7 @@ def hop_by_hop(p: Int, n: Int, connection: StringSpan) -> Bool:
 @no_inline
 def _until(idle_ms: Int) -> Int:
     """A deadline that far from now (-1: none)."""
-    return current_executor()[].now() + idle_ms * 1_000_000 if idle_ms > 0 else -1
+    return deadline_after(current_executor()[].now(), ms_to_ns(idle_ms)) if idle_ms > 0 else -1
 
 
 @no_inline

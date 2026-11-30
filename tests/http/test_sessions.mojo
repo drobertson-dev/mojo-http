@@ -285,5 +285,13 @@ def test_many_requests_many_sessions() raises:
         assert_equal(client.get("/read").text(), String("n=", i, "\n"))
 
 
+def test_a_session_good_for_longer_than_the_clock_counts_is_kept() raises:
+    # (When it was written and how long it is good for used to be added, and a
+    # sum past the largest number was a time long ago: no session.)
+    var client = app(max_age=Int.MAX)
+    _ = client.get("/write?k=user&v=ada")
+    assert_equal(client.get("/read").text(), "user=ada\n")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

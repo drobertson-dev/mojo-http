@@ -76,6 +76,8 @@ that do end a connection are about a peer that has stopped moving:
 
 Raise `write_timeout_ms` for clients that read in bursts, and
 `ws_message_timeout_ms` with `ws_max_message` for large messages.
+None of them has a largest value: a figure past what the clock can count
+(146 years of milliseconds) is a timeout that doesn't come.
 
 One setting does bound the application's own time, and only when the
 server is told to stop: `shutdown_grace_ms` (10 s), how long a graceful

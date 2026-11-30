@@ -491,30 +491,46 @@ target.
   What a search remembers of its DFA is bounded (65 536 NFA states
   between its DFA states, about a megabyte), so such a pattern costs time
   and not memory. A search whose states stop growing goes back to the
-  DFA: `x{1,2000}` looked for anywhere in one long run of `x` costs the
-  two million steps of its first 2000 characters (some 50 ms) and
-  little after. A search whose states never stop growing is tried on
+  DFA: `(?:ab){1,1000}` looked for anywhere in one long run of `ab`
+  costs the two million steps of its first 2000 characters (some 50 ms)
+  and little after. A search whose states never stop growing is tried on
   the DFA again after stretches on the NFA that double, and costs a
   constant times what the NFA alone does: up to five times its steps on
   a text of a few hundred characters, under one and a half on a long
   one.
-- **A bounded repetition costs its bound, where the text can make it.**
-  The states of `x{1,N}` stop growing in one long run. They don't in a
-  text of repeated runs, each of which starts the copies again: a
-  `pattern=` that isn't anchored at its start, with a repetition
-  bounded at N, then costs about N steps a character from the text's
-  first to its last, whatever the search does, on the worker that has
-  the request. With a bound in the low hundreds that is nothing (a
+- **What a bounded repetition costs.** The upper bound of a repetition
+  of one set costs nothing: `x{1,N}`, `[a-z0-9]{0,N}`, `\w{8,N}`,
+  `.{1,N}` (a character, a class, `.`, or a group that is one of
+  those) are a thread or two a character and a handful of DFA states,
+  whatever N is, whatever the text, anchored or looked for anywhere.
+  Of the threads among such a repetition's optional copies a search
+  keeps one, the one with the most copies still to come: it matches
+  whatever the others would, and a search answers only whether there
+  is a match. Three shapes do cost a count, in steps for each
+  character, where the text can make it:
+  - **a count a match must reach**: `x{N}`, and the M of `x{M,N}`
+    (`x{8,2000}` counts to 8, `x{1000,2000}` to 1000);
+  - **an operand of several states**: `(?:ab){1,N}`, `(?:a|bc){0,N}`,
+    `(?:\d\d?){1,N}`, each count of which is a thread of its own;
+  - **a repetition of a group that holds a repetition**:
+    `(?:x{1,9}y?){1,N}` has the group's states N times over (the
+    repetition inside keeps one thread in each copy of the group).
+
+  Between `^` and `$` these are most often a thread a character too
+  (not an operand that can be counted in more than one way, such as
+  `(?:a|aa){1,N}`: its counts are all alive). Looked for anywhere,
+  their states stop growing in one long run, and the search goes back
+  to the DFA; they don't in a text of repeated
+  runs, each of which starts the counting again, and a `pattern=` that
+  isn't anchored at its start then costs about that count in steps a
+  character from the text's first to its last, on the worker that has
+  the request. With a count in the low hundreds that is nothing (a
   megabyte in hundredths of a second: a run's states all fit the
-  search's cache); past a few hundred it is seconds for a megabyte, and
-  with bounds in the thousands tens of seconds. A body may be a
-  megabyte by default. So keep the bounds in a `pattern=` in the low
-  hundreds where the text's length isn't bounded, or bound the text
-  (`max_length`, which is checked before the pattern): a bound of 2000
-  on a text of at most 2000 characters is the two million steps above
-  and no more. One repetition of a class between `^` and `$` has no
-  such cost, whatever its bound: `^[a-zA-Z0-9 ]{1,8000}$` is a thread
-  or two a character.
+  search's cache); past a few hundred states it is seconds for a
+  megabyte, some ten at a count of 2000. A body may be a megabyte by
+  default. So where a `pattern=` has one of these three, keep its count
+  in the low hundreds if the text's length isn't bounded, or bound the
+  text (`max_length`, which is checked before the pattern).
 - **`pattern=""`** is a pattern. It matches everything, and the document
   shows `"pattern": ""`.
 

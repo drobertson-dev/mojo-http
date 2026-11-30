@@ -67,6 +67,7 @@ from mojo_http.runtime.io import ERR_CANCELLED, ERR_TIMED_OUT
 from .handles import BodyRead
 from .parser import eq_ignore_case
 from .relay import hop_by_hop
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from .server import Request, Response
 
 comptime H2X_UNREACHED = 2
@@ -91,12 +92,12 @@ comptime _UP_STOP = -1000
 @no_inline
 def _until(ms: Int) -> Int:
     """A deadline that far from now (-1: none)."""
-    return current_executor()[].now() + ms * 1_000_000 if ms > 0 else -1
+    return deadline_after(current_executor()[].now(), ms_to_ns(ms)) if ms > 0 else -1
 
 
 @no_inline
 def _until_ns(ns: Int) -> Int:
-    return current_executor()[].now() + ns
+    return deadline_after(current_executor()[].now(), ns)
 
 
 comptime HEAD_NS = 30_000_000_000
@@ -234,7 +235,7 @@ def _down_end(st: Int, n: Int, res: Response, idle_ms: Int) -> Int:
     request's body is still going up is waited for (`_GO`)."""
     if n == ERR_TIMED_OUT and idle_ms > 0:
         var moved = h2_sent_at(st)
-        if moved != 0 and moved + idle_ms * 1_000_000 > current_executor()[].now():
+        if moved != 0 and deadline_after(moved, ms_to_ns(idle_ms)) > current_executor()[].now():
             return _GO
     if n != 0:
         return _GONE

@@ -72,6 +72,31 @@ back, a new modification time). Against these, a miss pays the `realpath`
 (a `stat` per path segment) and the open. `cache_bytes=0` keeps no file's
 bytes, only what was found.
 
+A file's times don't tell a copy from the file when the copy is as new as
+they are. The kernel stamps a write with its clock as of the last tick (1
+to 10 ms apart), cut to what the file system keeps, so a file written
+twice in a tick, to the same length, has after the second write every
+time it had after the first, and a copy read in between matches it by
+`stat`. So a copy made while its file's modification or change time was
+less than two such ticks old (20 ms; 2 s if either is a whole second,
+which is all some file systems keep, or the file system is another
+machine's, whose clock it is) is marked, as is one whose file's times are
+ahead of the clock (the clock set back, a time set by hand): a check that
+finds a marked copy's times unchanged reads the file again instead of
+believing them, and the copy read then is marked or not by the clock at
+that moment. That is what git does with an index entry as new as its
+index ("racily clean": it compares the content). The clock is the one
+files are stamped by (`CLOCK_REALTIME_COARSE`, read without a system
+call), not a monotonic one. Nothing changes for a copy of an older file,
+nor for any copy while nothing happens under the root: a marked copy
+costs a read of its file only when it is checked (under the watch, when
+something has happened; without one, for each request), and only until
+it has been read with its times old. A file read from the disk for each
+response has no copy to mark. What this leaves: a clock set back after a
+copy was read with old times, to a write at the very nanosecond of the
+copy's (as git leaves it), and a network file system whose server's
+clock is more than two seconds from this machine's.
+
 The body goes out through `Response.send_shared` from the cached copy, or
 `Response.send_file` from the disk; either works the same over HTTP/1.1,
 HTTP/2 and TLS. An HTTP/2 stream takes its DATA from the cached copy as it
@@ -99,6 +124,7 @@ from mojo_http.platform.fs import (
     path_info,
     pread,
     real_path,
+    stamp_clock_ns,
     IN_Q_OVERFLOW,
     IN_SELF,
     WATCH_EVENT_HEADER,
@@ -252,6 +278,15 @@ comptime _BLOCK_PARAM = "*static-file"
 comptime _MAX_WATCHED = 1024
 """Directories a worker watches, at most; past that it checks with `stat`
 again."""
+comptime _TICKS_NS = 20_000_000
+"""How much older than the moment it is read a file's times must be to be
+believed afterwards (`stamps_racy`): two ticks of the slowest clock a kernel
+stamps files by (10 ms at 100 Hz), which is also the coarsest step a file
+system that keeps fractions of a second keeps them in."""
+comptime _COARSE_NS = 2_000_000_000
+"""The same for a file whose times are whole seconds (a file system that
+keeps no more: FAT's are two apart) or are another machine's (a network
+file system: its clock, not this one's)."""
 
 
 @always_inline
@@ -295,6 +330,29 @@ def _meta_info(block: Int) -> FileInfo:
     return FileInfo(_get(block, _M_SIZE), _get(block, _M_MTIME), S_IFREG, _get(block, _M_INO), _get(block, _M_MTIME_NS), 0)
 
 
+def stamps_racy(info: FileInfo, read_at: Int, near: Bool) -> Bool:
+    """Whether a file with these times, read when the clock its times are
+    taken from said `read_at` (`stamp_clock_ns`, looked at before the
+    file was), could be written again and keep them: its modification or
+    change time is not yet `_TICKS_NS` old (`_COARSE_NS` if either is a
+    whole second, or the file system isn't this kernel's own: not `near`).
+    A write stamps a file with the clock as of the last tick, cut to what
+    the file system keeps, so two writes within those limits leave one
+    time, and a copy read between them can't be told from the file by
+    `stat` afterwards. One older than that can: a later write is stamped
+    with a later time. A time ahead of the clock (the clock was set back,
+    or the time was set by hand) is as new as can be, and stays so until
+    the clock passes it."""
+    var second = 1_000_000_000
+    if info.mtime > read_at // second:
+        return True
+    var newest = info.ctime
+    if info.mtime > 0:
+        newest = max(newest, info.mtime * second + info.mtime_ns)
+    var coarse = not near or info.mtime_ns == 0 or info.ctime % second == 0
+    return newest + (_COARSE_NS if coarse else _TICKS_NS) >= read_at
+
+
 def _hash(s: StringSpan) -> Int:
     """FNV-1a."""
     var h = UInt64(0xCBF29CE484222325)
@@ -319,6 +377,10 @@ struct _Rep(Copyable, Movable):
     can't: a change made through another hard link. -1 if there's none (no
     file, no watch, or this one refused); the file is then checked with
     `stat` for every request."""
+    var racy: Bool
+    """The block holds the file's bytes, read when its times were too new
+    to know it by afterwards (`stamps_racy`): a check that finds those times
+    unchanged doesn't show the file is, and it is read again."""
 
     def __init__(out self, var path: String):
         self.path = path^
@@ -326,6 +388,7 @@ struct _Rep(Copyable, Movable):
         self.block = 0
         self.checked = -1
         self.wd = -1
+        self.racy = False
 
 
 struct _Cache(Movable):
@@ -361,6 +424,9 @@ struct _Cache(Movable):
     (`sync`)."""
     var synced_reap: Int
     """The `ring_reap` of the last read of the watch, or -1."""
+    var near: Bool
+    """The root is on a file system of this kernel's own (`watchable`), so
+    its files' times are this machine's clock's."""
 
     def __init__(out self, budget: Int, file_max: Int, precompressed: Bool):
         self.keys = List[String]()
@@ -379,8 +445,10 @@ struct _Cache(Movable):
         self.events = List[UInt8]()
         self.gen = 0
         self.synced_reap = -1
+        self.near = False
 
     def watch_start(mut self, root: StringSpan):
+        self.near = True
         self.watch = watch_open()
         self.root = String(root)
         self.events = List[UInt8](length=4096, fill=0)
@@ -612,6 +680,9 @@ struct _Cache(Movable):
         self.unwatch(r)
         if self.watch >= 0:
             self.reps[r].wd = watch_file(self.watch, canonical)
+        # The clock before the file: whatever is written after this look
+        # is stamped no earlier.
+        var read_at = stamp_clock_ns()
         var info = FileInfo.empty()
         if not file_info(fd, info) or info.kind != S_IFREG:
             close_file(fd)
@@ -669,6 +740,10 @@ struct _Cache(Movable):
             self.used += info.size
         self.reps[r].info = info
         self.reps[r].block = b
+        # A copy made within a tick or two of the file's times: a write
+        # since may have left the same ones. (A file read from the disk
+        # for each response has no copy to go stale.)
+        self.reps[r].racy = keep and stamps_racy(info, read_at, self.near)
         return True
 
     def twin(mut self, i: Int, root: StringSpan, coding: Int, gen: Int) -> Bool:
@@ -682,7 +757,7 @@ struct _Cache(Movable):
         if not path_info(self.reps[r].path, info) or info.kind != S_IFREG:
             self.drop(r)
             return False
-        if self.reps[r].block != 0 and info.same_file(self.reps[r].info):
+        if self.reps[r].block != 0 and info.same_file(self.reps[r].info) and not self.reps[r].racy:
             return True
         self.drop(r)
         var canonical = real_path(self.reps[r].path)
@@ -717,7 +792,15 @@ struct _Cache(Movable):
             # path or to the file itself since, so it still matches the disk.
             if not (gen >= 0 and self.reps[r].checked == gen and self.reps[r].block != 0 and self.reps[r].wd >= 0):
                 var info = FileInfo.empty()
-                if not (self.reps[r].block != 0 and path_info(self.reps[r].path, info) and info.same_file(self.reps[r].info)):
+                # The same times don't show the same bytes for a copy made
+                # when they were new (`stamps_racy`): that one is read again, and
+                # is believed once it has been read with them old.
+                if not (
+                    self.reps[r].block != 0
+                    and path_info(self.reps[r].path, info)
+                    and info.same_file(self.reps[r].info)
+                    and not self.reps[r].racy
+                ):
                     self.drop(r)
                     self.drop(r + 1)
                     self.drop(r + 2)
