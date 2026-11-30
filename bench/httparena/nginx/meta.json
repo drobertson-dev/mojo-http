@@ -1,7 +1,7 @@
 {
   "display_name": "mojo-http + nginx",
   "language": "Mojo",
-  "type": "emerging",
+  "type": "experimental",
   "mode": "standard",
   "completeness": {
     "routing": true,
