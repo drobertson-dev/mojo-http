@@ -80,7 +80,8 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
     var held = 0
     var built = 0
     var walked = 0
-    var found = rx._dfa(cps, held, built, walked)
+    var tries = 0
+    var found = rx._dfa(cps, held, built, walked, tries)
     assert_true(held > 0)
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
     assert_equal(found, rx.search_with(text, False))
@@ -91,7 +92,7 @@ def test_dfa_cache_is_bounded_by_what_it_holds() raises:
     # A small pattern's whole DFA is far inside the budget, and kept.
     var small = compile_regex("^[a-z0-9_-]{3,16}$")
     held = 0
-    assert_false(small._dfa(_codepoints("a" * 5000), held, built, walked))
+    assert_false(small._dfa(_codepoints("a" * 5000), held, built, walked, tries))
     assert_true(held < 200, String("held for a small pattern: ", held))
 
 
@@ -107,7 +108,8 @@ def test_dfa_state_already_cached_is_not_charged_again() raises:
     var held = 0
     var built = 0
     var walked = 0
-    assert_false(rx._dfa(cps, held, built, walked))
+    var tries = 0
+    assert_false(rx._dfa(cps, held, built, walked, tries))
     assert_true(2 * held > _DFA_HELD, String("the state is over half the budget: ", held))
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
     # One transition to the state, one from it to itself, and the end's.
@@ -130,7 +132,8 @@ def test_a_search_goes_back_to_the_dfa_when_its_states_settle() raises:
     var held = 0
     var built = 0
     var walked = 0
-    assert_false(rx._dfa(cps, held, built, walked))
+    var tries = 0
+    assert_false(rx._dfa(cps, held, built, walked, tries))
     assert_true(walked > 0, "the cache filled, and the NFA took over for a while")
     assert_true(walked < 4_000_000, String("NFA threads' steps over 40,000 characters: ", walked))
     assert_true(held <= _DFA_HELD, String("NFA states in the DFA's cache at once: ", held))
@@ -188,12 +191,116 @@ def test_both_engines_agree_where_the_dfa_is_left_and_taken_up_again() raises:
             var held = 0
             var built = 0
             var walked = 0
-            var by_dfa = rx._dfa(_codepoints(text), held, built, walked)
+            var tries = 0
+            var by_dfa = rx._dfa(_codepoints(text), held, built, walked, tries)
             assert_equal(by_dfa, rx.search_with(text, False), String(patterns[p], ", round ", round))
             assert_true(held <= _DFA_HELD, String(patterns[p], ": ", held))
             if walked > 0:
                 left_the_dfa += 1
     assert_true(left_the_dfa >= 6, String("searches that left the DFA for a while: ", left_the_dfa, " of 24"))
+
+
+def _changed_over(pattern: String, text: String, expected: Bool, least: Int, mut matched_after: Int) raises:
+    """One search that leaves the DFA for the NFA, and is tried on the DFA
+    `least` times at least: the answer is `expected`, from the NFA alone,
+    from the DFA with its stretches on the NFA, and from `search`."""
+    var rx = compile_regex(pattern)
+    var what = String(pattern, " over ", text.byte_length(), " bytes")
+    assert_true(rx.ok, what)
+    var held = 0
+    var built = 0
+    var walked = 0
+    var tries = 0
+    var by_dfa = rx._dfa(_codepoints(text), held, built, walked, tries)
+    assert_equal(rx.search_with(text, False), expected, String("the NFA alone: ", what))
+    assert_true(walked > 0, String("the search left the DFA: ", what))
+    assert_true(tries >= least, String("tries at the DFA: ", tries, " of ", least, ", ", what))
+    assert_equal(by_dfa, expected, String("the DFA with its stretches on the NFA: ", what))
+    assert_equal(rx.search(text), expected, String("search: ", what))
+    if by_dfa:
+        matched_after += 1
+
+
+def test_what_a_search_carries_when_it_changes_engine() raises:
+    """A search that changes engine goes on from the same place in the
+    same state: the position, the threads alive there, and what the looks
+    need to know of the character before. Each of these answers depends on
+    one of the three, at a change in one direction or the other; none is
+    decided before the first change, and where there is a match it is made
+    by threads that were alive across it. The texts are the shortest that
+    make a search change over with the cache the engine has: a repetition
+    of over a thousand copies, each alive at once."""
+    var after = 0
+    # The character before. 3000 `x` and a `d`: no word boundary follows
+    # 1200 of them, where a search that took up the DFA as if at the
+    # text's start would see one.
+    _changed_over("x{1200,}\\b", "x" * 3000 + "d", False, 2, after)
+    _changed_over("x{1200,}\\b", "x" * 3000 + " d", True, 2, after)
+    _changed_over("x{1200,}\\b", "x" * 3000, True, 2, after)
+    # A line's start is after a newline and nowhere else: not where
+    # either engine takes over. The second alternative is what fills the
+    # cache.
+    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b" + "a" * 3000, False, 2, after)
+    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b\n" + "a" * 3000, True, 2, after)
+    _changed_over("(?m)^a{1,3000}$|a{1,1500}c", "b\n" + "a" * 3001, False, 2, after)
+    # The position. A count that is exact: the one thread that can match
+    # began at the text's start, and a character taken twice, or not at
+    # all, at a change puts it one copy out.
+    _changed_over("a{1500}c", "a" * 1500 + "c", True, 1, after)
+    _changed_over("^a{1499}c|a{1500}c", "a" * 1499 + "c", True, 1, after)
+    _changed_over("a{1500}c", "a" * 1499 + "c", False, 1, after)
+    _changed_over("^a{1501}c|a{1500}c", "a" * 1500 + "bc", False, 1, after)
+    # The threads, and the position again, over a change each way and
+    # back: 2100 copies are still growing when the DFA is taken up again.
+    _changed_over("a{2100}c", "a" * 2100 + "c", True, 2, after)
+    _changed_over("a{2100}c", "b" + "a" * 2100 + "c", True, 2, after)
+    _changed_over("a{2100}c", "a" * 2099 + "c", False, 2, after)
+    _changed_over("^a{2101}c|a{2100}c", "a" * 2100 + "bc", False, 2, after)
+    _changed_over("^a{2099}c|a{2100}c", "a" * 2099 + "c", True, 2, after)
+    # Runs that each fill the cache a little, until the search changes
+    # over in the middle of one: a boundary is asked for at every
+    # character from the 555th of a run on.
+    var runs: List[Int] = [8586, 1597, 3813, 4648, 5, 9694, 186]
+    var text = String()
+    for i in range(len(runs)):
+        if i > 0:
+            text += "d"
+        text += "x" * runs[i]
+    _changed_over("x{555,}\\b", text, False, 2, after)
+    _changed_over("x{555,}\\b", text + "x" * 369, True, 2, after)
+    assert_equal(after, 9, "searches that matched after they had left the DFA")
+
+
+def _never_settles(length: Int) -> Int:
+    """The tries at the DFA of `a.{2000}c` over `length` characters that
+    make each position a new state of a thousand NFA states or so."""
+    var rx = compile_regex("a.{2000}c")
+    var text = String()
+    var x = UInt64(0x9E3779B97F4A7C15)
+    for _ in range(length):
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        text += "a" if (x >> 20) & 1 == 0 else "b"
+    var held = 0
+    var built = 0
+    var walked = 0
+    var tries = 0
+    _ = rx._dfa(_codepoints(text), held, built, walked, tries)
+    return tries
+
+
+def test_the_stretch_on_the_nfa_doubles() raises:
+    """A search that never settles is tried on the DFA again after
+    stretches that double: the tries go with the logarithm of the text,
+    not with the text. Four times the text is two more tries (5 and 7
+    here); stretches of one length would make it four times as many (12
+    and 51)."""
+    var short = _never_settles(15000)
+    var long = _never_settles(60000)
+    assert_true(short >= 3, String("tries over 15,000 characters: ", short))
+    assert_true(long <= 10, String("tries over 60,000 characters: ", long))
+    assert_true(long - short <= 3, String("tries over 15,000 and 60,000 characters: ", short, " and ", long))
 
 
 def test_compile_work_follows_the_states() raises:

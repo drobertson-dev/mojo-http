@@ -123,7 +123,7 @@ def serve() raises:
         elif arg == "--timeout-graceful-shutdown":
             if Int(value) < 0:
                 raise Error("--timeout-graceful-shutdown takes a number of seconds")
-            config.shutdown_grace_ms = Int(value) * 1000
+            config.shutdown_grace_ms = min(Int(value), Int.MAX // 1000) * 1000  # (more seconds than there are: no limit)
         elif arg == "--config":
             pass  # read before the options
         else:

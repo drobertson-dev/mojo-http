@@ -25,19 +25,26 @@ Address validation (RFC 9000 8.1, token.mojo): with `retry`, a client's
 first Initial without a token of ours gets a Retry (stateless: a token
 with its original Destination Connection ID), and only the Initial that
 brings it back opens a connection, its address proven. Every connection
-gives its client a NEW_TOKEN token once the handshake is confirmed; a
+gives its client a NEW_TOKEN token once its handshake is complete; a
 later connection from that address that presents it skips the Retry and
-the amplification limit. A Retry token that doesn't open (forged, from
+the amplification limit, once: the process remembers which of its tokens
+have been presented (`TokenLog`, shared by its workers' endpoints as the key
+is), and one that comes again, or that the log is too short to vouch for, is
+no token: its client is treated as one that brought none (RFC 9000 8.1.3,
+8.1.4). A Retry token that doesn't open (forged, from
 elsewhere, or older than 10 s) drops the Initial: the client won't take a
 second Retry (8.1.2 lets the server drop it rather than close). Without
 `retry`, an endpoint asks for a Retry all the same while `RETRY_HALF_OPEN`
-of its connections are half open (their handshake neither complete nor
-failed: `half_open`): a connection is made before a packet of it is opened,
-so datagrams from made-up addresses would otherwise open them without end.
+of its connections are half open (held, their handshake not complete:
+`half_open`): a connection is made before a packet of it is opened, so
+datagrams from made-up addresses would otherwise open them without end.
+A connection whose handshake fails is counted for as long as it is held (its
+closing or draining period: an Initial that closes its own connection can be
+sealed by anyone, RFC 9001 5.2, so it must not be a way to be held uncounted).
 Connections whose handshake is complete don't count, however many: a busy
 endpoint asks nothing more of its new clients. A token of either kind is
 proof of the address, which is all a Retry establishes, so a client that
-brings one is not asked.
+brings one (a NEW_TOKEN token for the first time) is not asked.
 """
 
 from std.collections import Dict
@@ -67,11 +74,21 @@ from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from mojo_http.tls.crypto import hmac, random_bytes, sha256
 
-from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, STATE_CLOSING, QuicConn
+from .conn import CID_LEN, MIN_INITIAL_DATAGRAM, PMTU_MAX, STATE_CLOSED, QuicConn
 from .frames import RESET_TOKEN_LEN
 from .packet import FORM_LONG, HEADER_OK, INITIAL, QUIC_V2, Header, parse_header
 from .protection import QUIC_V1, TAG_LEN, retry_tag
-from .token import TOKEN_BAD_RETRY, TOKEN_KEY_LEN, TOKEN_NEW, TOKEN_RETRY, TokenKey, make_token, open_token
+from .token import (
+    TOKEN_BAD_RETRY,
+    TOKEN_KEY_LEN,
+    TOKEN_NEW,
+    TOKEN_NONE,
+    TOKEN_RETRY,
+    TokenKey,
+    TokenLog,
+    make_token,
+    open_token,
+)
 
 comptime QuicApp = def(Int, Int) thin -> None
 """The application's turn on one connection: its context (`app_ctx`) and
@@ -97,12 +114,12 @@ comptime _MAX_PER_STEP = 512
 other tasks on the worker get their turn)."""
 
 comptime RETRY_HALF_OPEN = 100
-"""While an endpoint has this many connections whose handshake is neither complete
-nor failed, every new client is asked to prove its address first (a Retry), whether
-or not `retry` is set: datagrams with made-up source addresses then open no more of
-them. HAProxy's default (`tune.quic.fe.sec.retry-threshold`), counted as it
-counts: a connection leaves the count when its handshake completes, and when it
-closes, drains or times out before that."""
+"""While an endpoint holds this many connections whose handshake is not complete,
+every new client is asked to prove its address first (a Retry), whether or not
+`retry` is set: datagrams with made-up source addresses then open no more of
+them. HAProxy's default (`tune.quic.fe.sec.retry-threshold`). A connection leaves
+the count when its handshake completes, or else when the endpoint lets go of it:
+one that has closed, is draining or has timed out is counted until then."""
 
 comptime STEP_STOPPED = -1
 
@@ -184,14 +201,17 @@ struct QuicServer(Movable):
     var retry: Bool
     """Validate every new client's address with a Retry first."""
     var half_open: Int
-    """How many of `conns` have a handshake neither complete nor failed (each has
-    its `QuicConn.half_open` set): at `RETRY_HALF_OPEN`, new clients get a Retry."""
+    """How many of `conns` have not completed their handshake (each has its
+    `QuicConn.half_open` set; `_count`, `_uncount`): at `RETRY_HALF_OPEN`, new
+    clients get a Retry."""
     var worker: Int
     """This endpoint's place in its SO_REUSEPORT group."""
     var routed: Bool
     """Every packet of a connection of ours reaches its endpoint."""
     var reset_key: List[UInt8]
     var token_key: TokenKey
+    var token_log: TokenLog
+    """The NEW_TOKEN tokens made under `token_key` that have been presented."""
     var token: List[UInt8]
     var token_odcid: List[UInt8]
     var token_rscid: List[UInt8]
@@ -208,9 +228,13 @@ struct QuicServer(Movable):
         token_key: Int = 0,
         worker: Int = 0,
         routed: Bool = True,
+        token_log: Int = 0,
     ):
         """`token_key`: TOKEN_KEY_LEN bytes every endpoint of the process
         shares (so a token works on any worker's); 0 for one of its own.
+        `token_log`: with a shared key, the address of the `TokenLog` its
+        endpoints share (so a token works once on all of them together); 0
+        for one of its own.
         `worker`, `routed`: see the module docs; alone on its socket, the defaults."""
         self.sock = sock
         self.retry = retry
@@ -224,6 +248,10 @@ struct QuicServer(Movable):
         else:
             _ = random_bytes(Int(key.unsafe_ptr()), TOKEN_KEY_LEN)
         self.token_key = TokenKey(Int(key.unsafe_ptr()))
+        if token_log != 0:
+            self.token_log = Pointer[TokenLog, ImmUntrackedOrigin](unsafe_from_address=token_log)[].copy()
+        else:
+            self.token_log = TokenLog()
         self.reset_key = List[UInt8](length=32, fill=0)
         var label = String("mojo-http stateless reset")
         _ = hmac(Int(self.reset_key.unsafe_ptr()), sha256(), Int(key.unsafe_ptr()), TOKEN_KEY_LEN, Int(label.unsafe_ptr()), label.byte_length())
@@ -268,15 +296,42 @@ struct QuicServer(Movable):
     def connection_count(self) -> Int:
         return len(self.conns)
 
-    def _settle(mut self, c: ConnPtr):
-        """A connection counted half open leaves the count once its handshake is
-        complete, or has failed (the connection closing, draining or closed: an
-        error, the client's close, the idle timeout, the server stopping). Asked
-        after everything that can move a connection on (a datagram, its turn in
-        `step`) and when it is removed, so none leaves `conns` still counted."""
-        if c[].half_open and (c[].handshake_done or c[].state >= STATE_CLOSING):
+    def _count(mut self, c: ConnPtr):
+        """A new connection is half open."""
+        c[].half_open = True
+        self.half_open += 1
+
+    def _uncount(mut self, c: ConnPtr):
+        """It no longer is (once: the connection's own flag says whether it counts)."""
+        if c[].half_open:
             c[].half_open = False
             self.half_open -= 1
+
+    def _settle(mut self, c: ConnPtr, now: Int):
+        """A connection counted half open leaves the count once its handshake is
+        complete, and is given its token then. Asked after everything that can
+        move a connection on (a datagram, its turn in `step`). One whose
+        handshake ends any other way (an error, the client's close, the idle
+        timeout, the server stopping) is counted while it is in `conns`, its
+        closing or draining period included: `_remove` takes it out of both."""
+        if c[].half_open and c[].handshake_done:
+            self._uncount(c)
+            self._give_token(c, now)
+
+    def _give_token(mut self, c: ConnPtr, now: Int):
+        """A token for the client's next connection, with a number of its own.
+        Made when the handshake is complete and not before, so that only a client
+        that completed one moves the log on."""
+        c[].new_token_pending = make_token(
+            self.token_key,
+            TOKEN_NEW,
+            Int(c[].peer.unsafe_ptr()),
+            now,
+            List[UInt8](),
+            List[UInt8](),
+            c[].new_token,
+            self.token_log.issue(),
+        )
 
     def _lookup(self, key: Int) -> Int:
         var found = self.by_cid.get(key)
@@ -307,9 +362,12 @@ struct QuicServer(Movable):
                 return
             if n < MIN_INITIAL_DATAGRAM or h.dcid_len < 8:
                 return
+            var number = 0
             var kind = open_token(
-                self.token_key, data + h.token, h.token_len, peer, now, self.token_odcid, self.token_rscid
+                self.token_key, data + h.token, h.token_len, peer, now, self.token_odcid, self.token_rscid, number
             )
+            if kind == TOKEN_NEW and not self.token_log.take(number):
+                kind = TOKEN_NONE  # presented before, or too old to tell: as if it brought none
             if kind == TOKEN_RETRY and not _same(self.token_rscid, data + h.dcid, h.dcid_len):
                 kind = TOKEN_BAD_RETRY  # not the ID that Retry gave
             if kind == TOKEN_BAD_RETRY:
@@ -322,10 +380,9 @@ struct QuicServer(Movable):
             conn = self._accept(data, h, peer, now, kind == TOKEN_RETRY or kind == TOKEN_NEW)
             if conn == 0:
                 return
-            ConnPtr(unsafe_from_address=conn)[].half_open = True
-            self.half_open += 1
+            self._count(ConnPtr(unsafe_from_address=conn))
         ConnPtr(unsafe_from_address=conn)[].on_datagram(data, n, peer, now, ecn)
-        self._settle(ConnPtr(unsafe_from_address=conn))
+        self._settle(ConnPtr(unsafe_from_address=conn), now)
 
     def _version_negotiation(mut self, data: Int, n: Int, peer: Int):
         """The versions we speak (RFC 9000 17.2.1), to a long header packet in one we
@@ -472,8 +529,6 @@ struct QuicServer(Movable):
         var conn = _new_conn(self.config, scid, odcid, client, from_, now, self.token_odcid, validated, token, h.version)
         if conn == 0:
             return 0
-        var c = ConnPtr(unsafe_from_address=conn)
-        _ = make_token(self.token_key, TOKEN_NEW, peer, now, List[UInt8](), List[UInt8](), c[].new_token)
         self.conns.append(conn)
         self.by_cid[_list_key(scid)] = conn
         self.by_cid[_list_key(odcid)] = conn
@@ -528,7 +583,7 @@ struct QuicServer(Movable):
                 self._flush(c, now)
             if self.stopping:
                 c[].state = STATE_CLOSED  # its close is sent: no drain when stopping
-            self._settle(c)
+            self._settle(c, now)
             if c[].is_closed():
                 self._remove(i)
                 continue
@@ -644,9 +699,7 @@ struct QuicServer(Movable):
         for k in range(len(c[].cids_gone)):
             self._forget_cid(c[].cids_gone[k].cid)
         _ = self.conns.pop(i)
-        if c[].half_open:
-            c[].half_open = False  # whatever took it away: it isn't counted on
-            self.half_open -= 1
+        self._uncount(c)  # whatever took it away before its handshake was complete
         if c[].app_state != 0:
             self.app_free(self.app_ctx, conn)
         _free_conn(conn)

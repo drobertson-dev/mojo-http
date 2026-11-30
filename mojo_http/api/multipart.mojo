@@ -14,30 +14,33 @@ is refused here too:
 - a body that ends early drops its unfinished part.
 Starlette's rules on top: each part has a Content-Disposition `name` (400
 if not), and one with a `filename` is a file. Text parts are kept in
-memory, up to 1 MiB; file parts too, up to _SPOOL_SIZE, then in a
-temporary file, as Starlette's SpooledTemporaryFile (`_spool_file`: a
-random name, created exclusively, mode 0600). At most 1000 files
-and 1000 fields.
+memory, up to 1 MiB; file parts too, up to _SPOOL_SIZE, then on disk, as
+Starlette's SpooledTemporaryFile. Starlette makes a file for each such
+part; here a body has one temporary file (`_spool_file`: a random name,
+created exclusively, mode 0600), made when its first part goes to disk,
+and each part on disk is a range of it, so a body holds one descriptor
+however many of its parts are on disk. At most 1000 files and 1000
+fields.
 
 Two limits of the server's own, both settings (`ServerConfig`): the body
 is at most `max_upload` bytes (256 MiB; an `Api`'s own `max_upload`
 instead, if set), and at most `max_upload_memory` of it is in memory
 (8 MiB of its files, and as much again of its other fields, as Go's
 `ParseMultipartForm` counts them). A file part that would take the files
-past that goes to its temporary file at once, however small; fields past
+past that goes to the temporary file at once, however small; fields past
 it are refused (413). So what one request can make the server hold before
 any dependency has seen it is that, and the rest is on disk."""
 
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
-from std.memory import dealloc, Layout, ThinAllocation
+from std.memory import ArcPointer, dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
-from std.os import abort, remove
+from std.os import abort
 from std.ffi import c_int, external_call
 from std.tempfile import gettempdir
 from std.sys import stderr
 from mojo_http.platform.file import sys_write
-from mojo_http.platform.fs import close_file, create_new_file
+from mojo_http.platform.fs import create_new_file
 from mojo_http.platform.socket import EINTR, errno
 from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
 from mojo_http.http.server import (
@@ -141,6 +144,7 @@ from .schema import (
 
 from .api import (
     UploadFile,
+    _SpoolFile,
     _ApiRoutePtr,
     _FormData,
     _Part,
@@ -185,21 +189,19 @@ comptime _S_BODY = 4
 comptime _S_DONE = 5
 
 struct _Stored(Movable):
-    """A file part's content: `data` in memory, or the file at `path`, which
-    is open as `fd` for as long as the part is kept."""
+    """A file part's content: `data` in memory, or `size` bytes at `offset`
+    of the spool's temporary file (`on_disk`)."""
 
     var size: Int
     var data: List[UInt8]
-    var path: String
-    var fd: Int
-    """The temporary file as this spool made it, or -1: it is written and
-    read through this, never opened again by its name."""
+    var on_disk: Bool
+    var offset: Int
 
     def __init__(out self):
         self.size = 0
         self.data = List[UInt8]()
-        self.path = String()
-        self.fd = -1
+        self.on_disk = False
+        self.offset = 0
 
 struct _Spool(Movable):
     """A multipart body, parsed as it arrives."""
@@ -220,6 +222,15 @@ struct _Spool(Movable):
     var content_type: Optional[String]
     var text: List[UInt8]
     var current: _Stored
+    var disk: Optional[ArcPointer[_SpoolFile]]
+    """The body's temporary file as this spool made it, once a part has
+    gone to disk, or None: it is written and read through this, never
+    opened again by its name. The parts' `UploadFile`s share it, and it is
+    this spool that closes it."""
+    var path: String
+    """Its name, or empty."""
+    var written: Int
+    """Bytes written to it: where the next part on disk starts."""
     var total: Int
     var limit: Int
     var memory: Int
@@ -251,6 +262,9 @@ struct _Spool(Movable):
         self.content_type = None
         self.text = List[UInt8]()
         self.current = _Stored()
+        self.disk = None
+        self.path = String()
+        self.written = 0
         self.total = 0
         self.limit = limit
         self.memory = memory
@@ -329,10 +343,42 @@ def _open_spool[R: AnyType](req: Request) -> Int:
         p.unsafe_write(
             _Spool(Span(boundary.value()) if boundary else Span[UInt8, ImmUntrackedOrigin](), limit, config.max_upload_memory)
         )
+        if _declared_length(req.header_bytes("content-length")) > limit:
+            # The body says itself that it is more than the server takes:
+            # refused now (`_spool_declined`), not when that much of it has
+            # been received and written to disk.
+            p[].too_large()
         if not boundary:
             p[].fail("Missing boundary in multipart.")
         return Int(p)
     return 0
+
+def _declared_length(value: Span[UInt8, _]) -> Int:
+    """A Content-Length's number, or -1 when there is none or it isn't one
+    (the server has refused a request whose framing it couldn't read; what
+    such a body turns out to hold is counted as it arrives). One too long
+    to be an Int is more than any limit."""
+    if len(value) == 0:
+        return -1
+    var n = 0
+    for k in range(len(value)):
+        var c = Int(value[k])
+        if c < 0x30 or c > 0x39:
+            return -1
+        if k >= 18:
+            return 1 << 62
+        n = n * 10 + (c - 0x30)
+    return n
+
+@no_inline
+def _spool_declined(spool: Int) -> Int:
+    """Before the first read: ERR_TOO_LARGE for a body whose declared
+    length is past the upload limit, else 0. Nothing of such a body is
+    read, and a client that asked first (`Expect: 100-continue`) is
+    answered 413, not told to send it: reading is what says continue."""
+    if spool == 0:
+        return 0
+    return ERR_TOO_LARGE if _spool_at(spool)[].error == ERR_TOO_LARGE else 0
 
 def _utf8(b: Span[UInt8, _]) -> Bool:
     try:
@@ -342,7 +388,7 @@ def _utf8(b: Span[UInt8, _]) -> Bool:
         return False
 
 def _spool_file(mut path: String) raises -> Int:
-    """A new, empty file for a part past the spool size, open: its
+    """A new, empty file for a body's parts on disk, open: its
     descriptor, and its name in `path`. The name comes from the system's
     random source, and the file is created by this call or not at all (a
     symbolic link left at the name is refused too), for its owner only."""
@@ -392,22 +438,34 @@ def _sink(mut sp: _Spool, b: List[UInt8], start: Int, end: Int) raises:
             sp.text.append(b[k])
         return
     sp.current.size += n
-    if sp.current.path.byte_length() == 0 and len(sp.current.data) + n <= _SPOOL_SIZE and sp.file_memory + n <= sp.memory:
+    if not sp.current.on_disk and len(sp.current.data) + n <= _SPOOL_SIZE and sp.file_memory + n <= sp.memory:
         sp.file_memory += n
         for k in range(start, end):
             sp.current.data.append(b[k])
         return
-    if sp.current.fd < 0:
+    if not sp.disk:
+        # The body's first part to go to disk makes its temporary file. It
+        # stays open while the body is kept and every piece goes through
+        # that descriptor: opened again by name for each piece, a piece
+        # went to whatever had been put at the name since. One file for
+        # the body, not one for each part: a file each, open for as long,
+        # was a descriptor for every small part after the first few
+        # megabytes, a thousand of them in one body.
+        var made = _spool_file(sp.path)
+        sp.disk = ArcPointer(_SpoolFile(made, sp.path.copy()))
+    var fd = sp.disk.value()[].fd
+    if not sp.current.on_disk:
         # Past the spool size, or the body's files have all the memory they
-        # may: to a temporary file, with what it held. The file stays open
-        # while the part is kept and every piece goes through that
-        # descriptor: opened again by name for each piece, a piece went to
-        # whatever had been put at the name since.
-        sp.current.fd = _spool_file(sp.current.path)
-        _write_all(sp.current.fd, Span(sp.current.data))
+        # may: to the end of the file, with what it held. Only the current
+        # part is written, so a part's bytes follow one another.
+        sp.current.on_disk = True
+        sp.current.offset = sp.written
+        _write_all(fd, Span(sp.current.data))
+        sp.written += len(sp.current.data)
         sp.file_memory -= len(sp.current.data)
         sp.current.data = List[UInt8]()
-    _write_all(sp.current.fd, Span(b)[start:end])
+    _write_all(fd, Span(b)[start:end])
+    sp.written += n
 
 def _new_part(mut sp: _Spool):
     sp.head_names = List[String]()
@@ -456,13 +514,9 @@ def _end_part(mut sp: _Spool):
         sp.parts.append(_Part(sp.name.copy(), False, _text(StringSlice(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
 
 def _drop_stored(mut st: _Stored):
-    if st.fd >= 0:
-        close_file(st.fd)
-    if st.path.byte_length() > 0:
-        try:
-            remove(st.path)
-        except:
-            pass
+    """The part goes. What it wrote to the body's temporary file stays
+    there, unused, until the file goes (it has been counted against the
+    body's limit)."""
     st = _Stored()
 
 def _token(c: UInt8) -> Bool:
@@ -658,31 +712,58 @@ def _spool_step(spool: Int, req: Request, n: Int) -> Int:
     return 1 if sp.error == 0 else sp.error
 
 @no_inline
+def _shed_spool(spool: Int):
+    """The route is done with the form, and only its dependencies' cleanups
+    are still to run: what the spool has in memory goes now (each
+    `UploadFile` has its own copy), its temporary file stays."""
+    if spool == 0:
+        return
+    ref sp = _spool_at(spool)[]
+    sp.parts = List[_Part]()
+    sp.buf = List[UInt8]()
+    sp.text = List[UInt8]()
+    for k in range(len(sp.files)):
+        sp.files[k].data = List[UInt8]()
+    sp.current.data = List[UInt8]()
+
+@no_inline
 def _close_spool(spool: Int):
-    """The request is over: the spool's temporary files are removed."""
+    """The request is over: the spool's temporary file is closed and
+    removed."""
     if spool == 0:
         return
     var p = _spool_at(spool)
-    for k in range(len(p[].files)):
-        _drop_stored(p[].files[k])
-    _drop_stored(p[].current)
+    if p[].disk:
+        # Whoever still has an `UploadFile` for a part of it has a closed
+        # file from here on.
+        p[].disk.value()[].close()
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Spool].single()))
 
 @always_inline
 __async def _receive(req: Request, spool: Int) -> Int:
-    """The body: collected, or streamed into `spool`. One wait loop whose
+    """The body: collected, or streamed into `spool` (unless its declared
+    length is refused before any of it is read). One wait loop whose
     exits are inside it (the envelope's rules 6 and 7)."""
-    while True:
+    var declined = _spool_declined(spool)
+    while declined == 0:
         var n = __await (req.read() if spool != 0 else req.read_body())
         var step = _spool_step(spool, req, n)
         if step != 1:
             return step
+    return declined
 
 def _upload(req: Request, form: _FormData, part: _Part) -> UploadFile:
     """A file part (only a multipart body, streamed, has them)."""
-    ref f = _spool_at(form.spool)[].files[part.start]
-    return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy(), f.path, f.fd)
+    return _upload_of(_spool_at(form.spool)[], part)
+
+def _upload_of(sp: _Spool, part: _Part) -> UploadFile:
+    """What a route is given for a file part of `sp`: its bytes, or where
+    they are in the temporary file, as the spool has it open."""
+    ref f = sp.files[part.start]
+    if not f.on_disk:
+        return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, f.data.copy())
+    return UploadFile(part.filename.copy(), part.content_type.copy(), f.size, List[UInt8](), sp.path, sp.disk, f.offset)
 
 def _content(req: Request, form: _FormData, part: _Part) raises -> List[UInt8]:
     """A part's bytes: a file's content, or a text field's UTF-8."""

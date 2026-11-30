@@ -73,6 +73,18 @@ def test_the_common_name_names_nothing() raises:
     assert_equal(refusal("cn_only_cert.pem", "cnonly.example.test", check_name=False), "")
 
 
+def test_a_common_name_beside_an_address_names_nothing() raises:
+    # This certificate has a subjectAltName, which holds an address and no
+    # name, and "cnip.example.test" as its common name: it is for the
+    # address, and the common name is still not a name.
+    var bytes: List[UInt8] = [192, 0, 2, 9]
+    assert_true("mismatch" in refusal("cn_and_address_cert.pem", "cnip.example.test"))
+    assert_equal(refusal("cn_and_address_cert.pem", "192.0.2.9", ip=bytes), "")
+    assert_equal(refusal("cn_and_address_cert.pem", "192.0.2.9"), "")
+    assert_true(refusal("cn_and_address_cert.pem", "192.0.2.8").byte_length() > 0)
+    assert_equal(refusal("cn_and_address_cert.pem", "cnip.example.test", check_name=False), "")
+
+
 def test_a_wildcard_stands_for_one_label_that_is_there() raises:
     assert_equal(refusal("wildcard_cert.pem", "a.wild.example.test"), "")
     assert_true("mismatch" in refusal("wildcard_cert.pem", "wild.example.test"))
@@ -94,6 +106,25 @@ def test_an_address_is_never_matched_as_a_name() raises:
     assert_equal(refusal("localhost_cert.pem", "127.0.0.1"), "")
     assert_true(refusal("localhost_cert.pem", "127.0.0.2").byte_length() > 0)
     assert_true(refusal("localhost_cert.pem", "::1").byte_length() > 0)
+
+
+def test_a_host_that_ends_in_a_number_is_no_name() raises:
+    # `192.2.1` is 192.2.0.1 to the resolver and `127.1` is 127.0.0.1, and
+    # neither is an address as a certificate holds one. This certificate
+    # has `*.2.1` and `127.1` as DNS names: as text they would match.
+    comptime NO = "can't check the certificate for that name"
+    assert_equal(refusal("numbers_as_names_cert.pem", "numbers.example.test"), "")
+    assert_equal(refusal("numbers_as_names_cert.pem", "192.2.1"), NO)
+    assert_equal(refusal("numbers_as_names_cert.pem", "127.1"), NO)
+    assert_equal(refusal("numbers_as_names_cert.pem", "x.2.1"), NO)
+    assert_equal(refusal("numbers_as_names_cert.pem", "0x7f.2.1"), NO)
+    assert_equal(refusal("numbers_as_names_cert.pem", "a.0X2.1"), NO)
+    assert_equal(refusal("wildcard_cert.pem", "2130706433"), NO)
+    # A number elsewhere in a name is a label like any other.
+    assert_equal(refusal("wildcard_cert.pem", "127.wild.example.test"), "")
+    assert_true("mismatch" in refusal("wildcard_cert.pem", "127.1.example.test"))
+    # By request not the name, any host is still taken.
+    assert_equal(refusal("numbers_as_names_cert.pem", "192.2.1", check_name=False), "")
 
 
 def main() raises:

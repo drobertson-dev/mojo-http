@@ -20,7 +20,12 @@ joining or splitting):
   subprotocol, messages echoed, the client's close reaching the
   application as websocket.disconnect, the scope (http_version "2"), a
   denial answered 403, and streams reset after the accept: the requests
-  that follow them are answered as any other.
+  that follow them are answered as any other;
+- eight WebSockets on a connection that then ends, each way a connection
+  can (its streams reset, closed, reset at TCP, GOAWAY and closed): the
+  bridge holds none of their ids once their handlers have ended, whether
+  they returned or raised (mojo-http's bridge only: the fixture's
+  /bridge-gone counts them).
 
 Each departure case waits for its handler to have started (the fixture's
 "NAME.entered"), so a close before admission can't pass.
@@ -58,6 +63,7 @@ NAMES = HEADER_NAMES + ["h2.cookie." + c["name"] for c in json.load(open(CASES))
     "h2.host_first", "h2.set_cookie_repeated", "h2.reset_isolation", "h2.connection_closed", "h2.goaway_drains",
     "h2.streaming.response_first_piece", "h2.streaming.request_pieces",
     "h2.websocket.echo", "h2.websocket.scope", "h2.websocket.deny", "h2.websocket.reset_forgotten",
+    "h2.websocket.left_forgotten.returned", "h2.websocket.left_forgotten.raised",
 ]
 STREAMING = {"h2.streaming.response_first_piece", "h2.streaming.request_pieces"}
 
@@ -176,6 +182,7 @@ def checks(r):
     streaming(r, c, base)
     header_bytes(r, c)
     websockets(r, c, seen)
+    left_forgotten(r, c, base)
     c.close()
 
 
@@ -270,6 +277,82 @@ def websockets(r, c, seen):
         counts = {status: statuses.count(status) for status in sorted(set(statuses), key=str)}
         r.check("h2.websocket.reset_forgotten", accepted == ["200"] * 16 and ended is not None and list(counts) == ["200"],
                 f"accepted {accepted.count('200')} of 16, the last one's end {ended}, then answers {counts}")
+
+
+WAYS = ("streams reset", "closed", "reset", "GOAWAY(NO_ERROR) and closed", "GOAWAY(PROTOCOL_ERROR) and closed")
+
+
+def _leave(other, sids, way):
+    """End `other`'s WebSockets `sids` the given way; True if the
+    connection is still there."""
+    import socket
+
+    if way == "streams reset":
+        for sid in sids:
+            other.reset(sid)
+        return True
+    if way == "reset":
+        other.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    if way.startswith("GOAWAY"):
+        other.goaway(1 if "PROTOCOL_ERROR" in way else 0)
+        time.sleep(0.1)
+    other.close()
+    return False
+
+
+def left_forgotten(r, c, base):
+    """The bridge keeps the id of a request the server let go of until
+    Python has let go of it too, and an id is the request's address: one
+    kept after its WebSocket was over made the next request at that address
+    one whose client had left (a 500, or a handler never run). So the ids
+    are counted, which doesn't wait for an address to come round again:
+    none is held once the handlers have ended, and the request that asks is
+    answered 200 itself.
+
+    A WebSocket's id is let go where its handler returned and where it
+    raised; a case for each. (The bridge also lets go at a streamed
+    response's last piece. No request gets there with its id held: send()
+    raises for a client that left before it hands a piece over, so that
+    call has no case here, and none could tell it from its absence.)"""
+
+    def ask(path):
+        fields, body = c.get(path)
+        status = dict(fields).get(":status")
+        return status, json.loads(body) if status == "200" else {}
+
+    for case, route in (("returned", "/ws/echo/"), ("raised", "/ws/raise-at-disconnect/")):
+        name = "h2.websocket.left_forgotten." + case
+        with r.guard(name):
+            status, before = ask("/bridge-gone")
+            if status == "200" and not before["native"]:
+                r.unsupported(name, "the count is of mojo-http's bridge")
+                continue
+            ok = status == "200" and before["bridges"] >= 1 and before["gone"] == 0
+            got = [f"before: {status} {before}"]
+            for n, way in enumerate(WAYS):
+                other = Client(base)
+                names = ["h2left_%s_%d_%d" % (case, n, k) for k in range(8)]
+                sids = [ws_open(other, route + each) for each in names]
+                accepted = [dict(other.streams[sid]["headers"]).get(":status") for sid in sids].count("200")
+                kept = _leave(other, sids, way)
+                # Every handler has ended; then one question.
+                ended, answers = 0, []
+                deadline = time.time() + 3.0
+                for each in names:
+                    while True:
+                        status, body = ask("/seen/" + each)
+                        answers.append(status)
+                        if body.get("seen") is not None or time.time() >= deadline:
+                            break
+                        time.sleep(0.02)
+                    ended += body.get("seen") is not None
+                status, after = ask("/bridge-gone")
+                if kept:
+                    other.close()
+                ok = (ok and accepted == 8 and ended == 8 and set(answers) == {"200"} and status == "200"
+                      and after["bridges"] >= 1 and after["gone"] == 0)
+                got.append(f"{way}: accepted {accepted}, ended {ended}, answered {status}, gone {after.get('gone')}")
+            r.check(name, ok, "; ".join(got), {"counts": got})
 
 
 def _data(sid, payload, end=False):

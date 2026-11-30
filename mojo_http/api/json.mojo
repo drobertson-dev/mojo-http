@@ -31,6 +31,10 @@ repeats what the client sent: an input longer than `MAX_ECHO` is left out
 of its error (the error has no `input`, as Pydantic's without
 `include_input`), a Map's key in a location is cut at `MAX_LOC_KEY`, and
 `detail_json` writes the errors, in order, that fit in `MAX_DETAIL`.
+What is held while a body is decoded is bounded by the same rule
+(`JsonReader.room`): of one value's errors, those that would fit if they
+came first, and the one after them; past that a list's or a Map's items
+are read without their errors or their values being kept.
 
 Encoding is compact (`{"a":1}`), keeps non-ASCII text as UTF-8, and writes
 a non-finite float as `null`, so the output is always valid JSON. It
@@ -1106,33 +1110,33 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
         var input = r.raw(start)
         comptime if FT.above != LOW:
             if (f <= Float64(FT.above)) if float else (i <= FT.above):
-                r.errors.append(bound_error("greater_than", "greater than", "gt", FT.above, float, loc, input))
+                r.keep(bound_error("greater_than", "greater than", "gt", FT.above, float, loc, input))
                 return
         comptime if FT.at_least != LOW:
             if (f < Float64(FT.at_least)) if float else (i < FT.at_least):
-                r.errors.append(bound_error("greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, input))
+                r.keep(bound_error("greater_than_equal", "greater than or equal to", "ge", FT.at_least, float, loc, input))
                 return
         comptime if FT.below != HIGH:
             if (f >= Float64(FT.below)) if float else (i >= FT.below):
-                r.errors.append(bound_error("less_than", "less than", "lt", FT.below, float, loc, input))
+                r.keep(bound_error("less_than", "less than", "lt", FT.below, float, loc, input))
                 return
         comptime if FT.at_most != HIGH:
             if (f > Float64(FT.at_most)) if float else (i > FT.at_most):
-                r.errors.append(bound_error("less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, input))
+                r.keep(bound_error("less_than_equal", "less than or equal to", "le", FT.at_most, float, loc, input))
                 return
     elif K == K_STRING:
         var n = chars(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[])
         comptime if FT.shortest >= 0:
             if n < FT.shortest:
-                r.errors.append(length_error(True, FT.shortest, r.loc(), r.raw(start)))
+                r.keep(length_error(True, FT.shortest, r.loc(), r.raw(start)))
                 return
         comptime if FT.longest >= 0:
             if n > FT.longest:
-                r.errors.append(length_error(False, FT.longest, r.loc(), r.raw(start)))
+                r.keep(length_error(False, FT.longest, r.loc(), r.raw(start)))
                 return
         comptime if FT.matching != NO_PATTERN:
             if not matches[FT.matching](Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]):
-                r.errors.append(pattern_error(FT.matching, r.loc(), r.raw(start)))
+                r.keep(pattern_error(FT.matching, r.loc(), r.raw(start)))
     elif K == K_LIST and conforms_to(V, Iterable):
         # A list's `min_length` and `max_length` count its items.
         comptime E = V.IteratorType[ImmutAnyOrigin].Element
@@ -1140,28 +1144,29 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
             var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[])
             comptime if FT.shortest >= 0:
                 if n < FT.shortest:
-                    r.errors.append(list_length_error(True, FT.shortest, n, r.loc(), r.raw(start)))
+                    r.keep(list_length_error(True, FT.shortest, n, r.loc(), r.raw(start)))
                     return
             comptime if FT.longest >= 0:
                 if n > FT.longest:
-                    r.errors.append(list_length_error(False, FT.longest, n, r.loc(), r.raw(start)))
+                    r.keep(list_length_error(False, FT.longest, n, r.loc(), r.raw(start)))
 
 
-def _list_over[FT: ModelField, V: AnyType](addr: Int) -> Int:
+def _list_over[FT: ModelField, V: AnyType](addr: Int, unkept: Int) -> Int:
     """The length of the list at `addr` (an Optional's, if it has one)
-    when it is past FT's `max_length`, else -1."""
+    when it is past FT's `max_length`, else -1. `unkept`: items of it that
+    were read and not kept (`JsonReader.unkept`)."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
         comptime E = V.IteratorType[ImmutAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]
             if o:
-                return _list_over[FT, E](Int(Pointer(to=o.value())))
+                return _list_over[FT, E](Int(Pointer(to=o.value())), unkept)
         return -1
     elif K == K_LIST and conforms_to(V, Iterable):
         comptime E = V.IteratorType[ImmutAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
-            var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[])
+            var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]) + unkept
             return n if n > FT.longest else -1
         return -1
     else:
@@ -1184,12 +1189,14 @@ def _field_default[FT: ModelField](addr: Int):
             abort(String("mojo_http.api: a Field's default isn't a valid ", reflect[V].name(), " in JSON: ", FT.fallback))
 
 
-def detail_json(errors: List[String]) -> String:
+def detail_json(errors: List[String], room: Int = MAX_DETAIL) -> String:
     """The 422 body: `{"detail":[...]}`, of at most MAX_DETAIL bytes: the
-    errors that fit, in order."""
+    errors that fit, in order. (What `JsonReader` holds while it decodes
+    is worked out from this rule: `JsonReader.room`. `room` is for the
+    tests that compare the two.)"""
     var out = String('{"detail":[')
     for i in range(len(errors)):
-        if out.byte_length() + errors[i].byte_length() + 3 > MAX_DETAIL:
+        if out.byte_length() + errors[i].byte_length() + 3 > room:
             break
         if i > 0:
             out += ","
@@ -1455,6 +1462,30 @@ struct JsonReader(Movable):
     """What forgetting a repeated key's errors and putting a model's errors
     in field order has cost: errors looked at. A count for the tests: it
     follows the errors, not their square."""
+    var room: Int
+    """The bytes of errors worth holding for one value: what a 422 has
+    room for (MAX_DETAIL). `detail_json` writes the errors that fit, in
+    order, and stops at the first that doesn't; so of the errors of one
+    value (a list's, a Map's, a model's), which stay together and in their
+    order whatever happens around them, only those that would fit if they
+    came first can be written, and the first that wouldn't is where the
+    writing stops at the latest. Those are kept and the rest are not:
+    the answer is the same, and what is held while a body is decoded
+    follows its type, not its size. (A test may set it higher.)"""
+    var quiet: Bool
+    """A list or a Map being decoded has all the errors worth holding:
+    what its remaining items say is not recorded (they are still read: the
+    JSON may yet be malformed)."""
+    var unkept: Int
+    """Items of the list decoded last that were read while `quiet`, and so
+    not kept: a value read then is never used (its request fails, or the
+    value goes with the errors that made the reader quiet), but a list's
+    length is, by the error for one past its `max_length`."""
+    var aside: Int
+    """Errors a Map being decoded holds outside `errors`, by key."""
+    var most: Int
+    """The most errors held at once while decoding. A count for the tests:
+    it has a bound that the body's size doesn't move."""
 
     def __init__(out self, text: StringSpan, root: StaticString = ""):
         """`root`: the first part of every location ("body"), if any."""
@@ -1468,6 +1499,11 @@ struct JsonReader(Movable):
         self._loc = List[Int]()
         self.depth = 0
         self.steps = 0
+        self.room = MAX_DETAIL
+        self.quiet = False
+        self.unkept = 0
+        self.aside = 0
+        self.most = 0
         if root.byte_length() > 0:
             self.push(root)
 
@@ -1541,19 +1577,55 @@ struct JsonReader(Movable):
                 write_string(String(span(self._loc[k], n), "..."), out)
         return out^
 
+    def keep(mut self, var e: String):
+        """Record an error, unless nothing more is being recorded."""
+        if not self.quiet:
+            self.errors.append(e^)
+            if len(self.errors) + self.aside > self.most:
+                self.most = len(self.errors) + self.aside
+
+    def fits(self, before: Int, n: Int) -> Bool:
+        """Whether an error of `n` bytes can be written after `before`
+        bytes of errors (`detail_json`'s own test, without the commas)."""
+        return 11 + before + n + 3 <= self.room
+
+    def settle(mut self, start: Int, before: Int) -> Int:
+        """The errors from `start` on follow `before` bytes of errors of the
+        same value. Those that fit are counted (the new total is returned);
+        the first that doesn't is kept, since it is where the answer stops,
+        the ones after it go, and the reader is `quiet` from here."""
+        var sum = before
+        for k in range(start, len(self.errors)):
+            var n = self.errors[k].byte_length()
+            if not self.fits(sum, n):
+                self.errors.shrink(k + 1)
+                self.quiet = True
+                return sum
+            sum += n
+        return sum
+
+    def trim(mut self, start: Int):
+        """A value's errors, from `start`, are complete and in their order:
+        those that can't be written are let go (`settle`, without going
+        quiet: what comes next may belong before them)."""
+        if self.quiet:
+            return
+        _ = self.settle(start, 0)
+        self.quiet = False
+
     def error(mut self, type: StringSpan, msg: StringSpan, start: Int):
         """A value from `start` to the cursor has the wrong type."""
-        if not self.fatal:
-            self.errors.append(error_json(type, self.loc(), msg, self.raw(start)))
+        if not self.fatal and not self.quiet:
+            self.keep(error_json(type, self.loc(), msg, self.raw(start)))
 
     def missing(mut self, name: StringSpan, start: Int):
         """The object from `start` to the cursor lacks field `name`."""
-        if not self.fatal:
+        if not self.fatal and not self.quiet:
             var loc = self.loc()
             if loc.byte_length() > 0:
                 loc += ","
             loc += quote(name)
-            self.errors.append(error_json("missing", loc, "Field required", self.raw(start)))
+            self.keep(error_json("missing", loc, "Field required", self.raw(start)))
 
     def invalid(self) -> String:
         """The one error of malformed JSON (after `fail`), as FastAPI
@@ -1904,29 +1976,31 @@ struct JsonReader(Movable):
         return False
 
 
-def _forget(mut r: JsonReader, first: Int, mut runs: List[Int], f: Int) -> Bool:
+def _forget(mut r: JsonReader, first: Int, mut runs: List[Int], f: Int) -> Int:
     """Forget the errors of field `f` (its value is being replaced). A
     field's errors lie together, from `runs[2 * f]` to `runs[2 * f + 1]`
     after `first`: if they are the last, they go now; if other fields'
-    errors lie after them they stay where they are, no longer the field's,
-    and True is returned for `_by_field` to leave them out. Either way the
-    cost is what is forgotten, not what is held (a pop from the middle per
-    error cost the square of the errors a request can carry; a pass over
-    all of them per repeated key, the errors times the repeats)."""
+    errors lie after them their places stay, emptied and no longer the
+    field's, and how many is returned, for `_by_field` to leave them out.
+    Either way the cost is what is forgotten, not what is held (a pop from
+    the middle per error cost the square of the errors a request can
+    carry; a pass over all of them per repeated key, the errors times the
+    repeats)."""
     if len(runs) == 0:
-        return False
+        return 0
     var b = runs[2 * f]
     var e = runs[2 * f + 1]
     runs[2 * f] = 0
     runs[2 * f + 1] = 0
     if e == b:
-        return False
+        return 0
+    r.steps += e - b
     if e == len(r.errors) - first:
-        r.steps += e - b
         r.errors.shrink(first + b)
-        return False
-    r.steps += 1
-    return True
+        return 0
+    for k in range(b, e):
+        r.errors[first + k] = String()
+    return e - b
 
 
 @always_inline
@@ -1947,16 +2021,24 @@ def _note(r: JsonReader, first: Int, mut runs: List[Int], fields: Int, f: Int, b
     return False
 
 
-def _by_field(mut r: JsonReader, first: Int, runs: List[Int]):
+def _by_field(mut r: JsonReader, first: Int, mut runs: List[Int]) -> Int:
     """Put the errors since `first` in field order, each field's own in the
-    order they came, and leave out those forgotten: one pass."""
+    order they came, and leave out those forgotten: one pass. `runs` then
+    says where they are now; the last field that has any is returned."""
     var sorted = List[String]()
+    var last = -1
     for f in range(len(runs) // 2):
+        var b = len(sorted)
         for k in range(runs[2 * f], runs[2 * f + 1]):
             sorted.append(r.errors[first + k].copy())
+        runs[2 * f] = b
+        runs[2 * f + 1] = len(sorted)
+        if len(sorted) > b:
+            last = f
     r.steps += len(r.errors) - first
     r.errors.shrink(first)
     r.errors.extend(sorted^)
+    return last
 
 
 @always_inline
@@ -2128,7 +2210,7 @@ def _decode_date[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
     else:
         r.skip()
     if not ok and not r.fatal:
-        r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
+        r.keep(invalid_error(why, r.loc(), r.raw(start)))
     comptime if K == K_DATE:
         put(addr, d)
     elif K == K_DATETIME:
@@ -2187,7 +2269,7 @@ def _decode_time[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
         if not word:
             r.skip()
     if not ok and not r.fatal:
-        r.errors.append(invalid_error(why, r.loc(), r.raw(start)))
+        r.keep(invalid_error(why, r.loc(), r.raw(start)))
     comptime if K == K_TIME:
         put(addr, t)
     else:
@@ -2210,25 +2292,46 @@ def _decode_list[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
         if c != 0x5B:
             r.skip()
             r.error("list_type", "Input should be a valid list", start)
+            r.unkept = 0
             put(addr, lst^)
             return
         r.i += 1
         r.ws()
         if r.peek() == 0x5D:
             r.i += 1
+            r.unkept = 0
             put(addr, lst^)
             return
         var slot = unsafe_alloc[E](1)
         var k = 0
         r.depth += 1
+        # A list's errors are its items', in the items' order, and none is
+        # withdrawn while the list is read: once they pass what an answer
+        # has room for, the items after are read without recording, and
+        # counted, not kept (three bytes of body can be an item of any
+        # size).
+        var was_quiet = r.quiet
+        var counted = len(r.errors)
+        var held = 0
+        var unkept = 0
         while True:
+            var keeping = not r.quiet
             r.push(k)
             decode[E](r, Int(slot))
             r.pop()
-            lst.append(slot.unsafe_take_pointee())
+            if keeping:
+                lst.append(slot.unsafe_take_pointee())
+            else:
+                drop[E](Int(slot))
+                unkept += 1
+            if not r.quiet:
+                held = r.settle(counted, held)
+                counted = len(r.errors)
             if r.fatal or r.next_item(0x5D) != 1:
                 break
             k += 1
+        r.quiet = was_quiet
+        r.unkept = unkept
         r.depth -= 1
         slot.unsafe_free()
         put(addr, lst^)
@@ -2262,7 +2365,7 @@ def _decode_int_choice[T: IntChoice](mut r: JsonReader, addr: Int, start: Int, c
     if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
         while len(r.errors) > before:
             _ = r.errors.pop()
-        r.errors.append(int_choice_error[T](r.loc(), r.raw(start)))
+        r.keep(int_choice_error[T](r.loc(), r.raw(start)))
     put(addr, T(v))
 
 
@@ -2273,7 +2376,7 @@ def _decode_map[T: StrMap](mut r: JsonReader, addr: Int, start: Int, c: Int):
     if c != 0x7B:
         r.skip()
         if not r.fatal:
-            r.errors.append(error_json("dict_type", r.loc(), "Input should be a valid dictionary", r.raw(start)))
+            r.keep(error_json("dict_type", r.loc(), "Input should be a valid dictionary", r.raw(start)))
         put(addr, m^)
         return
     r.i += 1
@@ -2285,6 +2388,14 @@ def _decode_map[T: StrMap](mut r: JsonReader, addr: Int, start: Int, c: Int):
     var slot = unsafe_alloc[V](1)
     var by_key = Dict[String, List[String]]()
     r.depth += 1
+    # The errors kept aside, in bytes. Once they pass what an answer has
+    # room for, no later key's can be written (a key's place is its first),
+    # and the rest of the Map is read without recording: a key that comes
+    # again after that is not looked at either, so the errors kept are
+    # those of the values read until then.
+    var was_quiet = r.quiet
+    var whole = len(r.errors)
+    var held = 0
     while True:
         r.ws()
         if r.peek() != 0x22:
@@ -2300,29 +2411,53 @@ def _decode_map[T: StrMap](mut r: JsonReader, addr: Int, start: Int, c: Int):
         r.i += 1
         r.push_key(Int(key.unsafe_ptr()), key.byte_length())
         var first = len(r.errors)
+        var keeping = not r.quiet
         decode[V](r, Int(slot))
         r.pop()
         # FastAPI validates the object json.loads makes: a repeated
         # key's last value, in its first place. So a key's errors are
         # kept aside, a later value's replacing them.
-        if len(r.errors) > first:
-            var errs = List[String]()
-            while len(r.errors) > first:
-                errs.append(r.errors.pop())  # (reversed)
-            by_key[key.copy()] = errs^
-        elif len(by_key) > 0:
-            _ = by_key.pop(key, List[String]())
-        m.items[key^] = slot.unsafe_take_pointee()
+        if not r.quiet:
+            if len(r.errors) > first:
+                var errs = List[String]()
+                while len(r.errors) > first:
+                    held += r.errors[len(r.errors) - 1].byte_length()
+                    errs.append(r.errors.pop())  # (reversed)
+                r.aside += len(errs)
+                if len(by_key) > 0:
+                    held -= _let_go(r, by_key.pop(key, List[String]()))
+                by_key[key.copy()] = errs^
+            elif len(by_key) > 0:
+                held -= _let_go(r, by_key.pop(key, List[String]()))
+            if not r.fits(held, 0):
+                r.quiet = True
+        if keeping:
+            m.items[key^] = slot.unsafe_take_pointee()
+        else:
+            drop[V](Int(slot))  # (read, not kept: as a list's)
         if r.fatal or r.next_item(0x7D) != 1:
             break
+    r.quiet = was_quiet
     r.depth -= 1
     slot.unsafe_free()
     if not r.fatal and len(by_key) > 0:
         for entry in m.items.items():
             var errs = by_key.pop(entry.key, List[String]())
+            r.aside -= len(errs)
             while len(errs) > 0:
-                r.errors.append(errs.pop())
+                r.keep(errs.pop())
+        r.trim(whole)
     put(addr, m^)
+
+
+def _let_go(mut r: JsonReader, errs: List[String]) -> Int:
+    """A key's errors kept aside go (its value came again): their bytes."""
+    var n = 0
+    for k in range(len(errs)):
+        n += errs[k].byte_length()
+    r.aside -= len(errs)
+    r.steps += len(errs)
+    return n
 
 
 @always_inline
@@ -2335,7 +2470,7 @@ def _decode_choice[T: Choice](mut r: JsonReader, addr: Int, start: Int, c: Int):
     else:
         r.skip()
     if not r.fatal:
-        r.errors.append(choice_error[T](r.loc(), r.raw(start)))
+        r.keep(choice_error[T](r.loc(), r.raw(start)))
     put(addr, T(String()))
 
 
@@ -2343,17 +2478,18 @@ def _decode_choice[T: Choice](mut r: JsonReader, addr: Int, start: Int, c: Int):
 def _decode_field[T: ModelField](mut r: JsonReader, addr: Int, start: Int, c: Int):
     var va = addr + reflect[T].field_offset[index=0]()
     var before = len(r.errors)
+    r.unkept = 0
     decode[T.Value](r, va)
     if r.fatal:
         return
     comptime if T.longest >= 0:
         # A list past its `max_length` is refused for that before its
         # items are looked at (Pydantic's order), so their errors go.
-        var over = _list_over[T, T.Value](va)
+        var over = _list_over[T, T.Value](va, r.unkept)
         if over >= 0:
             while len(r.errors) > before:
                 _ = r.errors.pop()
-            r.errors.append(list_length_error(False, T.longest, over, r.loc(), r.raw(start)))
+            r.keep(list_length_error(False, T.longest, over, r.loc(), r.raw(start)))
             return
     if len(r.errors) == before:
         _check_field[T, T.Value](r, va, start)
@@ -2384,6 +2520,7 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
     var runs = List[Int]()
     var last = -1
     var mixed = False
+    var emptied = 0  # places of forgotten errors, under other fields'
     r.i += 1
     r.ws()
     if r.peek() == 0x7D:
@@ -2410,8 +2547,18 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
                     if seen & (1 << f) != 0:
                         # A repeated field: the last one wins.
                         drop[types[f]](fa)
-                        if _forget(r, first, runs, f):
+                        var left = _forget(r, first, runs, f)
+                        if left > 0:
                             mixed = True
+                            emptied += left
+                            if emptied > 1024 and 2 * emptied > len(r.errors) - first:
+                                # As many emptied places as errors: they go
+                                # now, so that a key repeated for as long as
+                                # the body lasts leaves nothing behind. The
+                                # pass is paid for by what was forgotten.
+                                last = _by_field(r, first, runs)
+                                mixed = False
+                                emptied = 0
                     var from_ = len(r.errors) - first
                     r.push(materialize[names[f]]())
                     decode[types[f]](r, fa)
@@ -2446,7 +2593,9 @@ def _decode_model[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
                 zero[FT](fa)
     r.depth -= 1
     if mixed:
-        _by_field(r, first, runs)
+        _ = _by_field(r, first, runs)
+    # In field order now, and complete: the ones no answer has room for go.
+    r.trim(first)
 
 
 def decode[T: AnyType](mut r: JsonReader, addr: Int):

@@ -2,6 +2,390 @@
 
 ## Unreleased
 
+- **Tests: the room unread pongs take is asserted, not how many came
+  back.** `test_pings_unread_are_not_all_answered` asks that fewer than
+  half the pings be answered, which depends on what two sockets hold. A
+  WebSocket now keeps the most it has had queued to send with a frame
+  just added (`_Ws.out_peak`, one comparison in `_frame` and
+  `_queue_close`), and `test_pongs_nobody_reads_wait_in_bounded_room`
+  floods a handler that only receives and asserts that mark is at least
+  `_PONG_MAX` (the client did get behind) and at most `_PONG_MAX` + 126
+  (a pong is queued only while less than `_PONG_MAX` waits, and is 127
+  bytes at most).
+
+- **Security: two tasks on one WebSocket over TLS no longer take each
+  other's wake-up.** A WebSocket may be received from by one task while
+  another sends on it: the reverse proxy's two directions, every
+  WebSocket of the ASGI bridge, a handler with a second task that sends.
+  A connection's socket had two places for a waiting task, one woken by
+  input and one by room, and over TLS without io_uring a read waits for
+  room when a record is still unsent: the receiving task then waited in
+  the sender's place. Whichever of the two came second replaced the
+  other. A send left that way failed at `write_timeout_ms` and the
+  WebSocket was closed with messages lost; a receive left that way had
+  no deadline and was never woken, not by the client's leaving nor by a
+  drain, so the connection, its descriptor and its handler (the ASGI
+  application's task) stayed until the process ended, for any client
+  that read slowly for a moment and went. The reading side waiting for
+  room now has a place of its own on the
+  source (`IoSource.rr_rec`, `io_begin_wait_room`): room wakes it and
+  the sender, a hang-up or an error wakes every waiter, a drain finds
+  the receive wherever it waits, and a receive asks for room only with
+  a wait that is still its own. Cleartext connections and io_uring were
+  not affected. `tests/http/test_websocket_tasks.mojo` counts messages
+  delivered and connections left by slow readers of a WebSocket with a
+  second sending task over TLS, and what a single task's receive left
+  queued; `ws_check.py`'s reader that stops for a while now sends
+  nothing after its last message until the answer has come.
+
+- **`Static` serves a root under a directory whose name is not UTF-8.**
+  The cache watches every directory on a file's path, and took the path
+  apart as text; a directory's name is bytes, as a file's is. With the
+  root at or under a directory whose name no text could have, the first
+  request for any file ended the process. Nothing a client sends
+  chooses that: it is where the operator put the files. The path is now
+  read as bytes there too.
+
+- **Tests: the bound on an ACK Delay is tested where only the bound
+  acts.** A connection bounds the ACK Delay field before it is shifted
+  and scaled, and the RTT estimate takes no negative delay. The tests
+  sent fields whose unbounded product wrapped negative, which the
+  estimate's own guard catches, so they passed with the bound taken
+  out. tests/quic/test_handshake.mojo now sends a field whose product
+  wraps to a small positive delay and asks for the smoothed RTT: 12.5
+  ms, nothing taken off the sample (12 ms without the bound).
+
+- **Tests: framing read while a body is waited for is held to leaving
+  the input buffer, by count.** A streamed body's framing is dropped
+  from the input buffer as it is decoded, so that the buffer never has
+  to grow under a handler's views of the head; every test passed with
+  that taken out, because a chunk extension's bound keeps the framing
+  within the room the buffer starts with. tests/http/
+  test_streamed_body.mojo now sends an extension in forty pieces with
+  no byte of body, waits after each until the decoder has read it, and
+  asks what the buffer holds past the head: 0 each time (it was 8,002
+  by the last without the drop).
+
+- **Tests: the io_uring driver's keeping of unread bytes is tested on
+  every kernel, and a test that cannot run says so.** The test that a
+  connection not being read holds none of the ring's buffers needs a
+  kernel with a provided-buffer ring, and on one without it returned at
+  once and counted as passed, as three other tests of the ring did.
+  tests/net/test_tcp.mojo now asks, before it runs, whether a worker
+  here could have its connections on the ring, and reports those four
+  as skipped if not; tests/run.sh ends with the number of tests skipped
+  when there are any. And tests/runtime/test_uring_rx.mojo drives the
+  same code with made-up completions, which needs no ring: six unread
+  arrivals leave the ring's six buffers after two sweeps (they were all
+  still held without the sweep), their bytes are read in order with
+  what comes after, and a receive is stopped at 64 KiB held, not after.
+
+- **Tests: a refused head's report is held to carrying nothing of the
+  request before it.** The test for that looked at one thing the stale
+  notes did (a handler found for another request's route), and the
+  other tests passed without the line that clears them. tests/http/
+  test_app.mojo now reads the report itself: an application leaves a
+  note on every request it is asked about, and for each kind of refusal
+  after a request on the same connection (400 twice over, 505, 417,
+  431) `on_response` must be given no path, no path parameter and no
+  note; a second request's report must have its own.
+
+- **A very long `shutdown_grace_ms` is a long grace, not none.** The
+  deadline of a graceful stop was the clock plus the grace in
+  nanoseconds, and a grace past 292 years of milliseconds made that sum
+  wrap into the past: a figure written to mean "never cut a request
+  short" cancelled every request in progress the moment the stop began.
+  The sum now stops at "no deadline" (`grace_deadline_ns`), and
+  `asgi_server`'s `--timeout-graceful-shutdown` does not wrap on its way
+  from seconds. 0 stays what it was, no grace, and is now documented as
+  that; a negative setting, which only a program can write, is 0, and
+  the message at a signal no longer reports a negative number of
+  seconds.
+
+- **Security: a Host that is not a host is refused before it is read.**
+  A `Host` is a host and perhaps a port (RFC 9110 7.2), and the head
+  parser held it to that, except that what an IP literal's brackets
+  hold was handed to the address parser as text before anything had
+  looked at its bytes, and a field's value may hold any byte. One
+  request with such a `Host` ended the process: over HTTP/1.1, and over
+  HTTP/2 and HTTP/3 as the field `host` (an `:authority` was checked
+  first and refused). The brackets' bytes are now held to an address's
+  (hex digits, colons, a dotted tail's dots) where the rest of the
+  value is checked, for every protocol: 400 over HTTP/1.1 and HTTP/3, a
+  stream error over HTTP/2, as any other value that is no host. And
+  `parse_ipv6` and `parse_ipv4`, which clients and middleware also call
+  with text of their own, read bytes throughout and return for any.
+  Nothing that was a host before is refused now.
+
+- **HTTP/3 has its own check of a method that is not a token and of a
+  Host that is not `:authority`.** The two rules are in the code that
+  HTTP/2 and HTTP/3 share, and only HTTP/2's checks asked for them.
+  `h3_check.py` now sends both over HTTP/3 with a real client: each is
+  answered 400 and the connection goes on; a method that is a token and
+  a Host that differs from `:authority` only in case are served.
+
+- **Each way a client's frame gets a stream reset has its own check
+  against the reset allowance (HTTP/2).** `h2_check.py` provoked resets
+  with one kind of frame, so the charge could have gone missing at any
+  of the other twelve places that make one and no check would have
+  said so. There is now a case for each place, and for each condition
+  where a place has several (sixteen), each on a connection of its own:
+  the RST_STREAMs that come before the GOAWAY are counted, no fewer
+  than the 256 let by and no more than the allowance had time to
+  refill. `docs/PROTOCOLS.md` says what is counted and what is not: a
+  call ended by a deadline its client set is answered, not reset, costs
+  what a call that returns at once costs, and is bounded by the stream
+  limit and `max_requests_per_conn`.
+
+- **A response that flow control stopped once is no longer reset when
+  its client took all of it, and a slow connection keeps the responses
+  it is taking (HTTP/2).** The rule that holds a stopped response to a
+  rate (16 KiB in each `write_timeout_ms`, below) lifted a stream's
+  deadline only at a frame's worth or at the response's end, and timed
+  every stream by itself. So a streamed response whose message was
+  larger than the client's window (a gRPC stream's first message, an
+  event stream's snapshot, a WebSocket's) was reset with CANCEL one
+  write timeout later unless more followed quickly, although the client
+  had opened the window and taken everything; and on a connection whose
+  window came back slowly, each response got its turn at a share of
+  that, none reached a frame's worth of its own, and all of them were
+  reset together, again when asked for again. Now a stream whose queue
+  is empty owes nothing. A stream stopped by its own window answers for
+  itself as before. A stream stopped only by the connection's window is
+  waiting its turn and is not timed: the connection is, and must send
+  16 KiB in each write timeout for each response that waited through
+  it; when it sends less, the newest responses beyond what it sent for
+  are reset and the others stay. What a client can hold is what it was:
+  a response in memory costs it 16 KiB a timeout, by either window
+  (`mojo_http/h2/stall.mojo`; `docs/PROTOCOLS.md`, HTTP/2's limits).
+
+- **Security: a QUIC connection that closes before its handshake is
+  complete is counted half open for as long as it is held.** An endpoint
+  asks new clients for a Retry while 100 of its connections are half
+  open, and a connection left that count the moment it closed, though
+  the endpoint keeps a closed connection for its closing or draining
+  period (about three seconds, 90 at most). A client's first packet can
+  be made by anyone, and one that closed the connection it opened was
+  therefore held without ever being counted: datagrams with made-up
+  source addresses opened connections at the rate they came (thousands
+  held at once, 20 kB each), and the Retry that is there to stop it
+  never started. A connection now leaves the count when its handshake
+  completes, or when the endpoint lets go of it, and not before; the
+  count is kept in one place. The documentation said the threshold
+  bounds what made-up addresses can open, which is true now.
+
+- **Security: a QUIC address token from NEW_TOKEN is good for one
+  connection, not for a day's worth.** The token a connection gives its
+  client for the next one proved the client's address for 24 hours, from
+  any port, as often as it was presented, and an Initial that brought it
+  was never asked for a Retry: a client that had completed one handshake
+  could go on opening connections with it past the half-open threshold,
+  and past `h3_retry`, at whatever rate it sent, each held for the idle
+  timeout. Each token now has a number, and the server remembers which of
+  the last 2^20 it gave have been presented (one bit each, 128 KiB,
+  shared by the workers): the first Initial that brings a token is
+  treated as before, and any later one, on any worker, as an Initial
+  without a token, as RFC 9000 8.1.4 has it: asked for a Retry where one
+  without a token would be, its address not taken as proven otherwise,
+  and never refused. So is a token that 2^20 newer ones have followed.
+  The token is made when the handshake is complete rather than with the
+  connection, and every connection still gets one, so a returning client
+  has an unused one each time. A token is 45 bytes (was 39).
+
+- **Tests: a redirect that changes the method, and each field that
+  describes the body.** That `fetch` leaves those fields off whatever
+  the case of their names was asserted for `Content-Type` after a 302.
+  tests/client/test_stream.mojo now sends `Content-Type`,
+  `CONTENT-ENCODING`, `Content-Language` and `content-LOCATION` as given
+  with a POST and with a PUT: a POST's 301, 302 and 303 and a PUT's 303
+  arrive as a GET with none of the four, and a 307, a 308 and a PUT's
+  301 and 302 as the request was, with all of them.
+
+- **Security: the TLS client doesn't check a host that ends in a number
+  as a name.** `127.1` and `192.2.1` are addresses to the resolver and
+  were names to the certificate check, since only `a.b.c.d` is read as
+  an address there: a certificate with such text among its DNS names,
+  or a wildcard over it, was taken for the host. A URL and an
+  `H2Origin` already refuse such a host; a PostgreSQL, Redis or upstream
+  host comes from the configuration as written. The check now refuses
+  to treat as a name a host whose last label is a number, by the rule a
+  URL's host is held to (`ends_in_number`, now beside `parse_ipv4`):
+  "can't check the certificate for that name". An address written
+  `a.b.c.d` is matched against the certificate's addresses, as before.
+
+- **Tests: a common name beside a subjectAltName that holds no name.**
+  The TLS client's rule, that a certificate's names are its
+  subjectAltName's, was tested with a certificate that has no
+  subjectAltName at all. One that has the extension with an address
+  only, and the host's name as its common name, is the other way the
+  library underneath falls back to the common name, and a rule that
+  looked only for the extension would have let it through.
+  `tests/tls/data/cn_and_address_cert.pem` is such a certificate:
+  refused for the name, taken for the address.
+
+- **Tests: the TLS client is held to one lookup for each extension of a
+  message.** The check for a repeated extension was tested on its table
+  alone: nothing handed the client a message with many extensions, or
+  with one repeated, and with the scan it replaced put back every test
+  passed. `ExtensionTypes.looked` now counts the lookups (the session
+  adds them up in `ext_lookups`, for the tests), and
+  tests/tls/test_client_extensions.mojo, a server scripted from the
+  client's own transcript through a whole handshake, sends a
+  CertificateRequest and a NewSessionTicket with as many extensions as
+  64 KiB hold. Each is taken with a lookup for each extension, 16,380
+  and 16,370 (the scan made 134 million comparisons for either), and so
+  are the 32 tickets a connection may send; each is refused with a type
+  repeated, at the start, at the end and at the table's edges, as an
+  EncryptedExtensions is.
+
+- **Security: the records a `wss` WebSocket is writing stay where they
+  are when the server asks for new keys.** Over TLS the outbound
+  client's write kept the address of the session's output while it
+  waited for the socket. With one task sending and another receiving,
+  which a `ClientWebSocket` allows, the reader could meet the server's
+  KeyUpdate meanwhile and seal the answer into that same output, which
+  moved it when there was no room: the write went on from memory that
+  had been freed, and sent it. When the write was done the whole output
+  was dropped, the answer with it, though the sending key had already
+  moved on, so the server could not open what the client sent next. The
+  records a write is given are now set aside for it; what is sealed
+  meanwhile waits behind them and is written next, and the key changes
+  where the answer goes out. One answer waits at a time, in the client
+  and in the server: a peer that asks again before it has read the
+  answer is answered by that one, so a peer that doesn't read can't
+  make answers pile up. The client refuses the 33rd KeyUpdate or empty
+  record in a row with no application data between, as the server has
+  done. A message's records are no longer kept allocated with the
+  connection once they are sent. The HTTP/2, PostgreSQL, Redis and
+  upstream clients write in one step and were not affected.
+
+- **A TLS server's read no longer takes the place of a send that is
+  waiting for room.** A connection has one wait for room in its socket.
+  While a WebSocket handler's second task waited to send to a client
+  that was slow to read, anything the client sent (a ping, a KeyUpdate)
+  made the session's read ask for room itself to finish the record the
+  send had left: the send was never woken, ended at `write_timeout_ms`,
+  and the client was left with a message cut short. The read leaves
+  what a waiting send has queued to that send, and the answer to a
+  KeyUpdate goes out under it, behind the record that waited.
+
+- **Tests and documentation: what a regex search carries when it
+  changes engine, and what a bounded repetition costs.** The test that
+  both engines agree where a search leaves the DFA and takes it up
+  again had no answer in it that depended on what is carried across:
+  it passed with the character before forgotten, with a character
+  taken twice, and with the NFA's threads dropped; and nothing held the
+  stretches to doubling. `tests/regex/test_regex.mojo` now has searches
+  whose answer is one thing with the position, the threads and the
+  character before carried over and another without (a word boundary or
+  a line's start asked for where a search changes over, a count that is
+  exact, matches made by threads alive across the change), and counts
+  the tries at the DFA over a text that never settles: 5 for 15,000
+  characters and 7 for 60,000, where stretches of one length make 12
+  and 51 (`Regex._dfa` reports its tries, for the tests). The engine's
+  answers and its work are unchanged. The entry below and the engine's
+  comment said a search that never settles costs at most twice what the
+  NFA alone does; the measured constant is in their place.
+  [docs/API.md](docs/API.md) now also says what a bound costs on a text
+  the states never settle on: an unanchored `pattern=` with a
+  repetition bounded at N still costs about N steps a character over a
+  text of repeated runs, so a bound past the low hundreds wants a
+  `max_length` beside it.
+
+- **Tests: the ASGI bridge is held to forgetting a WebSocket that is
+  over, by count.** The check reset sixteen WebSockets and looked for a
+  500 among the requests that followed, which shows only when one of
+  them is given the place in memory a WebSocket had: under
+  AddressSanitizer it passed without the fix, and it covered a handler
+  that returned, not one that raised. The fixture now counts the ids
+  the bridge still holds (`/bridge-gone`), and the checker asks after
+  eight WebSockets on one HTTP/2 connection have gone each way a
+  connection ends (its streams reset, closed, reset at TCP, GOAWAY and
+  closed), for handlers that return and for handlers that raise at the
+  disconnect: the count must be 0, and the request that asks answered
+  200. Without the fix it was 8 more each time, in every build.
+
+- **`Rows.column(name)` reads a result's description once.** Each
+  column's name was found from the description's start, so a lookup
+  cost the square of the column count: unnoticed for a table's columns,
+  but the count is the server's to say (up to 32,767), and a
+  description of that many columns kept a worker for seconds at each
+  lookup. One pass now, each name read where the one before it ended:
+  a lookup reads no more than the description holds. The answers are
+  the same, except that a name that is empty matches no column.
+
+- **Security: a PostgreSQL transaction answered with fewer results than
+  it has statements fails; it no longer ends the process.** A `Batch`'s
+  results were counted against its statements as they came, so more
+  were refused, but the transaction ended whenever the server said it
+  had, and with no error it was a success with the results there were.
+  The application reads one for each statement it added:
+  `BatchRows.tag(1)` or `take(1)` of a result that wasn't there was an
+  index past the list's end, which ends the process, every worker, and
+  the server needed no password to say it (the same party as for a
+  row's columns: the database, or whoever answers on its address where
+  the connection isn't verified). A transaction that ends without an
+  error and without a result for each statement now ends the connection
+  with `ERR_PG_PROTOCOL`, as one with more does; a statement that fails
+  is the error it was (`23505 statement 2 of 3: ...`). And
+  `BatchRows.tag(i)` and `take(i)` check the index: a statement the
+  batch didn't have gives no tag and no rows.
+
+- **Security: the errors of a body are held up to what a 422 has room
+  for, not all of them.** A 422 has been at most 256 KiB since its
+  errors were bounded, but every error was still collected first, and
+  every item's value kept: an item that costs three bytes of body can
+  be an error for each required field of its model, so a body within
+  `max_body` made a worker hold a thousand times its size while it was
+  decoded (about a gigabyte for 512 KiB, measured), on any route with a
+  list of models in its body, before the route's handler and whatever
+  its dependencies allow. Decoding now keeps, of each value's errors,
+  those the answer could show and the one after them, where the answer
+  stops; a list's or a `Map`'s items past that are read, so that
+  malformed JSON is still found, without their errors or their values
+  being kept, and a key repeated for the length of the body leaves
+  nothing behind. The same bodies now peak at 3 MiB over an idle
+  server. The answers are the same bytes: every body that was compared
+  agrees, within the bound and past it, except a `Map` in which a key
+  comes again after the `Map`'s errors have passed the bound, whose
+  earlier value's errors are then the ones reported.
+
+- **An upload that declares more than `max_upload` is refused on its
+  head.** A multipart body was counted as it arrived, so one whose
+  `Content-Length` was already past the limit was told to continue
+  (`Expect: 100-continue`), received and written to disk up to the
+  limit, 256 MiB by default, and answered 413 only then. The declared
+  length is now compared with the limit (the Api's own or the server's)
+  before anything is read: 413 at once, nothing received, no temporary
+  file (over HTTP/2 the stream is then reset), which is what nginx does
+  with `client_max_body_size`. A chunked body, or one with no declared
+  length, is counted as it arrives, as before.
+
+- **Security: an upload's temporary file is written and read through
+  the descriptor it was made with, one file for a request, closed with
+  the request.** The file was made new and private, then closed, and
+  opened again by its name for every piece of the part: in a directory
+  where another account may remove names (one without the sticky bit),
+  the name could be given to a symbolic link between two pieces, and the
+  rest of the upload was written where the link pointed. The server now
+  keeps the file open while the request lasts: every piece is written,
+  and `UploadFile.read()` reads, through that descriptor, whatever
+  becomes of the name. A request has one such file, made when its first
+  part goes to disk, and each part on disk is a range of it
+  (`UploadFile.offset` and `size`), so what a request holds open for its
+  uploads doesn't grow with its parts, however many of them are past
+  what may be in memory (`max_upload_memory`). `path` is then the file
+  all of a request's parts on disk are in: code that read one upload by
+  opening `path` reads `size` bytes at `offset`, or calls `read()`. The
+  descriptor has one owner, which the request and every `UploadFile` for
+  it share (`UploadFile.file`); no `UploadFile` has its number. The
+  request closes the file after the response and after its last cleanup,
+  where FastAPI closes a request's files, so a request-scope cleanup of
+  a dependency that had the file as an input still reads it; an
+  `UploadFile` kept longer (a copy in the application's state, say) has
+  `closed()` true and its `read()` raises, as reading a closed upload
+  does in FastAPI.
+
 - **A regex search goes back to its DFA after a stretch on the NFA.** A
   search whose DFA cache kept filling was finished on the NFA, to the end
   of the text. Since each copy of a bounded repetition leaves it
@@ -14,9 +398,11 @@
   millisecond or two before repetitions were compiled that way. The DFA
   is now tried again from the state the search is in, after a stretch of
   the NFA's work that doubles each time the cache fills again (so a
-  search that never settles costs at most twice what the NFA alone
-  does), and a DFA state is named in the cache without making a text for
-  each of its NFA states, which was most of what building one cost. Both
+  search that never settles costs a constant times what the NFA alone
+  does: up to five times its steps on a text of a few hundred
+  characters, under one and a half on a long one), and a DFA state is
+  named in the cache without making a text for each of its NFA states,
+  which was most of what building one cost. Both
   searches now take 49 ms (what is left is the two million steps while
   the states grow), `a.{2000}b` over 40,000 takes 16 ms (541), and
   `[a-z]{1,1000}@` over 100,000 takes 10 ms (31). Matches are unchanged:
@@ -33,19 +419,10 @@
   reading for a moment while it was still sending could be left with a
   frame cut short and nothing after it, on a connection that looked
   alive (over TLS without io_uring the transport's own wait hid it). The
-  request is now renewed each time the task waits. `ws_check.py` has the
+  task now asks for room each time it waits, in the reading side's own
+  place (above). `ws_check.py` has the
   client that showed it: pings sent without reading for a while, then a
   message that must be answered, in cleartext and over TLS.
-
-- **Security: an upload's temporary file is written and read through
-  the descriptor it was made with.** The file was made new and private,
-  then closed, and opened again by its name for every piece of the part:
-  in a directory where another account may remove names (one without
-  the sticky bit), the name could be given to a symbolic link between
-  two pieces, and the rest of the upload was written where the link
-  pointed. The server now keeps the file open while the request lasts:
-  every piece goes through that descriptor and `UploadFile.read()` reads
-  through it (`UploadFile.fd`), whatever becomes of the name.
 
 - **Security: the PostgreSQL client takes nothing but authentication
   before AuthenticationOk.** A ReadyForQuery ended startup whenever it
@@ -646,6 +1023,7 @@
     does always, until there are fewer: HAProxy's rule and its default.
     Connections whose handshake is complete don't count, so an endpoint
     serving thousands of clients asks nothing more of the next one.
+
 - **Security: a request given up over HTTP/3 keeps its buffers until its
   handler has returned, and giving requests up has a rate.** A client's
   RESET_STREAM or STOP_SENDING (or its connection closing) stopped the
@@ -657,6 +1035,7 @@
   returned, as over HTTP/2. And nothing limited how many requests a
   client opened and gave up: 256 at once and 128 a second now, then the
   connection closes with H3_EXCESSIVE_LOAD.
+
 - **Security: an HTTP/2 or HTTP/3 method is a token, and a Host agrees
   with `:authority`.** `:method` was held only to being text, so it
   could carry spaces and line breaks; this library's reverse proxy wrote
@@ -669,6 +1048,7 @@
   `host` fields were both taken: either is now malformed (RFC 9113
   8.3.1). **A client that sends `example.com` in one and
   `example.com:443` in the other is refused.**
+
 - **Security: resets a client provokes count as its own (HTTP/2).** The
   limit that answers Rapid Reset counted the RST_STREAM frames a client
   sent. A stream the client made the server reset (a WINDOW_UPDATE of 0,
@@ -677,6 +1057,7 @@
   could start and cancel handlers without end: 600 in a test, where 256
   are let by. Those resets spend from the same allowance now, and the
   connection ends the same way (GOAWAY, ENHANCE_YOUR_CALM).
+
 - **Security: a window opened a byte at a time no longer keeps a response
   in memory (HTTP/2).** A response blocked by the client's flow-control
   window is given `write_timeout_ms`, and any DATA at all going out used
@@ -684,6 +1065,7 @@
   held a hundred buffered responses for as long as the client liked. The
   deadline now stands until a frame's worth (16 KiB) has gone since the
   stream was blocked, or all that was left.
+
 - **Security: `ProtoReader`'s `bytes`, `text`, `text_ok` and `packed`
   give nothing for a field that is not length-delimited.** They took the
   field's value for an offset into the message, which for a varint or
@@ -692,6 +1074,7 @@
   the server with it, by a four-byte message, and `packed` and `text_ok`
   read outside the message. The handlers and generated bindings in this
   repository check the wire type first and were not affected.
+
 - **Security: `head` is not HEAD.** The server compared the method with
   "HEAD" without regard to case, so `head`, `Head` and the rest were
   answered with a Content-Length and no body, by HTTP/1.1, HTTP/2 and
@@ -704,6 +1087,7 @@
   response length the client chooses, were answered with one another's
   responses. A server reached directly was not affected. `HEAD` is now
   matched exactly everywhere.
+
 - **Security: a streamed piece is sent from the server's own copy once it
   has to wait (HTTP/1.1).** On a response without chunked coding (an
   HTTP/1.0 client, or a declared `content_length`), a piece of 2 KiB or
@@ -714,6 +1098,7 @@
   test, 707 bytes of one). What a waiting send has left is now copied at
   once, as `send` always said; files served from the cache, whose bytes
   the request holds, still go out uncopied.
+
 - **Security: the reverse proxy sends the upstream an origin-form
   target, and answers a CONNECT itself.** A request for
   `http://other.internal/` was forwarded with that target as it came,
@@ -722,6 +1107,7 @@
   server had decided from Host. The path and query are what is sent
   now. A CONNECT, which the proxy could only have passed on as an
   ordinary request, gets a 501.
+
 - **Security: a chunk extension without end no longer takes the
   server's memory, nor moves a request's head from under its handler
   (HTTP/1.1).** A chunk's size line may carry an extension, which the
@@ -741,6 +1127,7 @@
   decoded, so body reads never outgrow the room kept behind the head.
   The path a synchronous handler's buffered body takes was already
   bounded.
+
 - **Security: joining a request's `cookie` fields no longer reads freed
   memory (HTTP/2 and HTTP/3).** A request may carry `cookie` as several
   fields, and the server joins them into one, in the buffer the fields
@@ -752,6 +1139,7 @@
   whatever that storage held by then. `ByteBuf.append` and `append_field`
   now find a source that is the buffer's own bytes again after making
   room for it, so no caller can do this.
+
 - **Security: the TLS client takes a certificate for the names in its
   subjectAltName only, and for no name at all when asked about an empty
   one.** A certificate with no subjectAltName was matched by its
@@ -768,6 +1156,7 @@
   is an IP literal is checked against the certificate's addresses even
   if the caller didn't work out its bytes, never as text against its
   names.
+
 - **Security: the TLS client checks a message's extensions for repeats
   in one pass.** A CertificateRequest, which arrives before the server
   has proved who it is, or a NewSessionTicket could carry thousands of

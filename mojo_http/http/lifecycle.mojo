@@ -48,7 +48,7 @@ from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
-from mojo_http.quic.token import TOKEN_KEY_LEN
+from mojo_http.quic.token import TOKEN_KEY_LEN, TokenLog
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
 from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
@@ -196,6 +196,9 @@ struct _ServeArgs(Movable):
     var h3_token_key: List[UInt8]
     """The key of every worker's QUIC address tokens (mojo_http/quic/token.mojo):
     one per server, so a token one worker gave works on another's."""
+    var h3_token_log: TokenLog
+    """Which of those tokens have been presented: one per server too, so a
+    token works once, whichever workers it is shown to."""
     var client_cert: def(Int) thin -> ClientCertificate
     """For each worker's `ServerCtx.client_cert`."""
     var share: Int
@@ -248,6 +251,7 @@ struct _ServeArgs(Movable):
         self.h3_port = 0
         self.h3_start = _no_h3_start
         self.h3_token_key = List[UInt8]()
+        self.h3_token_log = TokenLog(64)  # a server with HTTP/3 makes a whole one
         self.client_cert = no_client_certificate
         self.share = 0
 
@@ -424,9 +428,9 @@ def _drain_conn(addr: Int):
         ws_drain(c)  # a WebSocket closes with 1001
         return
     if c[].state == S_HEAD and not c[].request_started:
-        var src = src_at(c[].src)
-        if src[].r_rec != 0:
-            _ = exec_at(_ctx(c[].ctx)[].executor)[].wake(WaitToken(src[].r_rec, src[].r_gen, src[].r_seq), WAKE_NOTIFY)
+        var t = src_at(c[].src)[].reader_waits()
+        if t.rec != 0:
+            _ = exec_at(_ctx(c[].ctx)[].executor)[].wake(t, WAKE_NOTIFY)
 
 @no_inline
 def _cancel_conns(ctx: Int):
@@ -584,7 +588,14 @@ def _h3_start(ctx: Int, args: Int, worker: Int):
     if worker >= len(a[].h3_fds):
         return
     var env = h3_endpoint(
-        ctx, a[].h3_tls, a[].h3_fds[worker], a[].config.h3_retry, Int(a[].h3_token_key.unsafe_ptr()), worker, a[].h3_routed
+        ctx,
+        a[].h3_tls,
+        a[].h3_fds[worker],
+        a[].config.h3_retry,
+        Int(a[].h3_token_key.unsafe_ptr()),
+        worker,
+        a[].h3_routed,
+        Int(Pointer(to=a[].h3_token_log)),
     )
     if env == 0:
         return  # no UDP socket: HTTP/1.1 and HTTP/2 go on
@@ -881,6 +892,7 @@ struct HttpServer(Movable):
             a.unsafe_ptr()[].h3_port = listener.local_port()
             a.unsafe_ptr()[].h3_start = h3_start
             a.unsafe_ptr()[].h3_token_key = h3_token_key.copy()
+            a.unsafe_ptr()[].h3_token_log = TokenLog()
         if config.pin_workers and not driven:
             # A worker for each CPU the process may use: each on its own.
             var cpus = own_cpus()
@@ -903,12 +915,14 @@ struct HttpServer(Movable):
         HTTP/2 connections get a GOAWAY and finish their streams), and
         cancel whatever is still open `grace_ms` after this call: the
         server's `shutdown_grace_ms` (a setting, 10 s) unless a figure is
-        given. Calling it again can bring that deadline forward, never
-        push it back; `stop` cancels at once. Returns at once; `join`
-        waits. Safe from any thread."""
+        given. A grace of 0 cancels at once what is in progress, and one
+        longer than the clock counts is no deadline (`grace_deadline_ns`).
+        Calling it again can bring that deadline forward, never push it
+        back; `stop` cancels at once. Returns at once; `join` waits. Safe
+        from any thread."""
         var a = _ArgsPtr(unsafe_from_address=self._args)
         var grace = grace_ms if grace_ms >= 0 else a[].config.shutdown_grace_ms
-        var deadline = monotonic_ns() + grace * 1_000_000
+        var deadline = grace_deadline_ns(monotonic_ns(), grace)
         var current = a[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
         while deadline < current:
             if a[].drain_deadline.compare_exchange(current, deadline):
@@ -1081,10 +1095,24 @@ def serve_tls[A: App](
     print("mojo_http (TLS 1.3) listening on", host, "port", server.port(), "with", workers, "worker(s)", flush=True)
     _stop_on_signal(server, config.shutdown_grace_ms)
 
+
+def grace_deadline_ns(now_ns: Int, grace_ms: Int) -> Int:
+    """When a grace of `grace_ms` that starts at `now_ns` ends, on the same
+    clock. None, or less than none, ends now: nothing is waited for. One
+    that the clock has no room for (nanoseconds in an Int: 146 years) never
+    ends, which is what so large a figure was written to mean; the sum is
+    not left to wrap into the past."""
+    if grace_ms <= 0:
+        return now_ns
+    if grace_ms >= (_NO_LIMIT - now_ns) // 1_000_000:
+        return _NO_LIMIT
+    return now_ns + grace_ms * 1_000_000
+
+
 def _stop_on_signal(mut server: HttpServer, grace_ms: Int):
     """`serve`'s ending: wait for a stop signal, drain, join."""
     var sig = server.wait_for_signal()
-    print(String("mojo_http: signal ", sig, " - finishing requests in progress (", grace_ms // 1000, " s at most)"), flush=True)
+    print(String("mojo_http: signal ", sig, " - finishing requests in progress (", max(grace_ms, 0) // 1000, " s at most)"), flush=True)
     server.shutdown(grace_ms=grace_ms)
     _ = server.join()
     print("mojo_http: stopped", flush=True)

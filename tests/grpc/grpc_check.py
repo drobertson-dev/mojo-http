@@ -8,7 +8,9 @@ an error with a %-encoded message; metadata and a 100 KB echo; an
 unrouted method; 200 calls at once on one channel; requests compressed
 with gzip and deflate (the server decodes both); a call's deadline as the
 server sees it; streaming calls: server (Count), client (Total) and
-bidirectional (Chat), and a server stream a client's deadline cuts short.
+bidirectional (Chat), a server stream whose first message is larger than
+the client's window and is followed by a pause (Burst), and a server
+stream a client's deadline cuts short.
 Then, through curl (HTTP/2 in cleartext, if curl is there), the replies'
 coding as sent: as the request came, as a handler asks, none. And the
 server keeping a call's deadline itself (curl sends `grpc-timeout` and
@@ -169,6 +171,34 @@ def main():
     many = [chat(iter(sent[:10]), timeout=10) for _ in range(20)]
     good = sum(1 for m in many if list(m) == sent[:10])
     check("bidirectional: 20 calls side by side", good == 20, "%d good" % good)
+
+    # A first message a little larger than the client's window (gRPC's is
+    # 4 MiB), nothing for 2.5 s, which is longer than the server's write
+    # timeout, then another: the window stopped the first on its way, the
+    # client took it all, and the stream is still there for the second.
+    # And a reader that leaves a larger one waiting half a second.
+    if len(sys.argv) > 3 and sys.argv[2] == "--tls":
+        wide = grpc.secure_channel(
+            "127.0.0.1:%d" % port,
+            creds,
+            options=[("grpc.ssl_target_name_override", "example.test"), ("grpc.max_receive_message_length", -1)],
+        )
+    else:
+        wide = grpc.insecure_channel("127.0.0.1:%d" % port, options=[("grpc.max_receive_message_length", -1)])
+    burst = wide.unary_stream("/test.Check/Burst", request_serializer=raw, response_deserializer=raw)
+    try:
+        got = [len(m) for m in burst(num(4_200_000), timeout=15)]
+        check("server streaming: a message past the window, then quiet", got == [4_200_005, 2], got)
+    except grpc.RpcError as e:
+        check("server streaming: a message past the window, then quiet", False, (e.code(), e.details()))
+    try:
+        replies = burst(num(8_400_000), timeout=15)
+        time.sleep(0.5)
+        got = [len(m) for m in replies]
+        check("server streaming: a slow reader of a message past the window", got == [8_400_005, 2], got)
+    except grpc.RpcError as e:
+        check("server streaming: a slow reader of a message past the window", False, (e.code(), e.details()))
+    wide.close()
 
     slow = channel.unary_stream("/test.Check/Slow", request_serializer=raw, response_deserializer=raw)
     got = []

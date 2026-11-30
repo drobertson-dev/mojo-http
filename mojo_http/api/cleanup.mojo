@@ -12,7 +12,8 @@ record holds the worker (`app_work_begin`) from its first hook on.
   server has called `on_response` (whichever comes second starts it),
   in reverse order: inline when every hook is synchronous, else in a task
   the server supervises (`_request_phase`), each async hook with a fresh
-  `cleanup_context`, all of them under one phase deadline."""
+  `cleanup_context`, all of them under one phase deadline. A streamed
+  form's temporary file is closed after them (`_spool_to_record`)."""
 
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
@@ -32,6 +33,7 @@ from mojo_http.runtime.executor import JoinHandle, current_executor, spawn
 from mojo_http.runtime.ops import cancel_requested
 from .json import quote, span
 
+from .multipart import _close_spool, _shed_spool
 from .api import (
     _DependencyValue,
     _Depending,
@@ -197,6 +199,9 @@ struct _Cleanups(Movable):
     var abort: Bool
     """An early phase's cleanup raised after the phase's deadline: no
     response replaces the error; the attempt is abandoned (board Q6)."""
+    var spool: Int
+    """The request's streamed form (`_spool_to_record`), closed when the
+    record goes, or 0."""
 
     def __init__(out self, timeout_ms: Int, request: Context):
         self.hooks = List[_Hook]()
@@ -212,6 +217,7 @@ struct _Cleanups(Movable):
         self.early = False
         self.replacement = String()
         self.abort = False
+        self.spool = 0
 
 
 comptime _CleanupsPtr = Pointer[_Cleanups, MutUntrackedOrigin]
@@ -530,6 +536,17 @@ def _early_phase_done(req: Request, res: Response, rec: Int) -> Bool:
 
 
 @no_inline
+def _spool_to_record(rec: Int, spool: Int) -> Int:
+    """The request's form is the record's from here: its temporary file
+    stays open for the request-scope cleanups (one may read an upload its
+    dependency had as an input) and is closed when the record goes. What
+    the caller still has to close: nothing (0)."""
+    _shed_spool(spool)
+    _record(rec)[].spool = spool
+    return 0
+
+
+@no_inline
 def _hand_over(rec: Int):
     """The handler is done: the request phase starts if the server is done
     with the request too, else at `on_response`."""
@@ -665,6 +682,7 @@ def _free_cleanups(rec: Int):
         if not r[].hooks[k].done:
             _hook_done(rec, k)
     var worker = r[].worker
+    _close_spool(r[].spool)
     _destroy[_Cleanups](rec)
     if worker != 0:
         app_work_end(worker)

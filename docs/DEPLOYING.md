@@ -84,6 +84,9 @@ stop lets requests in progress finish before it cancels them
 together with whatever its supervisor waits before killing the process
 (systemd's `TimeoutStopSec`, Kubernetes'
 `terminationGracePeriodSeconds`, `docker stop -t`).
+0 is no grace: what is in progress is cancelled at once. There is no
+largest value: a figure past what the clock can count (146 years of
+milliseconds) means a stop that waits for every request, however long.
 
 ## Stopping
 

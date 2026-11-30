@@ -1506,7 +1506,9 @@ def h3_ws_input(ca: Int, deadline: Int) -> Int:
 # --------------------------------------------------------------------------
 
 
-def h3_endpoint(ctx: Int, tls: Int, fd: Int, retry: Bool, token_key: Int, worker: Int, routed: Bool) -> Int:
+def h3_endpoint(
+    ctx: Int, tls: Int, fd: Int, retry: Bool, token_key: Int, worker: Int, routed: Bool, token_log: Int = 0
+) -> Int:
     """A worker's HTTP/3 endpoint on its own bound UDP socket `fd`: its
     H3Env's address (with the QuicServer), or 0 if it can't be registered. The rest
     are the QuicServer's."""
@@ -1516,7 +1518,7 @@ def h3_endpoint(ctx: Int, tls: Int, fd: Int, retry: Bool, token_key: Int, worker
         em.unsafe_ptr().unsafe_write(H3Env(ctx))
         var env = Int(em^.unsafe_leak())
         var sm = alloc(Layout[QuicServer].single())
-        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free, retry, token_key, worker, routed))
+        sm.unsafe_ptr().unsafe_write(QuicServer(sock, tls, h3_turn, env, h3_free, retry, token_key, worker, routed, token_log))
         EnvPtr(unsafe_from_address=env)[].server = Int(sm^.unsafe_leak())
         return env
     except:

@@ -228,10 +228,33 @@ struct Rows(Movable, Sized):
         return get_i32(p + at) & 0xFFFFFFFF if at + 4 <= len(self.desc) else 0
 
     def column(self, name: StringSpan) -> Int:
-        """The index of the column called `name`, or -1."""
-        for i in range(self.column_count()):
-            if self.column_name(i) == name:
+        """The index of the column called `name` (the first, if two are),
+        or -1."""
+        var read = 0
+        return self._find(name, read)
+
+    def _find(self, name: StringSpan, mut read: Int) -> Int:
+        """`column`, in one pass over the description: each name is read
+        where the one before it ended. `read` grows by the bytes of the
+        description looked at."""
+        var n = len(self.desc)
+        if n < 2:
+            return -1
+        var p = Int(self.desc.unsafe_ptr())
+        var want = name.as_bytes()
+        var at = 2
+        for i in range(get_i16(p)):
+            if at >= n:
+                break
+            var k = 0
+            var same = True
+            while at + k < n and get_u8(p + at + k) != 0:
+                same = same and k < len(want) and Int(want[k]) == get_u8(p + at + k)
+                k += 1
+            read += k + 1
+            if same and k == len(want):
                 return i
+            at += k + 1 + 18
         return -1
 
     def affected(self) -> Int:
@@ -280,7 +303,8 @@ struct Batch(Movable, Sized):
 
 struct BatchRows(Movable, Sized):
     """What a transaction's statements returned, one `Rows` each, in
-    order."""
+    order. A statement the transaction doesn't have (an index past the
+    last) reads as one that returned nothing: no tag, no rows."""
 
     var results: List[Rows]
 
@@ -292,10 +316,13 @@ struct BatchRows(Movable, Sized):
 
     def tag(self, i: Int) -> String:
         """Statement `i`'s command tag (`UPDATE 1`)."""
+        if i < 0 or i >= len(self.results):
+            return String()
         return self.results[i].tag.copy()
 
     def take(mut self, i: Int) -> Rows:
         """Statement `i`'s rows, moved out (an empty `Rows` stays)."""
         var r = Rows()
-        swap(r, self.results[i])
+        if i >= 0 and i < len(self.results):
+            swap(r, self.results[i])
         return r^

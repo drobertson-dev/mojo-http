@@ -7,8 +7,11 @@
 # one task sending while another receives; and the same over TLS. Then the
 # frame parser on its own (`_parse` over a record that has no connection),
 # and a server that is a task on a listener writing bytes as the test
-# chooses, for what a server of this project never sends.
+# chooses, for what a server of this project never sends; and a TLS server
+# on a listener (a server session, its records carried by the test) that
+# stops reading and asks for new keys while a message is being written.
 
+from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort
 from std.pathlib import Path
@@ -28,11 +31,16 @@ from mojo_http.http import (
     Router,
     WithMiddleware,
 )
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.handles import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_BINARY, WS_TEXT, accept_value
 from mojo_http.net import TcpListener, TcpStream
+from mojo_http.platform.socket import SO_RCVBUF, SOL_SOCKET, sys_setsockopt_int
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
-from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
+from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT, src_at
+from mojo_http.tls.keys import MAX_HASH
+from mojo_http.tls.record import CT_APPLICATION_DATA
+from mojo_http.tls.session import TlsConfig, TlsTransport, _process_record, _tls, quic_free, tls_is_open, tls_key_update
 
 
 # ------------------------------------------------------------ server side
@@ -593,6 +601,370 @@ def test_input_that_was_parsed_is_not_kept() raises:
     assert_equal(seen[2], ERR_CLOSED)
     assert_equal(seen[3], 1000)
     assert_true(seen[1] <= 2 * (PAYLOAD + 5), String(seen[1], " bytes of input held after ", MESSAGES * (PAYLOAD + 4), " received"))
+
+# ------------------------------ a TLS server that asks for new keys mid-write
+
+comptime BIG = 8_377_270
+"""A binary message whose records leave the session's output 60 bytes short
+of 8 MiB."""
+comptime ASKED = 3
+"""Requests for new keys while it is being written: 81 bytes of answers,
+had each been sealed behind it."""
+comptime C_WRITING = 0
+comptime C_SEEN = 1
+comptime C_IN_FLIGHT = 2
+comptime C_SENT = 3
+comptime C_AFTER = 4
+comptime C_END = 5
+comptime CELLS = 6
+
+
+struct Rekeyer(Movable):
+    """The server's side: a session, and what it has read of the client."""
+
+    var tls: Int
+    var inp: ByteBuf
+    """What the client sent, decrypted, from the first frame not whole yet."""
+    var upgraded: Bool
+    var open: Bool
+    var secret: List[UInt8]
+    """The client's traffic secret, when last looked at."""
+    var answers: Int
+    """The times it has moved on: the client's KeyUpdates."""
+    var messages: Int
+    var bytes: Int
+    var sum: Int
+    var closed: Bool
+    var failed: Int
+    """The alert a record of the client's earned (0: none)."""
+
+    def __init__(out self, cfg: TlsConfig):
+        self.tls = TlsTransport.open(0, 0, Int(Pointer(to=cfg)))
+        self.inp = ByteBuf(4096)
+        self.upgraded = False
+        self.open = False
+        self.secret = List[UInt8](length=MAX_HASH, fill=0)
+        self.answers = 0
+        self.messages = 0
+        self.bytes = 0
+        self.sum = 0
+        self.closed = False
+        self.failed = 0
+
+    def __deinit__(deinit self):
+        quic_free(self.tls)
+
+
+comptime RekeyPtr = Pointer[Rekeyer, MutUntrackedOrigin]
+
+
+@always_inline
+def at_byte(addr: Int) -> Int:
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+@always_inline
+def mixed(sum: Int, b: Int) -> Int:
+    return (sum * 31 + b) & 0xFFFF_FFFF_FFFF
+
+
+@no_inline
+def cell(cells: Int, k: Int) -> Int:
+    return Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=cells)[][k]
+
+
+@no_inline
+def set_cell(cells: Int, k: Int, v: Int):
+    Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=cells)[][k] = v
+
+
+@no_inline
+def big_message() -> List[UInt8]:
+    var m = List[UInt8](length=BIG, fill=0)
+    for i in range(BIG):
+        m[i] = UInt8((i * 7 + (i >> 9)) & 0xFF)
+    return m^
+
+
+@no_inline
+def sum_of(m: List[UInt8]) -> Int:
+    var sum = 0
+    for i in range(len(m)):
+        sum = mixed(sum, Int(m[i]))
+    return sum
+
+
+@no_inline
+def listen_small() -> TcpListener:
+    """A listener whose connections take little before they are read."""
+    var l = listen_any()
+    if l.src != 0:
+        _ = sys_setsockopt_int(Int32(src_at(l.src)[].fd), SOL_SOCKET, SO_RCVBUF, 4096)
+    return l
+
+
+@no_inline
+def peer_frames(p: RekeyPtr):
+    """Each whole frame of the client's in `inp`: a message counted, with
+    its length and its bytes (unmasked) into the sum; or its close."""
+    while True:
+        var n = p[].inp.readable()
+        var b = p[].inp.read_ptr()
+        if n < 2:
+            return
+        var size = at_byte(b + 1) & 0x7F
+        var head = 2
+        if size == 126:
+            if n < 4:
+                return
+            size = at_byte(b + 2) << 8 | at_byte(b + 3)
+            head = 4
+        elif size == 127:
+            if n < 10:
+                return
+            size = 0
+            for i in range(8):
+                size = size << 8 | at_byte(b + 2 + i)
+            head = 10
+        if n < head + 4 + size:
+            p[].inp.reserve(head + 4 + size - n)
+            return
+        var op = at_byte(b) & 0x0F
+        if op == 8:
+            p[].closed = True
+        elif op == 1 or op == 2:
+            p[].messages += 1
+            p[].bytes += size
+            var sum = p[].sum
+            for i in range(size):
+                sum = mixed(sum, at_byte(b + head + 4 + i) ^ at_byte(b + head + (i & 3)))
+            p[].sum = sum
+        p[].inp.consume(head + 4 + size)
+
+
+@no_inline
+def peer_seal(p: RekeyPtr, data: Int, n: Int):
+    var t = _tls(p[].tls)
+    if not t[].write.seal(t[].tx, CT_APPLICATION_DATA, data, n):
+        p[].failed = -1
+
+
+@no_inline
+def peer_room(addr: Int) -> Int:
+    var t = _tls(RekeyPtr(unsafe_from_address=addr)[].tls)
+    t[].rx.reserve(32768)
+    return t[].rx.write_ptr()
+
+
+@no_inline
+def peer_room_len(addr: Int) -> Int:
+    return _tls(RekeyPtr(unsafe_from_address=addr)[].tls)[].rx.writable()
+
+
+@no_inline
+def peer_got(addr: Int, n: Int):
+    """`n` bytes arrived: each whole record opened, a move of the client's
+    key counted, and what it carried read (the upgrade answered)."""
+    var p = RekeyPtr(unsafe_from_address=addr)
+    var t = _tls(p[].tls)
+    t[].rx.commit(n)
+    while p[].failed == 0:
+        var step = _process_record(t)
+        if step < 0:
+            p[].failed = -step
+        if step <= 0:
+            break
+        var moved = False
+        for i in range(MAX_HASH):
+            if p[].secret[i] != t[].client_secret[i]:
+                moved = True
+            p[].secret[i] = t[].client_secret[i]
+        if not p[].open:
+            p[].open = tls_is_open(p[].tls)
+        elif moved:
+            p[].answers += 1
+        if t[].plain.readable() > 0:
+            p[].inp.append(t[].plain.read_ptr(), t[].plain.readable())
+            t[].plain.clear()
+        if p[].upgraded:
+            peer_frames(p)
+        else:
+            var answer = switching(Bytes(unsafe_from_address=p[].inp.read_ptr()), p[].inp.readable())
+            if answer.byte_length() > 0:
+                peer_seal(p, Int(answer.unsafe_ptr()), answer.byte_length())
+                p[].inp.clear()
+                p[].upgraded = True
+            _ = answer^
+
+
+@no_inline
+def peer_upgraded(addr: Int) -> Bool:
+    return RekeyPtr(unsafe_from_address=addr)[].upgraded
+
+
+@no_inline
+def peer_reads_on(addr: Int) -> Bool:
+    var p = RekeyPtr(unsafe_from_address=addr)
+    return p[].failed == 0 and not p[].closed
+
+
+@no_inline
+def peer_out(addr: Int) -> Int:
+    return _tls(RekeyPtr(unsafe_from_address=addr)[].tls)[].tx.read_ptr()
+
+
+@no_inline
+def peer_out_len(addr: Int) -> Int:
+    return _tls(RekeyPtr(unsafe_from_address=addr)[].tls)[].tx.readable()
+
+
+@no_inline
+def peer_sent(addr: Int):
+    _tls(RekeyPtr(unsafe_from_address=addr)[].tls)[].tx.clear()
+
+
+@no_inline
+def peer_asks(addr: Int):
+    """ASKED KeyUpdates that ask for the client's, then the text "go"
+    under the last of the new keys."""
+    var p = RekeyPtr(unsafe_from_address=addr)
+    for _ in range(ASKED):
+        if not tls_key_update(p[].tls, True):
+            p[].failed = -2
+    var go = List[UInt8](length=4, fill=0)
+    go[0] = 0x81
+    go[1] = 0x02
+    go[2] = 0x67  # "go"
+    go[3] = 0x6F
+    peer_seal(p, Int(go.unsafe_ptr()), 4)
+    _ = go^
+
+
+@no_inline
+def peer_closes(addr: Int):
+    var p = RekeyPtr(unsafe_from_address=addr)
+    if p[].failed == 0:
+        var close = List[UInt8](length=4, fill=0)
+        close[0] = 0x88
+        close[1] = 0x02
+        close[2] = 0x03
+        close[3] = 0xE8  # 1000
+        peer_seal(p, Int(close.unsafe_ptr()), 4)
+        _ = close^
+
+
+__async def rekeys(l: TcpListener, p: Int, cells: Int) -> Int:
+    """Accepts one WebSocket over TLS, then reads nothing. Once the client
+    is writing its message, the requests for new keys and "go"; once the
+    client's reader has that, everything the client sent, to its close."""
+    var a = __await l.accept()
+    if not a.ok():
+        return -1
+    var s = a.stream
+    var deadline = now_ns() + 120_000_000_000
+    while not peer_upgraded(p):
+        var r = __await s.read_until(peer_room(p), peer_room_len(p), deadline)
+        if not r.ok() or r.n == 0:
+            s.close()
+            return -2
+        peer_got(p, r.n)
+        if peer_out_len(p) > 0:
+            _ = __await s.write_all(peer_out(p), peer_out_len(p))
+            peer_sent(p)
+    while cell(cells, C_WRITING) == 0 and now_ns() < deadline:
+        _ = __await sleep_ms(1)
+    peer_asks(p)
+    _ = __await s.write_all(peer_out(p), peer_out_len(p))
+    peer_sent(p)
+    while cell(cells, C_SEEN) == 0 and now_ns() < deadline:
+        _ = __await sleep_ms(1)
+    while peer_reads_on(p):
+        var r = __await s.read_until(peer_room(p), peer_room_len(p), deadline)
+        if not r.ok() or r.n == 0:
+            break
+        peer_got(p, r.n)
+    peer_closes(p)
+    if peer_out_len(p) > 0:
+        _ = __await s.write_all(peer_out(p), peer_out_len(p))
+        peer_sent(p)
+    s.close()
+    return 0
+
+
+__async def sends_big(state: Int, at: Int, cells: Int) -> Int:
+    """Another task's send of the message at `at`."""
+    from mojo_http.client.websocket import ws_send_begin, ws_write
+
+    var go = ws_send_begin(state, 2, at, BIG)
+    set_cell(cells, C_WRITING, 1)
+    return __await ws_write(state, go)
+
+
+@no_inline
+def note_go(cells: Int, ws: ClientWebSocket, kind: Int):
+    """The server's "go" arrived, so its new keys are in use here: whether
+    the other task's write was still waiting then."""
+    var writing = WsPtr(unsafe_from_address=ws._state)[].writing if ws._state != 0 else False
+    set_cell(cells, C_IN_FLIGHT, 1 if writing and kind == WS_TEXT and ws.message() == "go" else 0)
+    set_cell(cells, C_SEEN, 1)
+
+
+__async def rekeyed(p: Int, cells: Int, at: Int) -> Int:
+    var l = listen_small()
+    if l.src == 0:
+        return -1
+    var server = spawn(rekeys(l, p, cells))
+    var client = make_client(DATA + "ca.pem")
+    var request = make(String("wss://localhost:", l.local_port(), "/"))
+    var o = __await connect_websocket(client, request)
+    var ws = connected(o^, 0)
+    var h = spawn(sends_big(state_of(ws), at, cells))
+    note_go(cells, ws, __await ws.receive(now_ns() + 60_000_000_000))
+    set_cell(cells, C_SENT, __await h^.join())
+    set_cell(cells, C_AFTER, __await ws.send_text("after"))
+    _ = __await ws.close()
+    set_cell(cells, C_END, __await ws.receive(now_ns() + 60_000_000_000))
+    var served = __await server^.join()
+    _ = ws.is_open()  # (the socket is this task's to drop, and not before here)
+    l.close()
+    return served
+
+
+def test_new_keys_asked_for_while_a_message_is_written() raises:
+    # The server stops reading, so the sender's write waits with most of its
+    # message unsent; the reader then meets three requests for new keys.
+    # The records being written stay where they are and go out whole, one
+    # answer goes out behind them (it answers all three: the next record is
+    # under a key newer than each), and what is sent after it the server
+    # opens with that key.
+    var cfg = TlsConfig(Path(String(DATA, "server_cert.pem")).read_text(), Path(String(DATA, "server_key.pem")).read_text())
+    var mem = alloc(Layout[Rekeyer].single())
+    mem.unsafe_ptr().unsafe_write(Rekeyer(cfg))
+    var p = RekeyPtr(unsafe_from_address=Int(mem^.unsafe_leak()))
+    var cells = List[Int](length=CELLS, fill=0)
+    cells[C_SENT] = -100
+    cells[C_AFTER] = -100
+    var message = big_message()
+    var rt = Runtime()
+    var served = rt.block_on(rekeyed(Int(p), Int(Pointer(to=cells)), Int(message.unsafe_ptr())))
+    assert_equal(served, 0)
+    assert_equal(cells[C_IN_FLIGHT], 1, "the write was waiting when the server's new keys came")
+    assert_equal(p[].failed, 0, "every record of the client's opened")
+    assert_equal(cells[C_SENT], 0)
+    assert_equal(cells[C_AFTER], 0)
+    assert_equal(p[].answers, 1, "KeyUpdates from the client")
+    assert_equal(p[].messages, 2)
+    assert_equal(p[].bytes, BIG + 5)
+    var sum = sum_of(message)
+    for b in String("after").as_bytes():
+        sum = mixed(sum, Int(b))
+    assert_equal(p[].sum, sum, "the bytes, in order")
+    assert_true(p[].closed, "the client's close arrived")
+    assert_equal(cells[C_END], ERR_CLOSED)
+    p.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Rekeyer].single()))
+    _ = cfg^
+    _ = message^
 
 
 def main() raises:

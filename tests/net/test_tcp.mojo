@@ -19,7 +19,8 @@ from mojo_http.net import (
 from mojo_http.net.transport import TcpTransport, WANT_READ
 from mojo_http.platform.socket import ECONNREFUSED
 from mojo_http.runtime.executor import current_executor
-from mojo_http.runtime.io import src_at
+from mojo_http.platform.uring import Uring
+from mojo_http.runtime.io import _BUF_GROUP, _RING_BUFFER, _RING_BUFFERS, _RING_CQ, _RING_ENTRIES, _RING_START, src_at
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn, yield_now
 
 comptime Buf = Pointer[UInt8, MutUntrackedOrigin]
@@ -477,10 +478,10 @@ __async def bytes_then_burst(port: Int, singles: Int, burst: Int, go: Channel[In
 
 
 def test_a_connection_not_being_read_holds_none_of_the_rings_buffers() raises:
+    # (Skipped in `main` where the kernel has no buffer ring: -100 here is a
+    # connection that wasn't on the ring although there is one.)
     var rt = Runtime()
     var code = rt.block_on(unread_arrivals_case())
-    if code == -100:
-        return  # not on io_uring here
     assert_equal(code, 0)
 
 
@@ -1098,5 +1099,26 @@ def test_slow_reader_does_not_block_others() raises:
     assert_true(b_ms >= 0 and b_ms < 250, String("B took ", b_ms, " ms (or failed)"))
 
 
+def buffer_ring_here() -> Bool:
+    """Whether a worker here can have its connections on io_uring: what
+    `IoDriver._ring_ready` tries, a ring and its provided buffers."""
+    comptime if not CompilationTarget.is_linux():
+        return False
+    try:
+        var r = Uring(_RING_ENTRIES, _RING_CQ, main_wait=True)
+        r.setup_buffers(_RING_BUFFERS, _RING_BUFFER, _BUF_GROUP, _RING_START)
+        return True
+    except:
+        return False
+
+
 def main() raises:
-    TestSuite.discover_tests[__functions_in_module()]().run()
+    # The tests that need a connection on the ring are reported as skipped
+    # where there is none, not as passed.
+    var suite = TestSuite.discover_tests[__functions_in_module()]()
+    if not buffer_ring_here():
+        suite.skip[test_a_connection_not_being_read_holds_none_of_the_rings_buffers]()
+        suite.skip[test_a_lingering_send_limits_a_quiet_workers_wait]()
+        suite.skip[test_small_sends_to_a_peer_not_reading_arrive_whole]()
+        suite.skip[test_a_far_deadline_wakes_a_worker_waiting_in_its_ring]()
+    suite^.run()

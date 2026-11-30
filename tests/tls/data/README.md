@@ -37,6 +37,17 @@ and SNI `example.test`; their random values and key shares are one-off.
   `subjectAltName=DNS:*.wild.example.test`, the second with
   `subjectAltName=DNS:192.0.2.7`, an address written as a name, which is
   for no address (tests/tls/test_names.mojo).
+- `numbers_as_names_cert.pem` (P-256; its key was not kept): self-signed
+  for `numbers.example.test`, with `*.2.1` and `127.1` as DNS names
+  beside it: text that a host the resolver reads as an address
+  (`192.2.1`, `127.1`) would match as a name
+  (tests/tls/test_names.mojo). Made with OpenSSL 3.6.5 on 2026-11-29:
+  `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj "/O=mojo-http tests/CN=numbers.example.test" -addext "subjectAltName=DNS:numbers.example.test,DNS:*.2.1,DNS:127.1" -addext "extendedKeyUsage=serverAuth" -keyout /dev/null -out numbers_as_names_cert.pem`
+- `cn_and_address_cert.pem` (P-256; its key was not kept): self-signed
+  with `CN=cnip.example.test` and a subjectAltName that holds an address
+  and no name, so it is for that address and for no name
+  (tests/tls/test_names.mojo). Made with OpenSSL 3.6.5 on 2026-11-29:
+  `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 36500 -subj "/O=mojo-http tests/CN=cnip.example.test" -addext "subjectAltName=IP:192.0.2.9" -addext "extendedKeyUsage=serverAuth" -keyout /dev/null -out cn_and_address_cert.pem`
 
 ## Client certificates (mutual TLS)
 

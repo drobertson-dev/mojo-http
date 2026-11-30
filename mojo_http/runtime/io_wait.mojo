@@ -38,6 +38,25 @@ def io_begin_wait[write: Bool](src: Int, deadline: Int) -> Int:
 
 
 @no_inline
+def io_begin_wait_room(src: Int, deadline: Int) -> Int:
+    """`io_begin_wait` for a read that has to write first (a TLS record
+    unsent): the running task waits for room as the source's reading side,
+    not in its sender's place, which may be another task's."""
+    var s = src_at(src)
+    var ex = exec_at(s[].executor)
+    var cur = ex[].current
+    if rec_at(cur)[].cancel_requested:
+        return ERR_CANCELLED
+    if deadline >= 0 and deadline <= ex[].now():
+        return ERR_TIMED_OUT
+    var tok = ex[].begin_wait()
+    s[].set_reader_room(tok)
+    if deadline >= 0:
+        ex[].arm_timer(deadline, tok)
+    return IO_PENDING
+
+
+@no_inline
 def io_begin_sleep(executor: Int, deadline: Int) -> Int:
     """Register a timer-only wait (used for retry back-off). IO_PENDING or
     ERR_CANCELLED."""

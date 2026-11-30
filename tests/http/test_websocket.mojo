@@ -12,6 +12,7 @@ from mojo_http.http import WS_TEXT, HttpServer, Request, Response, Router, Serve
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.websocket import (
     DeflateOffer,
+    _PONG_MAX,
     _unmask,
     _ws,
     accept_value,
@@ -359,13 +360,13 @@ comptime PINGS_PER_WRITE = 8192  # about a mebibyte
 comptime PING_WRITES = 32
 
 
-__async def ping_flood(port: Int, chunk: Int, tail: Int, tail_len: Int) -> List[UInt8]:
-    """The handshake and PING_WRITES chunks of pings, written without
-    reading anything; then `tail`, and everything the server sent."""
+__async def ping_flood(port: Int, chunk: Int, tail: Int, tail_len: Int, path: String = "/ws") -> List[UInt8]:
+    """The handshake (for `path`) and PING_WRITES chunks of pings, written
+    without reading anything; then `tail`, and everything the server sent."""
     var c = __await connect("127.0.0.1", port, attempts=5)
     if not c.ok():
         return List[UInt8]()
-    var hs = String(HANDSHAKE)
+    var hs = String(HANDSHAKE).replace("GET /ws ", String("GET ", path, " "))
     _ = __await c.stream.write_all(Int(hs.unsafe_ptr()), hs.byte_length())
     _ = hs^  # alive until the bytes are sent
     for _ in range(PING_WRITES):
@@ -433,6 +434,70 @@ def test_pings_unread_are_not_all_answered() raises:
     var pings = PINGS_PER_WRITE * PING_WRITES
     assert_true(pongs > 0, "no ping was answered")
     assert_true(pongs < pings // 2, String(pongs, " pongs for ", pings, " pings nobody read the answers to"))
+
+
+@no_inline
+def note_peak(h: Int, g: Int, cell: Int):
+    """Write the most the WebSocket has had queued, as of now, to the Int
+    at `cell`."""
+    var a = _live(h, g)
+    if a != 0:
+        Pointer[Int, MutUntrackedOrigin](unsafe_from_address=cell)[] = _ws(_conn(a))[].out_peak
+
+
+__async def listens(req: Request, res: Response) -> Int:
+    """Receives to the end and sends nothing: what it has queued is the
+    core's own (pongs, and the close). Each message is where the test
+    looks (`note_peak`, to the Int at the query's address)."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    var cell = 0
+    for b in req.query().as_bytes()[5:]:  # cell=ADDR
+        cell = cell * 10 + Int(b) - 48
+    while True:
+        if __await ws.receive() < 0:
+            return 0
+        note_peak(ws._h, ws._g, cell)
+
+
+def test_pongs_nobody_reads_wait_in_bounded_room() raises:
+    # The same pings to a handler that only receives, then a message, at
+    # which the handler looks at the most its WebSocket has ever had queued
+    # to send: a pong is queued only while less than _PONG_MAX waits, and
+    # is at most 127 bytes, so that is the bound, whatever the sockets
+    # held. (Unbounded, it was every pong the sockets didn't take: about
+    # 30 MB here.) And the bound was reached: the client did get behind.
+    var r = Router()
+    r.get[listens]("/listens")
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var chunk = List[UInt8](capacity=PINGS_PER_WRITE * PING_FRAME)
+    for _ in range(PINGS_PER_WRITE):
+        chunk.append(0x89)
+        chunk.append(0xFD)  # masked, 125 bytes
+        for _ in range(4):
+            chunk.append(0)  # a mask of zeros
+        for _ in range(125):
+            chunk.append(0x70)
+    var tail = bytes_of([0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58, 0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
+    var seen = alloc(Layout[Int](count=1))
+    seen.unsafe_ptr()[] = 0
+    var rt = Runtime()
+    var raw = rt.block_on(
+        ping_flood(server.port(), Int(chunk.unsafe_ptr()), Int(tail.unsafe_ptr()), len(tail), String("/listens?cell=", Int(seen.unsafe_ptr())))
+    )
+    _ = chunk^
+    _ = tail^
+    server.stop()
+    _ = server.join()
+    var peak_seen = seen.unsafe_ptr()[]
+    dealloc(seen^)
+    assert_true(end_of_head(raw) > 0, "no 101")
+    assert_true(peak_seen >= _PONG_MAX, String("at most ", peak_seen, " bytes were ever queued: the client never got behind"))
+    assert_true(
+        peak_seen <= _PONG_MAX + 126,
+        String(peak_seen, " bytes of pongs queued for a client that wasn't reading (at most ", _PONG_MAX + 126, ")"),
+    )
 
 
 def test_send_takes_a_temporary() raises:

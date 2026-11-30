@@ -432,6 +432,12 @@ struct TlsConn(Movable):
     var tx: ByteBuf
     var pending: Int
     """Application bytes in the record now in `tx` (see `TlsTransport.send`)."""
+    var send_waits: Bool
+    """The last send was told to wait for room (WANT_WRITE): what is in
+    `tx` is that send's to write when it is called again."""
+    var answer_waits: Bool
+    """Our answer to a KeyUpdate is in `tx`, unsent: a request that arrives
+    meanwhile is answered by it too."""
     var read: RecordKeys
     var write: RecordKeys
     var s: Suite
@@ -516,6 +522,8 @@ struct TlsConn(Movable):
         self.plain = ByteBuf(0)
         self.tx = ByteBuf(0)
         self.pending = 0
+        self.send_waits = False
+        self.answer_waits = False
         self.read = RecordKeys()
         self.write = RecordKeys()
         self.s = Suite(0, 0, 0, 0, 0)
@@ -1214,7 +1222,12 @@ def _handle_key_update(t: TlsPtr, msg: Int, msg_len: Int) -> Int:
     for i in range(MAX_HASH):
         t[].client_secret[i] = t[].scratch[i]
     ok = ok and t[].read.set(t[].s, _arr(t[].client_secret))
-    if ok and request == 1:
+    # One answer waits at a time: a client that asks again before it has
+    # read the answer is answered by that one (the next record is under a
+    # key newer than every request), so a client that doesn't read can't
+    # make answers pile up behind what it isn't reading.
+    if ok and request == 1 and not t[].answer_waits:
+        t[].answer_waits = True
         ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
         ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), next)
         for i in range(MAX_HASH):
@@ -1422,6 +1435,7 @@ def _flush(src: Int, gen: Int, t: TlsPtr) -> Int:
         if k < 0:
             return k
         t[].tx.consume(k)
+    t[].answer_waits = False
     return 1
 
 
@@ -1497,8 +1511,13 @@ struct TlsTransport(Transport):
                 continue
             if step == 1:
                 continue
-            if t[].tx.readable() > 0:
-                var r = _flush(src, gen, t)  # before waiting for the peer
+            # What a read queued (the answer to a KeyUpdate) is written
+            # before waiting for the peer, unless a send is waiting for
+            # room: then it goes out under that send, behind the record it
+            # was sealed after. (The connection has one wait for room, and
+            # the reader taking it left the send waiting to its deadline.)
+            if t[].tx.readable() > 0 and not t[].send_waits:
+                var r = _flush(src, gen, t)
                 if r != 1:
                     return r
             ref pool = exec_at(src_at(src)[].executor)[].io.bufs
@@ -1510,14 +1529,22 @@ struct TlsTransport(Transport):
                 t[].rx.commit(n)
                 continue
             if n == WANT_READ and t[].rx.readable() == 0:
-                # Nothing to hold while waiting (`plain` and `tx` are empty here).
+                # Nothing to hold while waiting (`plain` is empty here, and
+                # `tx` unless a send is waiting to write it).
                 pool.give(t[].rx)
                 pool.give(t[].plain)
-                pool.give(t[].tx)
+                if t[].tx.readable() == 0:
+                    pool.give(t[].tx)
             return n  # 0 (end of input), WANT_READ or an error
 
     @staticmethod
     def send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
+        var r = Self._send(src, gen, state, data, n)
+        _tls(state)[].send_waits = r == WANT_WRITE
+        return r
+
+    @staticmethod
+    def _send(src: Int, gen: Int, state: Int, data: Int, n: Int) -> Int:
         var t = _tls(state)
         var ready = _send_ready(src, gen, state, t)
         if ready != _SEND_NOW:
@@ -1555,7 +1582,9 @@ struct TlsTransport(Transport):
 
     @staticmethod
     def send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: Int) -> Int:
-        return tls_send_pieces(src, gen, state, pieces, count, n)
+        var r = tls_send_pieces(src, gen, state, pieces, count, n)
+        _tls(state)[].send_waits = r == WANT_WRITE
+        return r
 
     @staticmethod
     def shutdown(src: Int, gen: Int, state: Int) -> Int:

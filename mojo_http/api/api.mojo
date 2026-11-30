@@ -60,12 +60,13 @@ a per-worker store isn't shared between workers.
 
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
-from std.memory import dealloc, Layout, ThinAllocation
+from std.atomic import Atomic
+from std.memory import ArcPointer, dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 from std.os import abort, remove
 from std.sys import stderr
 
-from mojo_http.platform.fs import pread
+from mojo_http.platform.fs import close_file, pread
 from mojo_http.platform.socket import EINTR, errno
 
 from mojo_http.http import (
@@ -222,6 +223,7 @@ from .cleanup import (
     _function_hook_done,
     _function_phase,
     _hand_over,
+    _spool_to_record,
     _has_cleanup,
     _hook_async,
     _keep_node,
@@ -373,11 +375,110 @@ struct Form[
     var value: Self.T
 
 
+comptime _FILE_CLOSED = 1 << 62
+
+
+struct _SpoolFile(Movable):
+    """A request's temporary file, which holds every part of its form that
+    is on disk, one after another: the descriptor it was made with, and its
+    name. The spool that made it and every `UploadFile` given out for a
+    part of it share this one owner (an `ArcPointer`), and none of them has the
+    descriptor's number to use by itself: a read goes through `enter` and
+    `leave`, on whichever thread, and `close` (the request is over) closes
+    the descriptor and removes the name, once, after the reads in progress.
+    A read after that is refused. The number goes to the next file the
+    process opens, which is why nothing may keep it."""
+
+    var fd: Int
+    var path: String
+    var state: Atomic[Int]
+    """The reads in progress, with `_FILE_CLOSED` once it is closed: no read
+    starts then, and the descriptor goes when the last one has left."""
+
+    def __init__(out self, fd: Int, var path: String):
+        self.fd = fd
+        self.path = path^
+        self.state = Atomic[Int](0)
+
+    def __deinit__(deinit self):
+        # Never closed (a spool dropped whole): the descriptor and the name
+        # go with the last holder.
+        if self.state.load() & _FILE_CLOSED == 0:
+            _spool_file_gone(self.fd, self.path)
+
+    def enter(mut self) -> Bool:
+        """A read may start (then `leave`); False once the file is closed."""
+        var seen = self.state.load()
+        while seen & _FILE_CLOSED == 0:
+            if self.state.compare_exchange(seen, seen + 1):
+                return True
+        return False
+
+    def leave(mut self):
+        if self.state.fetch_sub(1) == _FILE_CLOSED + 1:
+            self._gone()  # closed meanwhile, and this was the last read
+
+    def close(mut self):
+        """No read starts from here on; the descriptor is closed and the
+        name removed now, or by the last read in progress."""
+        var seen = self.state.load()
+        while seen & _FILE_CLOSED == 0:
+            if self.state.compare_exchange(seen, seen | _FILE_CLOSED):
+                if seen == 0:
+                    self._gone()
+                return
+
+    def closed(self) -> Bool:
+        return self.state.load() & _FILE_CLOSED != 0
+
+    def _gone(mut self):
+        _spool_file_gone(self.fd, self.path)
+        self.fd = -1
+
+    def read(mut self, offset: Int, size: Int) raises -> List[UInt8]:
+        """The `size` bytes at `offset` (fewer if the file is shorter)."""
+        if not self.enter():
+            raise Error("an upload's temporary file is closed: its request is over")
+        var out = List[UInt8](length=size, fill=0)
+        var got = 0
+        var failed = False
+        while got < size:
+            var n = pread(self.fd, Int(out.unsafe_ptr()) + got, size - got, offset + got)
+            if n > 0:
+                got += n
+            elif n == 0:
+                break
+            elif errno() != EINTR:
+                failed = True
+                break
+        self.leave()
+        if failed:
+            raise Error("reading an upload's temporary file failed")
+        out.shrink(got)
+        return out^
+
+
+def _spool_file_gone(fd: Int, path: String):
+    if fd >= 0:
+        close_file(fd)
+    if path.byte_length() > 0:
+        try:
+            remove(path)
+        except:
+            pass
+
+
 struct UploadFile(Copyable):
     """A file from a multipart form (FastAPI's `UploadFile`). Up to 1 MiB
     it is in memory (`content`); past that, as in Starlette, it was spooled
-    to a temporary file as it arrived (`path`), which is removed when the
-    request is over: `read()` either way."""
+    to disk as it arrived: to the request's temporary file (`path`), where
+    it is the `size` bytes at `offset`, the form's other parts on disk
+    before and after it. The file is closed and removed when the request
+    is over: `read()` either way. The request is over once
+    its response has gone out and its dependencies' cleanups have run, as
+    FastAPI closes a request's files; an `UploadFile` kept longer (a copy
+    in the application's state, say) raises from `read()` then, as a closed
+    file does there."""
 
     var filename: String
     var content_type: Optional[String]
@@ -386,46 +487,55 @@ struct UploadFile(Copyable):
     var content: List[UInt8]
     """The bytes, if it is in memory; empty if it was spooled."""
     var path: String
-    """The temporary file it was spooled to, or empty."""
-    var fd: Int
-    """The temporary file as the server made it, open until the request is
-    over, or -1: `read()` reads through this, so what it gives is what was
-    uploaded whatever is at `path` by then."""
+    """The temporary file it was spooled to, or empty. One file holds all
+    of a request's parts on disk: this one starts at `offset`."""
+    var offset: Int
+    """Where its bytes start in the temporary file."""
+    var file: Optional[ArcPointer[_SpoolFile]]
+    """The temporary file as the server made it, shared with the request
+    that received it, or None: `read()` reads through this while the
+    request lasts, so what it gives is what was uploaded whatever is at
+    `path` by then, and nothing once the request has closed it."""
 
     def __init__(
-        out self, filename: String, content_type: Optional[String], size: Int, var content: List[UInt8], path: String = "", fd: Int = -1
+        out self,
+        filename: String,
+        content_type: Optional[String],
+        size: Int,
+        var content: List[UInt8],
+        path: String = "",
+        file: Optional[ArcPointer[_SpoolFile]] = None,
+        offset: Int = 0,
     ):
         self.filename = filename
         self.content_type = content_type
         self.size = size
         self.content = content^
         self.path = path
-        self.fd = fd
+        self.file = file
+        self.offset = offset
 
     def in_memory(self) -> Bool:
         return self.path.byte_length() == 0
 
+    def closed(self) -> Bool:
+        """Its request is over, and its temporary file closed (one in memory
+        never is)."""
+        if self.file:
+            return self.file.value()[].closed()
+        return False
+
     def read(self) raises -> List[UInt8]:
         """Its bytes: from memory, or from its temporary file (the file the
-        server wrote, through the descriptor it kept; by name only for an
-        `UploadFile` made without one)."""
+        server wrote, through the descriptor it kept, while the request
+        lasts and an error after; by name only for an `UploadFile` made
+        without one, which is then the whole of the file at `path`)."""
         if self.in_memory():
             return self.content.copy()
-        if self.fd < 0:
+        if not self.file:
             with open(self.path, "r") as f:
                 return f.read_bytes()
-        var out = List[UInt8](length=self.size, fill=0)
-        var got = 0
-        while got < self.size:
-            var n = pread(self.fd, Int(out.unsafe_ptr()) + got, self.size - got, got)
-            if n > 0:
-                got += n
-            elif n == 0:
-                break
-            elif errno() != EINTR:
-                raise Error("reading an upload's temporary file failed")
-        out.shrink(got)
-        return out^
+        return self.file.value()[].read(self.offset, self.size)
 
 
 @fieldwise_init
@@ -792,7 +902,10 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
             result = _handle_now[R](req, res, addr)
     # Function-scope cleanups, the async ones awaited (a route with one is
     # always served here); a failing request's request-scope ones, before
-    # its error response; then the record handed over.
+    # its error response; then the record handed over, and the form's
+    # temporary file with it: a request-scope cleanup may read an upload
+    # its dependency was given, so it is closed after the last of them
+    # (FastAPI closes a request's files after its dependencies' exits).
     var rec = _cleanups(req, False)
     if rec != 0:
         var i = _next_hook(rec, True)
@@ -811,6 +924,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
                 result = 1  # abandoned: nothing is sent
         else:
             _early_request_hooks(req, res, rec)
+        spool = _spool_to_record(rec, spool)
         _hand_over(rec)
     _close_spool(spool)
     return result

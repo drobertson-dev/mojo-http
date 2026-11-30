@@ -76,6 +76,22 @@ __async def slow(s: Stream) -> Int:
         i += 1
 
 
+__async def burst(s: Stream) -> Int:
+    """`n` bytes at once, nothing for `quiet` ms, then a last line: an event
+    stream whose first event is larger than the client's window."""
+    var req = s.request()
+    var n = query_int(req, "n", 70000)
+    var first = String()
+    for i in range(n):
+        first += PATTERN[byte = i % 64]
+    if __await s.send(first) != 0:
+        return 1
+    _ = __await sleep_ms(query_int(req, "quiet", 2500))
+    if __await s.send("end\n") != 0:
+        return 1
+    return 0
+
+
 def hex_of(b: Span[UInt8, _]) -> String:
     var digits = "0123456789abcdef"
     var out = String()
@@ -138,6 +154,8 @@ def handle(req: Request, res: Response):
         res.stream[fast]()
     elif path == "/slow":
         res.stream[slow]()
+    elif path == "/burst":
+        res.stream[burst]()
     elif path == "/cookie":
         res.header("Set-Cookie", "session=s3cr3t")
         res.text("c")
@@ -528,6 +546,37 @@ __async def grpc_drip(req: Request, res: Response) -> Int:
     return code
 
 
+__async def grpc_burst(req: Request, res: Response) -> Int:
+    """The test.Check/Burst method, server streaming: a message of Num{n}
+    bytes (field 2), nothing for 2.5 s, then Num{1}."""
+    var call = GrpcStream(req, res)
+    if not call.ok():
+        return 0
+    if __await call.recv() != 1:
+        return 0
+    var r = call.reader()
+    var n = 0
+    while r.next():
+        if r.field == 1:
+            n = r.int32()
+    var first = String()
+    for i in range(n):
+        first += PATTERN[byte = i % 64]
+    var w = ProtoWriter()
+    w.string(2, first)
+    if __await call.send(w) != 0:
+        return 1
+    var st = __await sleep_ms(2500)
+    if st.code != 0:
+        return st.code
+    var last = ProtoWriter()
+    last.int32(1, 1)
+    if __await call.send(last) != 0:
+        return 1
+    call.finish()
+    return 0
+
+
 def grpc_stops(req: Request, res: Response):
     """The test.Check/Stops method: Num{slept through}, then field 2 woken early, 3
     the last such one's milliseconds."""
@@ -570,6 +619,7 @@ def app() -> Router:
     r.post[grpc_slow]("/test.Check/Slow")
     r.post[grpc_sleep]("/test.Check/Sleep")
     r.post[grpc_drip]("/test.Check/Drip")
+    r.post[grpc_burst]("/test.Check/Burst")
     r.post("/test.Check/Stops", grpc_stops)
     r.post[count_body]("/a/count")
     r.post[slow_count]("/a/slow-count")

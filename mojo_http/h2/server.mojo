@@ -164,6 +164,7 @@ from .hpack import (
     HpackEncoder,
     encode_status,
 )
+from .stall import ConnStall, StreamStall
 
 comptime MAX_STREAMS = 100
 """SETTINGS_MAX_CONCURRENT_STREAMS."""
@@ -239,11 +240,10 @@ struct _Slot(ImplicitlyCopyable, Movable):
     var expect: Int
     """The request's content-length, or -1."""
     var deadline: Int
-    """Request deadline while open; while answering, set when flow control
-    blocks the response and cleared once enough has gone out since
-    (`stall_sent`). -1 if none."""
-    var stall_sent: Int
-    """Body bytes sent since `deadline` was set for a blocked response."""
+    """The request's deadline while it arrives, or a closing WebSocket's
+    (`ws_closing`). -1 if none."""
+    var stall: StreamStall
+    """What the response owes while flow control stops it (h2/stall.mojo)."""
     var head_sent: Bool
     var end_pending: Bool
     """No more body is coming: END_STREAM goes with the last DATA."""
@@ -279,7 +279,7 @@ struct _Slot(ImplicitlyCopyable, Movable):
 
     @staticmethod
     def empty() -> Self:
-        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, 0, False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, False)
+        return Self(0, _FREE, 0, 0, 0, 0, -1, -1, StreamStall.none(), False, False, False, False, False, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, False)
 
 
 comptime SlotPtr = Pointer[_Slot, MutUntrackedOrigin]
@@ -371,6 +371,9 @@ struct H2(Movable):
     var read_want: Int
     var write_want: Int
     var write_since: Int
+    var stall: ConnStall
+    """What the connection owes for the responses that wait for its window
+    (h2/stall.mojo)."""
     var idle_since: Int
     var rr: Int
     var notify_rec: Int
@@ -475,6 +478,7 @@ struct H2(Movable):
         self.read_want = 0
         self.write_want = 0
         self.write_since = -1
+        self.stall = ConnStall.none()
         self.idle_since = now
         self.rr = 0
         self.notify_rec = 0
@@ -2253,11 +2257,6 @@ def _frame_sent(h: H2Ptr, i: Int, s: SlotPtr, sc: ConnPtr, last: Bool):
         _wake_sender(h, s)
 
 
-comptime _STALL_PROGRESS = 16384
-"""What a response that flow control blocked must send, within the write
-timeout from then, to be rid of that deadline: a default frame's worth."""
-
-
 @always_inline
 def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]) -> Bool:
     """One stream's turn: a DATA frame within the windows, or its end.
@@ -2281,9 +2280,13 @@ def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]
         return True
     var m = min(pending, h[].peer_max_frame, s[].send_window, h[].send_window)
     if m <= 0:
-        if s[].deadline < 0:
-            s[].deadline = _now(h) + h[].write_ns  # blocked by the peer's window
-            s[].stall_sent = 0
+        # Stopped by the peer's windows. By its own, the stream has a write
+        # timeout to move on; by the connection's alone, it waits its turn
+        # and the connection is what is timed (h2/stall.mojo).
+        if s[].send_window <= 0:
+            s[].stall.shut(_now(h), h[].write_ns)
+        elif s[].stall.wait(_now(h)):
+            h[].stall.wait(_now(h), h[].write_ns)
         return False
     var last: Bool
     if from_file:
@@ -2299,15 +2302,12 @@ def _schedule_stream(h: H2Ptr, i: Int, buf: Pointer[ByteBuf, MutUntrackedOrigin]
         sc[].resp_body.consume(m)
     s[].send_window -= m
     h[].send_window -= m
-    if s[].deadline >= 0:
-        # The window had it blocked: the deadline it was given then stands
-        # until a frame's worth has gone since, or all there was. A peer
-        # that opens the window a byte at a time is held to a rate, not
-        # let off for each byte (and the response it won't take is not
-        # kept for as long as it cares to).
-        s[].stall_sent += m
-        if last or s[].stall_sent >= _STALL_PROGRESS:
-            s[].deadline = -1
+    # A stream the window had stopped is held to its deadline until a
+    # frame's worth has gone since, or all that was queued: a peer that
+    # opens the window a byte at a time is held to a rate, not let off for
+    # each byte, and one that took all there was owes nothing.
+    s[].stall.moved(m, last or (s[].file_left == 0 and sc[].resp_body.readable() == 0))
+    h[].stall.moved(m)
     _frame_sent(h, i, s, sc, last)
     return True
 
@@ -2794,16 +2794,50 @@ def _next_deadline(h: H2Ptr) -> Int:
     var d = -1
     if h[].write_since >= 0:
         d = h[].write_since + h[].write_ns
+    if h[].stall.until >= 0 and (d < 0 or h[].stall.until < d):
+        d = h[].stall.until
     for k in range(len(h[].active)):
         var s = _slot(h, h[].active[k])
-        if (s[].state == _OPEN or s[].state == _RESPONDING) and s[].deadline >= 0:
-            if d < 0 or s[].deadline < d:
+        if s[].state == _OPEN or s[].state == _RESPONDING:
+            if s[].deadline >= 0 and (d < 0 or s[].deadline < d):
                 d = s[].deadline
+            if s[].stall.until >= 0 and (d < 0 or s[].stall.until < d):
+                d = s[].stall.until
     if h[].open_count == 0 and h[].closing == _RUNNING:
         var idle = h[].idle_since + h[].idle_ns
         if d < 0 or idle < d:
             d = idle
     return d
+
+
+def _settle_stall(h: H2Ptr, now: Int):
+    """The connection's period is over (h2/stall.mojo): of the responses
+    that waited through it for the connection's window, reset the newest
+    that the connection did not send enough for."""
+    var judged = 0
+    var waiting = 0
+    for k in range(len(h[].active)):
+        var s = _slot(h, h[].active[k])
+        if (s[].state == _OPEN or s[].state == _RESPONDING) and s[].stall.waiting >= 0:
+            if h[].send_window > 0:
+                s[].stall.waiting = -1  # the window has room: it waits no more
+                continue
+            waiting += 1
+            if h[].stall.judged(s[].stall.waiting):
+                judged += 1
+    if h[].send_window > 0:
+        h[].stall.rest()
+        return
+    var since = h[].stall.since
+    var shed = h[].stall.settle(now, h[].write_ns, judged, waiting)
+    var k = len(h[].active) - 1
+    while shed > 0 and k >= 0:
+        var i = h[].active[k]
+        var s = _slot(h, i)
+        if (s[].state == _OPEN or s[].state == _RESPONDING) and s[].stall.waiting >= 0 and s[].stall.waiting <= since:
+            _abort(h, i, CANCEL)  # the connection's window stayed shut
+            shed -= 1
+        k -= 1
 
 
 def _on_timer(h: H2Ptr):
@@ -2817,12 +2851,17 @@ def _on_timer(h: H2Ptr):
     for k in range(len(h[].active)):
         var i = h[].active[k]
         var s = _slot(h, i)
-        if (s[].state != _OPEN and s[].state != _RESPONDING) or s[].deadline < 0 or now < s[].deadline:
+        if s[].state != _OPEN and s[].state != _RESPONDING:
             continue
-        if s[].state == _OPEN and not s[].head_sent:
-            _simple(h, i, 408)  # the request didn't arrive in time
-        else:
+        if s[].stall.overdue(now):
             _abort(h, i, CANCEL)  # the peer's window stayed shut
+        elif s[].deadline >= 0 and now >= s[].deadline:
+            if s[].state == _OPEN and not s[].head_sent:
+                _simple(h, i, 408)  # the request didn't arrive in time
+            else:
+                _abort(h, i, CANCEL)  # a WebSocket's close didn't come
+    if h[].stall.due(now):
+        _settle_stall(h, now)
     if h[].open_count == 0 and h[].closing == _RUNNING and now >= h[].idle_since + h[].idle_ns:
         _drain(h)
 

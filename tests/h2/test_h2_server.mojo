@@ -124,6 +124,8 @@ __async def ws_echo(req: Request, res: Response) -> Int:
 
 @no_inline
 def ws_reply(req: Request, msg: StringSpan) -> String:
+    if msg == "big":
+        return String("x") * 70000  # more than a default window
     return String("echo ", msg, " ", req.method(), " ", req.is_websocket())
 
 
@@ -234,6 +236,32 @@ __async def h2_exchange_later(port: Int, first: Int, second: Int, delay_ms: Int)
     _ = __await c.stream.write_all(buf_ptr(first), buf_len(first))
     _ = __await sleep_ms(delay_ms)
     _ = __await c.stream.write_all(buf_ptr(second), buf_len(second))
+    var deadline = now_ns() + 3_000_000_000
+    while True:
+        var w = buf_room(out, 16384)
+        var r = __await c.stream.read_until(w, buf_writable(out), deadline)
+        if not r.ok() or r.n == 0:
+            c.stream.close()
+            return out
+        buf_commit(out, r.n)
+
+
+__async def h2_exchange_steps(port: Int, steps: List[Int]) -> Int:
+    """As `h2_exchange_later`, in any number of writes: `steps` holds a
+    buffer and the milliseconds to wait after it, in turn. A GOAWAY goes
+    with the last."""
+    var c = __await connect("127.0.0.1", port, attempts=5)
+    var out = new_buf()
+    if not c.ok():
+        return out
+    var b = BufPtr(unsafe_from_address=steps[len(steps) - 2])
+    append_frame_header(b[], 8, GOAWAY, 0, 0)
+    for _ in range(8):
+        b[].append_byte(0)  # last stream 0, NO_ERROR
+    for k in range(len(steps) // 2):
+        _ = __await c.stream.write_all(buf_ptr(steps[2 * k]), buf_len(steps[2 * k]))
+        if steps[2 * k + 1] > 0:
+            _ = __await sleep_ms(steps[2 * k + 1])
     var deadline = now_ns() + 3_000_000_000
     while True:
         var w = buf_room(out, 16384)
@@ -701,6 +729,60 @@ def test_h2c_websocket() raises:
     assert_equal(parse(resp, 5, goaway).status, "501")
     free_buf(c.addr)
     free_buf(second)
+    free_buf(resp)
+
+
+def test_h2c_websocket_message_past_the_window_then_quiet() raises:
+    # A WebSocket's message larger than the client's window (70,000 bytes
+    # against 65,535): the window stops it on its way, the client opens the
+    # window and gets the rest, and then neither side says anything for
+    # twice the write timeout. The client took all there was: the stream is
+    # not reset for the quiet, and the next message is answered.
+    var config = ServerConfig.default()
+    config.h2 = True
+    config.write_timeout_ms = 300
+    var app = Router()
+    app.get[ws_echo]("/a/ws")
+    app.fallback(handler)
+    var server = HttpServer.start(app^, "127.0.0.1", 0, workers=1, config=config)
+    var c = Client()
+    c.connect(1, "/a/ws")
+    var big = new_buf()
+    ws_data(big, 1, 1, "big")
+    var opened = new_buf()
+    var b = BufPtr(unsafe_from_address=opened)
+    append_frame_header(b[], 4, WINDOW_UPDATE, 0, 0)
+    append_u32(b[], 70000)
+    append_frame_header(b[], 4, WINDOW_UPDATE, 0, 1)
+    append_u32(b[], 70000)
+    var last = new_buf()
+    ws_data(last, 1, 1, "after")
+    ws_close(last, 1, 1000, end=True)
+    var steps = List[Int]()
+    for v in [c.addr, 50, big, 50, opened, 600, last, 0]:
+        steps.append(v)
+    var rt = Runtime()
+    var resp = rt.block_on(h2_exchange_steps(server.port(), steps))
+    server.stop()
+    _ = server.join()
+    var goaway = 0
+    var r = parse(resp, 1, goaway)
+    assert_equal(r.status, "200")
+    assert_equal(r.reset, -1)
+    var want = "echo after GET True"
+    assert_equal(len(r.raw), 10 + 70000 + 2 + want.byte_length() + 4)
+    assert_true(Int(r.raw[0]) == 0x81 and Int(r.raw[1]) == 127)  # text, a 64-bit length
+    var k = 10 + 70000
+    assert_true(Int(r.raw[k]) == 0x81 and Int(r.raw[k + 1]) == want.byte_length())
+    var got = String()
+    for i in range(want.byte_length()):
+        got += chr(Int(r.raw[k + 2 + i]))
+    assert_equal(got, want)
+    assert_true(r.ended)
+    free_buf(c.addr)
+    free_buf(big)
+    free_buf(opened)
+    free_buf(last)
     free_buf(resp)
 
 

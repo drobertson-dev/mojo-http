@@ -72,6 +72,13 @@ async def websocket(scope, receive, send):
     elif path.startswith("/ws/fail-after"):
         await send({"type": "websocket.accept"})
         raise RuntimeError("after the accept (expected by the test)")
+    elif path.startswith("/ws/raise-at-disconnect"):
+        # Accepted, and fails once the client has gone.
+        await send({"type": "websocket.accept"})
+        while (await receive())["type"] != "websocket.disconnect":
+            pass
+        received[name] = "raised"
+        raise RuntimeError("at the disconnect (expected by the test)")
     elif path.startswith("/ws/return-after"):
         await send({"type": "websocket.accept"})
     elif path.startswith("/ws/headers"):
@@ -388,6 +395,18 @@ async def app(scope, receive, send):
         except OSError as error:
             received["flood.end"] = type(error).__name__
             raise
+    elif path == "/bridge-gone":
+        # mojo-http's bridge keeps the id of a request the server let go of
+        # until Python has let go of it too (`Bridge.gone`, a set for each
+        # event loop). Nothing names a Bridge, so they are found through
+        # the collector, by the class's name: `bridges` is how many there
+        # were (`native` False: another server, which has none), `gone`
+        # the ids they hold between them.
+        import gc
+        bridges = [o for o in gc.get_objects()
+                   if type(o).__name__ == "Bridge" and isinstance(getattr(o, "gone", None), set)]
+        await send_json(send, {"native": "_mojo_http_asgi" in sys.modules, "bridges": len(bridges),
+                               "gone": sum(len(b.gone) for b in bridges)})
     elif path.startswith("/seen/"):
         await send_json(send, {"seen": received.get(path.rsplit("/", 1)[1])})
     elif path == "/sized":

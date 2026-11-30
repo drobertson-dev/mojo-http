@@ -129,11 +129,57 @@ with it.
     128 a second, counting the streams a client resets and the ones its
     frames make the server reset alike) and on PING, SETTINGS, empty DATA
     and PRIORITY frames.
+    - Counted against the reset allowance: a client's RST_STREAM, and
+      every stream error its frames cause (a WINDOW_UPDATE of 0 or past
+      the maximum, DATA or HEADERS after END_STREAM, DATA past the window
+      or the content-length, a body short of its content-length, trailers
+      that don't end the stream or carry a pseudo-header, a stream that
+      depends on itself, a PRIORITY of the wrong size, a malformed
+      request), whether or not a handler had started.
+    - Not counted: a request that ends in any other way. A call whose
+      client set a deadline (`grpc-timeout`) and whose handler is
+      stopped when it passes is answered, not reset: it costs what a
+      call that returns at once costs (it cannot be told from one on the
+      wire), and gRPC's own server does not count it either. Nor are
+      the resets the server decides on itself (a handler that fails,
+      a response the client does not take, REFUSED_STREAM past the
+      stream limit).
+    - What bounds requests that start and end quickly, however they
+      end, is the stream limit (`SETTINGS_MAX_CONCURRENT_STREAMS`, 100 at
+      once) and, where a connection's total is to be capped,
+      `max_requests_per_conn` (unlimited by default).
   - Caps on CONTINUATION size and count (at most 64).
-  - Request, write-stall and idle deadlines. A response the client's
-    window has blocked must then move a frame's worth (16 KiB), or all
-    that is left of it, within `write_timeout_ms`, or the stream is reset:
-    a window opened a byte at a time buys nothing.
+  - Request, write-stall and idle deadlines.
+  - A response that flow control has stopped is held to a rate: 16 KiB
+    (a frame's worth) in each `write_timeout_ms` for each response so
+    held, or all that is queued of it. At the default 10 s that is
+    1.64 kB/s a response.
+    - Stopped by its stream's own window, the stream answers for itself:
+      it sends that much within `write_timeout_ms` of being stopped or is
+      reset (CANCEL). A window opened a byte at a time buys nothing. A
+      stream whose client took all that was queued owes nothing, however
+      little it was: a streamed response (an event stream, a gRPC
+      stream, a WebSocket) whose message was larger than the window may
+      be quiet afterwards for as long as it likes.
+    - Stopped only by the connection's window, a stream is waiting its
+      turn behind the others and is not timed itself. The connection is:
+      in each `write_timeout_ms` it sends 16 KiB, on whatever streams,
+      for each response that waited through it. When it sends less, the
+      responses it did send enough for stay, the oldest first, and the
+      newest are reset (CANCEL): a slow connection keeps as many
+      responses as it takes (150 kB in the period keeps nine of twenty),
+      and a client that asks again for the others gets them.
+    - So a response held in memory costs its client 16 KiB a timeout,
+      by either window. Stopped by its own window, it is the response's
+      own bytes that count: a megabyte is held for about 61 timeouts.
+      Stopped by the connection's, 100 responses of a megabyte are held
+      only while the connection takes 1.6 MB a timeout; those bytes may
+      be any stream's, so a client that goes on taking them can go on
+      holding: the price of asking for the responses again each time
+      they end. (nginx restarts a stream's `send_timeout` on every
+      write, which keeps a slow connection's streams and lets a byte a
+      timeout hold one; it has a file to send, not a response in
+      memory.)
 - **Requests:** `:method` is a token, as in an HTTP/1.1 request line; a
   Host field names the same host as `:authority` (compared without regard
   to case), and there is at most one. Anything else is malformed
@@ -216,11 +262,6 @@ with it.
 **Not implemented:** server push, CONNECT tunnels, the QPACK dynamic
 table.
 
-- **A request given up:** a client's RESET_STREAM of its side, or
-  STOP_SENDING of ours (how a request already sent whole is cancelled,
-  RFC 9114 4.1.1), abandons the request: an async handler is stopped
-  there, not left to find out at its next send.
-
 **Checked by:** `pixi run quic-check`: aioquic's HTTP/3 client (pinned)
 against `tests/h3/h3_server.mojo`, plain and under ASAN, WebSockets
 included, and requests given up while their handlers wait (the views the
@@ -290,30 +331,45 @@ reverse proxy (below). Plain and under ASAN.
   Destination Connection ID, and the transport parameters then name both
   IDs), and only the Initial that brings the token back opens a
   connection. Each connection gives its client a NEW_TOKEN token once the
-  handshake is confirmed; a later connection from that address that
+  handshake is complete; a later connection from that address that
   presents it skips the Retry and the amplification limit. Tokens are
   AES-128-GCM sealed under a key made at start and shared by the workers,
   bound to the address (a Retry's to its port too); a Retry's lasts 10 s,
-  NEW_TOKEN's a day, neither past a restart. An Initial with a Retry token
+  NEW_TOKEN's a day, neither past a restart.
+  A NEW_TOKEN token is good once (RFC 9000 8.1.4): each has a number, and
+  the server keeps, for the last 2^20 it gave (128 KiB, shared by the
+  workers), whether it has been presented. One that comes a second time,
+  to any worker, or that 2^20 newer ones have followed, is no token: its
+  client is treated as one that brought none (it may be asked for a
+  Retry, and its address is not taken as proven), never refused. Every
+  connection gets a new one, so a client always has one it has not used.
+  A Retry's token opens one connection at a time: it is good only in an
+  Initial for the connection ID its Retry gave, which that connection
+  holds while it lasts. An Initial with a Retry token
   that doesn't open is dropped (RFC 9000 8.1.2 allows that instead of
   INVALID_TOKEN, and it builds nothing for a forged source).
   Without `h3_retry`, a worker's endpoint asks every new client for a
-  Retry all the same while 100 of its connections are half open (their
-  handshake neither complete nor failed), so datagrams with made-up
-  source addresses open no more of them: HAProxy's rule and its default
+  Retry all the same while it holds 100 connections that are half open
+  (their handshake not complete), so datagrams with made-up source
+  addresses open no more of them: HAProxy's rule and its default
   (`tune.quic.fe.sec.retry-threshold`). A connection leaves the count
-  when its handshake completes, and when it closes or times out before
-  that (30 s at most); connections whose handshake is complete don't
+  when its handshake completes, or else when the endpoint lets go of it:
+  at the idle timeout (30 s), or, if it closed or was closed before
+  that, at the end of its closing or draining period (three PTOs: about
+  3 s for a connection that never measured a round trip, 90 s at most),
+  through which it is still held and still counted. An Initial that
+  closes the connection it opens therefore opens no more of them than
+  one that says nothing. Connections whose handshake is complete don't
   count, however many, so a busy endpoint asks nothing more of its new
   clients. A hundred datagrams every 30 s are enough to keep an endpoint
   asking: what that costs a new client is the Retry's round trip.
   A client that brings a token is not asked, by either rule: a token is
   proof of the address, which is all a Retry establishes. A NEW_TOKEN
-  token proves the address alone (not the port) and may be used any
-  number of times within its day, so it also keeps a returning client
-  clear of the threshold, and a sender at a real address that has
-  completed one handshake can open connections past it: `h3_retry` and
-  the threshold bound what forged addresses can open, not that.
+  token proves the address alone (not the port), so it keeps a returning
+  client clear of the threshold, for the one connection it is good for:
+  a sender at a real address opens one connection past the threshold for
+  each handshake it has completed or each Retry it has answered, and
+  `h3_retry` and the threshold bound what forged addresses can open.
 - **Limits a client can't move:** handshake (CRYPTO) data is kept out of
   order only within 64 KiB of what TLS has read (CRYPTO_BUFFER_EXCEEDED
   past that); a RESET_STREAM's final size counts against the stream's and
@@ -334,9 +390,17 @@ reverse proxy (below). Plain and under ASAN.
   allows, an answer to where its challenge came from.
 - **Several workers on one port:** each has its own socket (SO_REUSEPORT), and the first
   two bytes of its connection IDs name it. A classic BPF program on the group
-  (`route_by_connection_id`, `SO_ATTACH_REUSEPORT_CBPF`) gives each packet to the socket
-  its ID names, so a client that moved reaches its connection, not the worker its new
-  address hashes to; a client's first Initial goes by the hash. It needs no privileges.
+  (`route_by_connection_id`, `SO_ATTACH_REUSEPORT_CBPF`) gives a short header packet,
+  and a QUIC v1 Handshake packet, to the socket its ID names, so a client that moved
+  reaches its connection, not the worker its new address hashes to. Every other packet
+  goes by the hash of the addresses: a client's first Initial and its 0-RTT packets,
+  whose ID is the client's own choice, and in QUIC v2, whose long header types have
+  other codes (RFC 9369 3.2), Handshake packets too, which is the same worker for as
+  long as the client has not moved, and it may not before the handshake is over. (The
+  program reads the type as v1's whatever the version, so a v2 0-RTT packet goes by the
+  first two bytes of an ID the client chose: to the hash's worker unless they happen to
+  be a worker's number, and then it is dropped there, as 0-RTT is anywhere.) It needs
+  no privileges.
 - **Stateless reset (RFC 9000 10.3):** a short header packet for no connection here gets
   one, smaller than the packet (at most 43 bytes, at least 21), with a token derived
   from the connection ID under a key the workers share; every ID we give out comes with
@@ -345,7 +409,6 @@ reverse proxy (below). Plain and under ASAN.
   The key doesn't outlive the process, so clients of a restarted server aren't told.
 - **Closing:** CONNECTION_CLOSE on an error, then draining; the idle
   timeout (30 s, or the client's if lower).
-
 - **ECN (RFC 9000 13.4):** on Linux, how each datagram came marked is counted per packet
   number space and reported in ACK_ECN, and a packet marked CE is acknowledged at once.
   Our 1-RTT packets go out ECT(0): ten, then the rest once an acknowledgment shows the
@@ -366,14 +429,16 @@ path MTU discovery through the proxy on a 1500-byte
 path (datagrams of 1472), one of 1400 (1395) and one of 1350 (no
 raise); a graceful shutdown with a request in flight; then a
 server with `h3_retry`: a Retry before the first connection, none with a
-token back, one for a forged token, and no connection for a forged Retry
-token; then the QUIC Interop Runner's server (`tests/quic/interop`) over HTTP/0.9:
+token back, one for a token presented a second time, one for a forged token,
+and no connection for a forged Retry token; then the QUIC Interop Runner's
+server (`tests/quic/interop`) over HTTP/0.9:
 files, Retry, a resumed session, QUIC v2 from the start and chosen for a client that
 started in v1; through a relay playing a NAT, a client rebound to
 new ports during a transfer, with one worker and with four on one port, one that moves
 with a new connection ID, Version Negotiation, stateless reset and ECN marks both ways),
 and unit tests in `tests/quic/` (RFC 9000's and 9001's vectors,
-tokens, the endpoint's count of half-open connections and its Retries).
+tokens and the log of those presented, the endpoint's count of half-open
+connections, with those that close before their handshake, and its Retries).
 
 **The QUIC Interop Runner** (quic-interop/quic-interop-runner, run with
 the image in `tests/quic/interop`), our server against six clients. The first run
@@ -470,7 +535,12 @@ descriptors for multiplexing.
 - **0-RTT is not accepted.** Early data is skipped up to 16 KiB, then the
   connection is refused.
 - **KeyUpdate** is handled both ways. The server rekeys by itself before
-  2^24 records (`TlsConfig.rekey_after`).
+  2^24 records (`TlsConfig.rekey_after`). A client's request for new keys
+  is answered before the next application data. One answer waits at a
+  time: a client that asks again before it has read the answer is
+  answered by that one. While a send is waiting for room (a WebSocket
+  handler's second task, say) the answer goes out under that send, behind
+  the record that waited.
 - **Dummy ChangeCipherSpecs** (compatibility mode) are dropped, however
   many, from the first ClientHello to the client's Finished, even inside a
   fragmented handshake message (RFC 8446 5).
@@ -592,7 +662,10 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
     waits, so a client that sends pings without reading the pongs is held
     to about a window of them.
   - An HTTP/2 stream whose window stays shut past `write_timeout_ms` is
-    reset (CANCEL), and its sends return ERR_CLOSED.
+    reset (CANCEL), and its sends return ERR_CLOSED: the rule for a
+    response that flow control has stopped (HTTP/2's limits, above). A
+    message larger than the client's window that the client then took,
+    and silence after it, is not that.
 - **The end:**
   - The client's END_STREAM (FIN) without a close is the end of input, as
     TCP's end is (1006). A reset ends it too.
@@ -921,7 +994,11 @@ the startup message it would end the value and begin another parameter.
   server runs as one implicit transaction: all commit (`BatchRows`, one
   `Rows` each), or the first failure rolls back the rest, its error
   naming the statement after the SQLSTATE (`23505 statement 2 of 3:
-  ...`). No connection is set aside: it pipelines with other queries. Not
+  ...`). A success has a result for every statement: a server that ends
+  the transaction with fewer and no error, or sends more, ends the
+  connection (`ERR_PG_PROTOCOL`), and `BatchRows.tag(i)` and `take(i)`
+  give no tag and no rows for a statement the batch didn't have. No
+  connection is set aside: it pipelines with other queries. Not
   interactive (a statement can't use an earlier one's result: for that,
   the next entry); no BEGIN or COMMIT inside, nor statements barred from
   transaction blocks. Parsed unnamed, not cached.
@@ -976,8 +1053,9 @@ the startup message it would end the value and begin another parameter.
   kept. After, `max_result` and 1 MiB. A message that announces more ends the
   connection when its length is read (`ERR_PG_PROTOCOL`), and no room is
   made for it; so does a transaction answered with more results than it
-  has statements, and a row with more or fewer columns than its
-  statement's description gave (the one kept for a prepared statement
+  has statements (or with fewer and no error), and a row with more or
+  fewer columns than its statement's description gave (the one kept for
+  a prepared statement
   included): `rows.text(r, c)` is within the row for every described `c`.
 - **Shutdown:** a graceful stop closes each connection once idle; `stop`
   at once; `close()` the calling worker's.

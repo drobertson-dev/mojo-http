@@ -372,17 +372,37 @@ struct Upload(Route):
   none), `size`, and its bytes, `read()`.
 - **Large files go to disk, as in Starlette:** a route with files reads a
   multipart body as it arrives. A file stays in memory up to 1 MiB
-  (`content`, `in_memory()`); past that it is written to a temporary file
-  as it comes (`path`, under `TMPDIR`). The file is its owner's alone
+  (`content`, `in_memory()`); past that it is written to disk as it
+  comes, to the request's temporary file (`path`, under `TMPDIR`). A
+  request has one such file, made when its first part goes to disk, and
+  every part on disk is a range of it (`offset`, `size`), where Starlette
+  makes a file for each: a request holds one descriptor for its uploads
+  however many there are, and `path` names all of them together, so use
+  `read()` for one. The file is its owner's alone
   (mode 0600), its name is drawn from the system's random source, and it
   is created new or not at all: a name or a link left in the directory
   is never written through. The server keeps it open while the request
   lasts and writes every piece, and `read()` reads, through that
-  descriptor (`fd`), so neither follows whatever is put at the name
+  descriptor, so neither follows whatever is put at the name
   afterwards; code that opens `path` itself opens what is there then. It
-  is removed when the request is over: move or copy it to keep it.
+  is closed and removed when the request is over: copy what `read()`
+  gives to keep it.
+- **When the request is over:** once the response has gone out and the
+  dependencies' cleanups have run, the request-scope ones too, which is
+  when FastAPI closes a request's files. A cleanup of a dependency that
+  had the file as an input can still read it. An `UploadFile` kept
+  longer (a copy in the application's state, one handed to a background
+  task) has no file any more: `closed()` is true and `read()` raises, as
+  reading a closed file does in FastAPI. The descriptor belongs to the
+  request and no `UploadFile` has its number, so a late read can't land
+  in whatever the process has opened since. One in memory keeps its
+  bytes.
 - **Limits:** the body may be up to the server's `max_upload` bytes
-  (256 MiB; the server's `max_body` doesn't bound it), else 413. It is a
+  (256 MiB; the server's `max_body` doesn't bound it), else 413: on the
+  request's head when its `Content-Length` says so already (none of the
+  body is read, and `Expect: 100-continue` is answered with the 413, as
+  nginx answers past `client_max_body_size`), else when that many bytes
+  have arrived. It is a
   setting (`ServerConfig.max_upload`, or `max_upload = ...` in the
   [settings file](DEPLOYING.md#settings)); an Api that sets its own
   `api.max_upload` uses that instead. Within it, Starlette's limits, with
@@ -391,7 +411,7 @@ struct Upload(Route):
 - **In memory:** at most `max_upload_memory` of one body's files (8 MiB,
   a setting too), and as much again of its other fields, which is how
   Go's `ParseMultipartForm` counts. A file that would take the files
-  past it goes to its temporary file at once, however small (`read()`
+  past it goes to the temporary file at once, however small (`read()`
   gives its bytes either way); fields past it are a 413. FastAPI has no
   such bound: a form with more than 8 MiB of text fields needs the
   setting raised.
@@ -471,10 +491,30 @@ target.
   What a search remembers of its DFA is bounded (65 536 NFA states
   between its DFA states, about a megabyte), so such a pattern costs time
   and not memory. A search whose states stop growing goes back to the
-  DFA: `x{1,2000}` looked for anywhere in a long text costs the two
-  million steps of its first 2000 characters (some 50 ms) and little
-  after. Where the time matters, bound the text (`max_length`), which is
-  checked before the pattern, or the repetition.
+  DFA: `x{1,2000}` looked for anywhere in one long run of `x` costs the
+  two million steps of its first 2000 characters (some 50 ms) and
+  little after. A search whose states never stop growing is tried on
+  the DFA again after stretches on the NFA that double, and costs a
+  constant times what the NFA alone does: up to five times its steps on
+  a text of a few hundred characters, under one and a half on a long
+  one.
+- **A bounded repetition costs its bound, where the text can make it.**
+  The states of `x{1,N}` stop growing in one long run. They don't in a
+  text of repeated runs, each of which starts the copies again: a
+  `pattern=` that isn't anchored at its start, with a repetition
+  bounded at N, then costs about N steps a character from the text's
+  first to its last, whatever the search does, on the worker that has
+  the request. With a bound in the low hundreds that is nothing (a
+  megabyte in hundredths of a second: a run's states all fit the
+  search's cache); past a few hundred it is seconds for a megabyte, and
+  with bounds in the thousands tens of seconds. A body may be a
+  megabyte by default. So keep the bounds in a `pattern=` in the low
+  hundreds where the text's length isn't bounded, or bound the text
+  (`max_length`, which is checked before the pattern): a bound of 2000
+  on a text of at most 2000 characters is the two million steps above
+  and no more. One repetition of a class between `^` and `$` has no
+  such cost, whatever its bound: `^[a-zA-Z0-9 ]{1,8000}$` is a thread
+  or two a character.
 - **`pattern=""`** is a pattern. It matches everything, and the document
   shows `"pattern": ""`.
 
@@ -894,6 +934,16 @@ and message, and the input:
   `include_input`); a `Map`'s key in a location is cut at 256 bytes, with
   `...` after it; and the body holds the errors that fit in 256 KiB, in
   order, the rest left out. FastAPI bounds none of these.
+- **What is held while a body is decoded** is bounded the same way: the
+  errors that could be written, not every error the body has. A list's
+  items past that are still read (malformed JSON is malformed wherever
+  it is) but neither their errors nor their values are kept, since the
+  request has failed. The answer is the one every error held would
+  give, byte for byte, with one exception: a `Map` whose errors have
+  passed 256 KiB is not looked at again, so a key of it that comes a
+  second time after that point keeps the errors of its earlier value
+  where Pydantic would report its last value's. JSON written by a
+  program has no key twice.
 
 **`raise HTTPException(status, detail)`** sends `{"detail": ...}` with that
 status. Any other error from a dependency or a handler is a 500 with

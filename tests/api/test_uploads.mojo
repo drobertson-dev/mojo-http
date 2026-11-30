@@ -1,19 +1,25 @@
 # Streamed multipart forms (mojo_http/api/api.mojo, `_Spool`): a body fed in
 # pieces of many sizes gives the parts it gives whole; a file past 1 MiB
-# goes to a temporary file, removed when the request is over (a private
+# goes to the body's temporary file, removed when the request is over (one
+# file and one descriptor for a body, however many of its parts are on
+# disk; a private
 # file, new or not made at all, under a random name, written and read
-# through the descriptor it was made with whatever becomes of the name);
+# through the descriptor it was made with whatever becomes of the name, and
+# by nothing once the request has closed it: an UploadFile kept past its
+# request raises from read(), a request-scope cleanup still reads, and no
+# descriptor stays open);
 # Starlette's limits, in its words; how much of a body is in memory at
 # once (files past it on disk, fields past it refused); and, over HTTP, a
 # 3 MiB upload, the upload limit's 413 (an Api's own, and the server's
 # settings), and a client that leaves mid-upload (its file removed too).
 
+from std.ffi import _Global
 from std.os import getenv, remove, rmdir, setenv, stat, symlink, unsetenv
 from std.os.path import exists, islink
 from std.tempfile import gettempdir, mkdtemp
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
-from mojo_http.api import Api, File, Form, Route, State, UploadFile
+from mojo_http.api import Api, Cleanup, Depends, Ending, File, Form, Resolver, Route, State, UploadFile
 from mojo_http.api.multipart import (
     ERR_FORM,
     _MAX_PART,
@@ -23,6 +29,7 @@ from mojo_http.api.multipart import (
     _feed,
     _spool_end,
     _spool_at,
+    _upload_of,
 )
 from mojo_http.http import ERR_TOO_LARGE, HttpServer, ServerConfig
 from mojo_http.http.buffer import ByteBuf
@@ -81,9 +88,8 @@ def summary(s: Int) raises -> String:
         ref p = sp.parts[k]
         out += String(p.name, "|", p.file, "|", p.filename, "|")
         if p.file:
-            ref f = sp.files[p.start]
-            var u = UploadFile(p.filename, p.content_type, f.size, f.data.copy(), f.path, f.fd)
-            out += String(f.size, "|", StringSlice(unsafe_from_utf8=Span(u.read())))
+            var u = _upload_of(sp, p)  # what a route is given
+            out += String(u.size, "|", StringSlice(unsafe_from_utf8=Span(u.read())))
         else:
             out += p.text
         out += ";"
@@ -174,15 +180,19 @@ def test_past_a_mebibyte_to_disk() raises:
     var s = fed(body, 65536)
     ref sp = _spool_at(s)[]
     assert_equal(len(sp.files), 2)
-    var path = sp.files[0].path.copy()
+    var path = sp.path.copy()
     assert_true(path.byte_length() > 0 and exists(path), path)
     assert_equal(sp.files[0].size, big.byte_length())
     assert_equal(len(sp.files[0].data), 0)
-    assert_equal(sp.files[1].path, "")  # small: in memory
-    assert_true(sp.files[0].fd >= 0)  # open for as long as the part is kept
-    assert_equal(sp.files[1].fd, -1)
-    var u = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path, sp.files[0].fd)
+    assert_true(sp.files[0].on_disk)
+    assert_false(sp.files[1].on_disk)  # small: in memory
+    assert_true(Bool(sp.disk))  # open for as long as the body is kept
+    assert_equal(sp.written, big.byte_length())
+    var u = _upload_of(sp, sp.parts[0])
     assert_false(u.in_memory())
+    assert_equal(u.path, path)
+    assert_true(_upload_of(sp, sp.parts[1]).in_memory())
+    assert_false(u.closed())
     var back = u.read()
     assert_equal(len(back), big.byte_length())
     assert_true(StringSlice(unsafe_from_utf8=Span(back)) == big)
@@ -191,13 +201,137 @@ def test_past_a_mebibyte_to_disk() raises:
     assert_equal(len(named.read()), big.byte_length())
     _close_spool(s)
     assert_false(exists(path))  # removed with the spool
+    assert_true(u.closed())
+
+
+def open_descriptors() raises -> Int:
+    """How many descriptors the process has open (the listing's own is one
+    of them each time)."""
+    return len(list_dir("/dev/fd"))
+
+
+def ones(b: List[UInt8], c: Int) -> Int:
+    var n = 0
+    for x in b:
+        if Int(x) == c:
+            n += 1
+    return n
+
+
+def late_read(u: UploadFile, mut leaked: Int, mut refused: Int, mut words: String):
+    try:
+        leaked += ones(u.read(), 0x42)
+    except e:
+        refused += 1
+        words = String(e)
+
+
+def test_a_bodys_parts_on_disk_share_one_file() raises:
+    # Four hundred small files where 64 kB of files may be in memory: all
+    # but the first few are on disk, in one file, each where the one before
+    # it ends, and the body holds one descriptor for them, not one each.
+    # Every one reads back as it was sent, whatever the pieces.
+    var parts = List[String]()
+    var expect = String()
+    for k in range(400):
+        var content = String(k % 10) * (1000 + k)
+        parts.append(file_part("f", String("f", k), content))
+        expect += String("f|True|f", k, "|", 1000 + k, "|", content, ";")
+    var files_before = spooled_files()
+    var open_before = open_descriptors()
+    for piece in [1000, 65536]:
+        var s = fed(body_of(parts), piece, memory=65536)
+        var open_held = open_descriptors()
+        var files_held = spooled_files()
+        ref sp = _spool_at(s)[]
+        var on_disk = 0
+        var next = 0
+        var in_order = True
+        for k in range(len(sp.files)):
+            if sp.files[k].on_disk:
+                on_disk += 1
+                in_order = in_order and sp.files[k].offset == next
+                next += sp.files[k].size
+        var read = summary(s)
+        var written = sp.written
+        var count = len(sp.files)
+        _close_spool(s)
+        assert_equal(count, 400)
+        assert_true(on_disk > 300, String(on_disk))
+        assert_true(in_order, "each part on disk starts where the one before it ends")
+        assert_equal(written, next)
+        assert_equal(open_held, open_before + 1, String("descriptors held for ", on_disk, " parts on disk"))
+        assert_equal(files_held, files_before + 1)
+        assert_true(read == expect, String("pieces of ", piece))
+        assert_equal(open_descriptors(), open_before)
+        assert_equal(spooled_files(), files_before)
+
+
+def test_an_upload_kept_past_its_request_reads_nothing() raises:
+    # An UploadFile outlives its request as a copy (in the application's
+    # state, say) or moved somewhere. The request's file is closed by then
+    # and its descriptor's number free: the next file opened gets it, here
+    # another body's upload. The kept ones must raise, not read that.
+    var first = fed(body_of([file_part("file", "a.bin", String("A") * (2 * _SPOOL_SIZE))]), 65536)
+    var given = _upload_of(_spool_at(first)[], _spool_at(first)[].parts[0])
+    var number = given.file.value()[].fd
+    var kept = given.copy()
+    var moved_from = given.copy()
+    var moved = moved_from^
+    assert_equal(ones(kept.read(), 0x41), 2 * _SPOOL_SIZE)  # while the request lasts
+    var open_before = open_descriptors()
+    _close_spool(first)
+    assert_equal(open_descriptors(), open_before - 1)
+    var second = fed(body_of([file_part("file", "b.bin", String("B") * (2 * _SPOOL_SIZE))]), 65536)
+    var others = _upload_of(_spool_at(second)[], _spool_at(second)[].parts[0])
+    var reused = others.file.value()[].fd
+    var leaked = 0
+    var refused = 0
+    var words = String()
+    late_read(kept, leaked, refused, words)
+    late_read(moved, leaked, refused, words)
+    late_read(given, leaked, refused, words)
+    var theirs = ones(others.read(), 0x42)
+    _close_spool(second)
+    var open_after = open_descriptors()
+    assert_true(number >= 0)
+    assert_equal(reused, number, "the second upload's file has the first one's number")
+    assert_equal(leaked, 0, "bytes of the second upload read through the first one's UploadFile")
+    assert_equal(refused, 3)
+    assert_true("closed" in words, words)
+    assert_true(kept.closed() and moved.closed() and given.closed())
+    assert_equal(theirs, 2 * _SPOOL_SIZE)  # the second upload is its own reader's
+    assert_equal(open_after, open_before - 1)
+
+
+def test_spooled_parts_leave_no_descriptor_open() raises:
+    # Twenty bodies with two parts on disk each, ended each way a body
+    # ends: complete, cut inside a part, and dropped without its end. The
+    # process has as many descriptors open afterwards as before, and the
+    # directory as many files.
+    var big = String("0123456789abcdef") * (_SPOOL_SIZE // 16 + 1)
+    var body = body_of([file_part("a", "a.bin", big), file_part("b", "b.bin", big)])
+    var files_before = spooled_files()
+    var open_before = open_descriptors()
+    var most = 0
+    for round in range(20):
+        var s = spool_new()
+        var cut = body.byte_length() if round % 3 == 0 else body.byte_length() - 100_000
+        feed_range(s, body.as_bytes(), 0, cut, 65536)
+        most = max(most, open_descriptors() - open_before)
+        if round % 3 != 2:
+            _spool_end(_spool_at(s)[])
+        _close_spool(s)
+    assert_equal(most, 1)  # (while a body is held, its one file is open)
+    assert_equal(open_descriptors(), open_before)
+    assert_equal(spooled_files(), files_before)
 
 
 def spooled_path(big: String) raises -> Tuple[String, Int]:
     """The path and mode of the file a part of `big` is spooled to; the
     spool is closed again, and the file gone with it."""
     var s = fed(body_of([file_part("file", "big.txt", big)]), 65536)
-    var path = _spool_at(s)[].files[0].path.copy()
+    var path = _spool_at(s)[].path.copy()
     var mode = -1
     if path.byte_length() > 0 and exists(path):
         mode = stat(path).st_mode & 0o7777
@@ -298,7 +432,7 @@ def test_a_spool_file_whose_name_becomes_a_link_takes_the_rest() raises:
     var b = body.as_bytes()
     var most = len(b) * 3 // 4
     feed_range(s, b, 0, most, 65536)
-    var path = _spool_at(s)[].current.path.copy()
+    var path = _spool_at(s)[].path.copy()
     var made = path.byte_length() > 0 and exists(path)
     if made:
         remove(path)
@@ -309,9 +443,15 @@ def test_a_spool_file_whose_name_becomes_a_link_takes_the_rest() raises:
     var size = -1
     var whole = False
     if len(_spool_at(s)[].files) == 1:
-        ref f = _spool_at(s)[].files[0]
-        size = f.size
-        var back = UploadFile("big.txt", None, f.size, List[UInt8](), f.path, f.fd).read()
+        # What a route is given: read by the name instead, it would be the
+        # link's target (nothing), not the file.
+        var u = _upload_of(_spool_at(s)[], _spool_at(s)[].parts[0])
+        size = u.size
+        var back = List[UInt8]()
+        try:
+            back = u.read()
+        except:
+            pass
         whole = StringSlice(unsafe_from_utf8=Span(back)) == big
     _close_spool(s)
     var left = len(list_dir(dir))  # the name went with the spool, link or not
@@ -368,11 +508,11 @@ def test_a_bodys_files_share_what_is_in_memory() raises:
         assert_equal(sp.error, 0)
         assert_equal(len(sp.files), 5)
         for k in range(5):
-            assert_equal(sp.files[k].path.byte_length() == 0, k < 3, String("file ", k, ", pieces of ", piece))
+            assert_equal(sp.files[k].on_disk, k >= 3, String("file ", k, ", pieces of ", piece))
             assert_equal(len(sp.files[k].data), 100_000 if k < 3 else 0)
         assert_equal(sp.file_memory, 300_000)
         assert_equal(summary(s), expect)
-        assert_equal(spooled_files(), before + 2)
+        assert_equal(spooled_files(), before + 1)  # one file for the two on disk
         _close_spool(s)
         assert_equal(spooled_files(), before)
 
@@ -385,8 +525,8 @@ def test_a_file_gone_to_disk_gives_its_memory_back() raises:
     var s = fed(body_of([file_part("a", "big", big), file_part("b", "small", "tiny")]), 65536, memory=_SPOOL_SIZE)
     ref sp = _spool_at(s)[]
     assert_equal(sp.error, 0)
-    assert_true(sp.files[0].path.byte_length() > 0)
-    assert_equal(sp.files[1].path.byte_length(), 0)
+    assert_true(sp.files[0].on_disk)
+    assert_false(sp.files[1].on_disk)
     assert_equal(sp.file_memory, 4)
     assert_equal(spooled_files(), before + 1)
     _close_spool(s)
@@ -404,7 +544,7 @@ def test_a_bodys_fields_have_only_memory() raises:
     var ok = fed(body_of(fields), 65536, memory=300_000)
     assert_equal(_spool_at(ok)[].error, 0)
     assert_equal(_spool_at(ok)[].text_memory, 300_000)
-    assert_equal(_spool_at(ok)[].files[0].path.byte_length(), 0)
+    assert_false(_spool_at(ok)[].files[0].on_disk)
     _close_spool(ok)
     fields.append(text_part("t3", "z"))
     var past = fed(body_of(fields), 65536, memory=300_000)
@@ -576,6 +716,115 @@ def test_a_large_upload_over_http() raises:
     assert_equal(spooled_files(), before)  # ...and removed after
 
 
+struct Noted(Movable):
+    var lines: List[String]
+    var kept: Optional[UploadFile]
+
+    def __init__(out self):
+        self.lines = List[String]()
+        self.kept = None
+
+
+def _make_noted() -> Noted:
+    return Noted()
+
+
+comptime NOTED = _Global["mojo_http.test_uploads.noted", _make_noted]
+
+
+def note(var line: String):
+    try:
+        NOTED.get_or_create_ptr()[].lines.append(line^)
+    except:
+        pass
+
+
+def counted(u: UploadFile) -> String:
+    """What reading `u` gives: how many bytes, or that it raised."""
+    try:
+        return String("read ", len(u.read()))
+    except e:
+        return String("raised")
+
+
+struct Audit(Cleanup, Resolver):
+    """A dependency with the upload as its input, and a request-scope
+    cleanup (after the response) that reads it."""
+
+    comptime Out = Int
+    var file: File[UploadFile]
+
+    def resolve(self) raises -> Int:
+        return 0
+
+    def cleanup(self, value: Int, ending: Ending) raises:
+        note(String("cleanup ", counted(self.file.value)))
+
+
+struct Audited(Route):
+    comptime Out = Received
+    var file: File[UploadFile]
+    var audit: Depends[Audit]
+
+    def handle(self) raises -> Received:
+        ref f = self.file.value
+        NOTED.get_or_create_ptr()[].kept = f.copy()
+        note(String("handler ", counted(f)))
+        return Received("", f.size, f.in_memory(), 0)
+
+
+struct Later(Route):
+    comptime Out = Received
+
+    def handle(self) raises -> Received:
+        ref n = NOTED.get_or_create_ptr()[]
+        if n.kept:
+            note(String("later ", counted(n.kept.value())))
+        return Received("", 0, True, 0)
+
+
+def test_an_upload_is_open_for_its_requests_cleanups_and_no_longer() raises:
+    # A dependency that had the upload as an input reads it in its cleanup,
+    # after the response: the file is still open then, as FastAPI's is.
+    # After that it is closed, and a copy the handler kept raises.
+    var files_before = spooled_files()
+    var open_before = open_descriptors()
+    var api = Api[Seen](Seen(), title="Uploads")
+    api.post[Audited]("/audited")
+    api.get[Later]("/later")
+    var server = HttpServer.start(api^, "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var b = body_of([file_part("file", "big.bin", String("0123456789abcdef") * (2 * 65536))])  # 2 MiB
+    var r = run(
+        p,
+        String(
+            "POST /audited HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=XyZ\r\nContent-Length: ",
+            b.byte_length(),
+            "\r\n\r\n",
+            b,
+        ),
+        piece=100_000,
+    )
+    var rt = Runtime()
+    var waited = 0
+    while waited < 2000 and len(NOTED.get_or_create_ptr()[].lines) < 2:
+        _ = rt.block_on(pause())
+        waited += 50
+    var later = run(p, "GET /later HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    ref n = NOTED.get_or_create_ptr()[]
+    var lines = String()
+    for k in range(len(n.lines)):
+        lines += String(n.lines[k], ";")
+    n.kept = None
+    assert_true(r.startswith("HTTP/1.1 200 "), String(r[byte = 0 : min(200, r.byte_length())]))
+    assert_true(later.startswith("HTTP/1.1 200 "), later)
+    assert_equal(lines, "handler read 2097152;cleanup read 2097152;later raised;")
+    assert_equal(spooled_files(), files_before)
+    assert_equal(open_descriptors(), open_before)
+
+
 def test_past_the_upload_limit() raises:
     var server = start(1024 * 1024)
     var p = server.port()
@@ -585,6 +834,52 @@ def test_past_the_upload_limit() raises:
     _ = server.join()
     assert_true(r.startswith("HTTP/1.1 413 "), String(r[byte = 0 : min(200, r.byte_length())]))
     assert_true(small.startswith("HTTP/1.1 200 ") and '"size":4,"in_memory":true' in small, small)
+
+
+def declared(length: Int, expect: Bool, sent: String = "") -> String:
+    """An upload's head that declares `length` bytes of body, and `sent`,
+    the part of the body that goes with it."""
+    return String(
+        "POST /up HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n",
+        "Expect: 100-continue\r\n" if expect else "",
+        "Content-Length: ",
+        length,
+        "\r\n\r\n",
+        sent,
+    )
+
+
+def test_a_declared_length_past_the_limit_is_refused_unread() raises:
+    # A body that says it is longer than the upload limit is answered 413
+    # on its head: with none of it sent, so none of it read, and a client
+    # that asked first (Expect: 100-continue) isn't told to send it. One
+    # byte less is a body to wait for: that client is told to continue.
+    var before = spooled_files()
+    var config = ServerConfig.default()
+    config.max_upload = 1024 * 1024
+    config.body_idle_timeout_ms = 300
+    var server = start(config=config)
+    var p = server.port()
+    var asked = run(p, declared(1024 * 1024 + 1, True))
+    var unasked = run(p, declared(3 * 1024 * 1024, False))
+    var huge = run(p, declared(999_999_999_999_999, False))
+    var longer = run(p, String(declared(0, False).replace("Content-Length: 0", String("Content-Length: 1", "0" * 30))))
+    var at_the_limit = run(p, declared(1024 * 1024, True))
+    var own = start(max_upload=64 * 1024)  # an Api's own limit, the server's 256 MiB
+    var past_own = run(own.port(), declared(64 * 1024 + 1, True))
+    var whole = body_of([text_part("title", "t"), file_part("file", "f.bin", String("x") * 60_000)])
+    var within_own = run(own.port(), declared(whole.byte_length(), False, whole))
+    own.stop()
+    _ = own.join()
+    server.stop()
+    _ = server.join()
+    for r in [asked, unasked, huge, past_own]:
+        assert_true(r.startswith("HTTP/1.1 413 "), String(r[byte = 0 : min(200, r.byte_length())]))
+        assert_false("100 Continue" in r, "told to send a body that is refused")
+    assert_false(longer.startswith("HTTP/1.1 2"), longer)  # (a length no Int holds: refused, by the server or here)
+    assert_true(at_the_limit.startswith("HTTP/1.1 100 Continue\r\n\r\n"), at_the_limit)
+    assert_true(within_own.startswith("HTTP/1.1 200 "), within_own)
+    assert_equal(spooled_files(), before)
 
 
 def test_the_upload_limit_is_the_servers_setting() raises:

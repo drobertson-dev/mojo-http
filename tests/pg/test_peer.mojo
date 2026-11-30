@@ -10,7 +10,8 @@
 # Sizes: what a message may announce before the session is ready (libpq's
 # bounds; a notice or an error after AuthenticationOk by the session's)
 # and after (by `max_result`). A transaction's results counted
-# against its statements. A row's column count against its description:
+# against its statements: more, fewer, and a result it doesn't have read
+# by the application. A row's column count against its description:
 # the one that came with it, and the one kept for a prepared statement;
 # a row with no description, or with a second one. A column the result
 # doesn't have, read by the application. Bytes that aren't UTF-8 where
@@ -66,7 +67,8 @@ struct Script(Movable):
     var state: String
     """`sqlstate` of how the query (or the transaction) ended."""
     var read_past: Bool
-    """Read the result as a statement that selected two columns would."""
+    """Read the result as a statement that selected two columns would
+    (a transaction: read its last statement's result)."""
     var past: String
     """What those reads gave."""
 
@@ -372,6 +374,14 @@ def _second_column(rows: Rows) -> String:
     )
 
 
+def _last_statement(mut done: BatchRows, i: Int) -> String:
+    """Statement `i`'s tag and rows, as the application that put it in the
+    transaction reads them."""
+    var tag = done.tag(i)
+    var rows = done.take(i)
+    return String("tag '", tag, "' rows ", len(rows), " columns ", rows.column_count())
+
+
 @no_inline
 def _ended(at: Int, var o: TaskOutcome[Rows]):
     var s = ScriptPtr(unsafe_from_address=at)
@@ -399,7 +409,10 @@ def _ended_batch(at: Int, var o: TaskOutcome[BatchRows]):
     var s = ScriptPtr(unsafe_from_address=at)
     if o.is_success():
         s[].code = 0
-        s[].results = len(o.take_value())
+        var done = o.take_value()
+        s[].results = len(done)
+        if s[].read_past:
+            s[].past = _last_statement(done, s[].batch - 1)
     else:
         s[].code = o.error.code
         s[].message = o.error.message.copy()
@@ -952,6 +965,85 @@ def test_a_transaction_takes_a_result_for_each_statement() raises:
     assert_equal(ten.message, "more results from the database than the transaction has statements")
     assert_equal(ten.code, ERR_PG_PROTOCOL)
     assert_equal(ten.results, -1)
+
+
+comptime FEWER = "fewer results from the database than the transaction has statements"
+
+
+def _answered(statements: Int, results: Int) -> Script:
+    """A transaction of `statements` that the server ends, with no error,
+    after `results` of them."""
+    var s = Script()
+    s.batch = statements
+    s.read_past = True
+    s.hear_startup()
+    s.say(login())
+    s.hear("S")
+    for _ in range(results):
+        s.say(message("1"))
+        s.say(message("2"))
+        s.say(message("n"))
+        s.say(complete("UPDATE 1"))
+    s.say(message("Z", "I"))
+    return s^
+
+
+def test_a_transaction_answered_with_fewer_results_fails() raises:
+    # The application reads the result of each statement it put in the
+    # transaction. (Before the results were counted when the transaction
+    # ended, the transaction was a success with one result of two, and
+    # reading the second ended the process: an index past the results'
+    # end.)
+    var whole = _answered(2, 2)
+    play(whole)
+    assert_equal(whole.message, "")
+    assert_equal(whole.results, 2)
+    assert_equal(whole.past, "tag 'UPDATE 1' rows 0 columns 0")
+    var short = _answered(2, 1)
+    play(short)
+    assert_equal(short.message, FEWER)
+    assert_equal(short.code, ERR_PG_PROTOCOL)
+    assert_equal(short.results, -1)
+    assert_equal(short.past, "")
+    var none = _answered(2, 0)
+    play(none)
+    assert_equal(none.message, FEWER)
+    assert_equal(none.results, -1)
+    var one = _answered(1, 0)
+    play(one)
+    assert_equal(one.message, FEWER)
+    # A statement left unfinished: described, a row, and no end to it.
+    var cut = Script()
+    cut.batch = 2
+    cut.read_past = True
+    cut.hear_startup()
+    cut.say(login())
+    cut.hear("S")
+    cut.say(complete("UPDATE 1"))
+    cut.say(described(1))
+    cut.say(row(_cells(1)))
+    cut.say(message("Z", "I"))
+    play(cut)
+    assert_equal(cut.message, FEWER)
+    assert_equal(cut.results, -1)
+
+
+def test_a_result_the_transaction_doesnt_have_is_empty() raises:
+    # Whatever index the application asks for: no tag, no rows.
+    var done = BatchRows()
+    assert_equal(len(done), 0)
+    assert_equal(_last_statement(done, 0), "tag '' rows 0 columns 0")
+    assert_equal(_last_statement(done, -1), "tag '' rows 0 columns 0")
+    var r = Rows()
+    r.tag = "UPDATE 3"
+    done.results.append(r^)
+    assert_equal(done.tag(0), "UPDATE 3")
+    assert_equal(_last_statement(done, 1), "tag '' rows 0 columns 0")
+    assert_equal(_last_statement(done, 1 << 40), "tag '' rows 0 columns 0")
+    assert_equal(len(done), 1)
+    assert_equal(done.take(0).affected(), 3)
+    assert_equal(len(done), 1)
+    assert_equal(done.tag(0), "")
 
 
 # ---------------------------------------------------------------------- rows

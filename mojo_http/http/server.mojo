@@ -120,7 +120,7 @@ from mojo_http.runtime.io import (
     guard_with_check,
     src_at,
 )
-from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_begin_wait_room, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
 from .app import (
     App,
@@ -312,7 +312,9 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     10 s. It is what `serve`, `serve_tls` and the ASGI server give a SIGTERM or SIGINT, and
     what `HttpServer.shutdown()` uses when it isn't given a figure. A service whose responses
     take longer (a long computation, a stream) raises it, and its supervisor's own stop
-    timeout with it."""
+    timeout with it. 0 is no grace: what is in progress is cancelled at once (less than 0,
+    which only a program can write, is 0). There is no most: a figure longer than the clock
+    counts, 146 years, is a stop that waits for every request however long it takes."""
 
     @staticmethod
     def default() -> Self:
@@ -1031,7 +1033,9 @@ def _recv(c: ConnPtr, want: Int) -> Int:
             return _NEED_FLUSH
         return io_begin_wait[False](c[].src, c[].deadline)
     if n == WANT_WRITE:
-        return io_begin_wait[True](c[].src, c[].deadline)
+        # A record to write before it reads (TLS): room, but not in the
+        # sender's place: another task may be sending on this connection.
+        return io_begin_wait_room(c[].src, c[].deadline)
     return n  # 0 (end of input) or an error code
 
 

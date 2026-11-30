@@ -273,6 +273,13 @@ def _ip_literal(p: Int, n: Int) -> Bool:
                 return False
             i += 1
         return True
+    # An address is hex digits, colons and a dotted tail's dots (RFC 3986
+    # 3.2.2). Field values may hold any byte, so that much is settled here,
+    # on the bytes, before they are anything's text.
+    for i in range(n):
+        var c = _byte(p, i)
+        if _hex_value(c) < 0 and c != COLON and c != byte["."]():
+            return False
     var address = Ipv6(0, 0)
     return parse_ipv6(
         StringSpan[ImmUntrackedOrigin](

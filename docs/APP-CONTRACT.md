@@ -405,6 +405,8 @@ More on the body idle timer:
 - **The deadline:**
   - It is `grace_ms` after the call, computed once then, not when each
     worker notices.
+  - A `grace_ms` of 0 puts it at the call: what is in progress is cancelled
+    at once. One longer than the clock counts is no deadline.
   - A later call can bring it forward, never push it back.
   - `stop()` cancels everything at once.
 - **HTTP/1.1 admission:**

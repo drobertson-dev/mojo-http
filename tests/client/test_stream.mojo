@@ -170,6 +170,31 @@ __async def method(req: ServerRequest, res: ServerResponse) -> Int:
     return 0
 
 
+__async def content(req: ServerRequest, res: ServerResponse) -> Int:
+    """The method, the body's length and the four fields that describe a
+    body."""
+    if __await req.read_body() != 0:
+        return 1
+    res.text(
+        String(
+            req.method(),
+            "|",
+            req.body_len(),
+            "|",
+            req.header("content-type"),
+            "|",
+            req.header("content-encoding"),
+            "|",
+            req.header("content-language"),
+            "|",
+            req.header("content-location"),
+            "|",
+            req.header("x-content-note"),
+        )
+    )
+    return 0
+
+
 def go(res: ServerResponse, status: Int, where: StringSpan):
     res.status(status)
     res.header("Location", where)
@@ -215,6 +240,11 @@ def kept(req: ServerRequest, res: ServerResponse):
 
 def kept_for_good(req: ServerRequest, res: ServerResponse):
     go(res, 308, "/method")
+
+
+def to_content(req: ServerRequest, res: ServerResponse):
+    """To /content with the status the query names."""
+    go(res, req.query_int("status"), "/content")
 
 
 def away(req: ServerRequest, res: ServerResponse):
@@ -310,6 +340,11 @@ def routes() -> Router:
     r.post("/see-other", see_other)
     r.post("/kept", kept)
     r.post("/kept-for-good", kept_for_good)
+    r.get[content]("/content")
+    r.post[content]("/content")
+    r.put[content]("/content")
+    r.post("/to-content", to_content)
+    r.put("/to-content", to_content)
     r.get("/away", away)
     r.get("/held", held)
     r.get("/kept-to", kept_to)
@@ -901,6 +936,56 @@ def signed_as_given(var r: Request) -> Request:
     as_given(r, "PROXY-AUTHORIZATION", "Basic p")
     as_given(r, "Content-Type", "text/plain")
     return r^
+
+
+@no_inline
+def describing(var r: Request) -> Request:
+    """With the four fields that describe a body, their names in the case
+    they were written in, and one that only looks like them."""
+    as_given(r, "Content-Type", "text/plain")
+    as_given(r, "CONTENT-ENCODING", "identity")
+    as_given(r, "Content-Language", "en")
+    as_given(r, "content-LOCATION", "/here")
+    as_given(r, "X-Content-Note", "kept")
+    return r^
+
+
+__async def changes_of_method(port: Int, dest: Int) -> Int:
+    var client = make_client()
+    # A POST, by each status.
+    for status in [301, 302, 303, 307, 308]:
+        var r = describing(make(url(port, String("/to-content?status=", status)), "POST", "a body"))
+        var o = __await client.fetch(r)
+        note(dest, whole(o^))
+    # A PUT is a GET after a 303 only.
+    for status in [303, 301, 302, 307]:
+        var r = describing(make(url(port, String("/to-content?status=", status)), "PUT", "a body"))
+        var o = __await client.fetch(r)
+        note(dest, whole(o^))
+    return 0
+
+
+def test_a_redirect_that_changes_the_method_drops_what_describes_the_body() raises:
+    # A 303, or a POST's 301 or 302, goes on as a GET with no body: then
+    # without the four fields that describe one, whatever the case of
+    # their names (`Header(String, List)` keeps a name as given). A 307 or
+    # a 308, and a PUT's 301 or 302, repeat the request with all of them.
+    var server = start()
+    var out = List[String]()
+    var rt = Runtime()
+    _ = rt.block_on(changes_of_method(server.port(), Int(Pointer(to=out))))
+    server.stop()
+    _ = server.join()
+    assert_equal(len(out), 9)
+    assert_equal(out[0], "200|GET|0|||||kept|True", "a POST's 301")
+    assert_equal(out[1], "200|GET|0|||||kept|True", "a POST's 302")
+    assert_equal(out[2], "200|GET|0|||||kept|True", "a POST's 303")
+    assert_equal(out[3], "200|POST|6|text/plain|identity|en|/here|kept|True", "a POST's 307")
+    assert_equal(out[4], "200|POST|6|text/plain|identity|en|/here|kept|True", "a POST's 308")
+    assert_equal(out[5], "200|GET|0|||||kept|True", "a PUT's 303")
+    assert_equal(out[6], "200|PUT|6|text/plain|identity|en|/here|kept|True", "a PUT's 301")
+    assert_equal(out[7], "200|PUT|6|text/plain|identity|en|/here|kept|True", "a PUT's 302")
+    assert_equal(out[8], "200|PUT|6|text/plain|identity|en|/here|kept|True", "a PUT's 307")
 
 
 def to_its_own_origin(from_url: URL, to: URL) -> Bool:

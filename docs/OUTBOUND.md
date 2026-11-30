@@ -380,9 +380,16 @@ profile:
     server-authentication purpose;
   - a DNS SAN for a name (`localhost` included), an IP SAN for an address.
     The subject's common name is not a name: a certificate without a
-    subjectAltName is for no host (RFC 9110 4.3.4, RFC 9525). An
-    address is never matched as text against a DNS SAN. An empty host, or
-    one that begins with a dot, matches nothing;
+    DNS name in its subjectAltName is for no name, whether it has no
+    subjectAltName or one that holds only addresses, and whatever its
+    common name says (RFC 9110 4.3.4, RFC 9525). It is what Go's
+    `crypto/x509` does. An address is never matched as text against a
+    DNS SAN. An empty host, or one that begins with a dot, matches
+    nothing; nor does a host whose last label is a number and which
+    isn't an address written `a.b.c.d` (`127.1`, `192.2.1`): the
+    resolver reads it as an address, so it is not checked as a name. A
+    URL can't have such a host; a PostgreSQL, Redis or upstream host is
+    the configuration's;
   - SNI is sent for names only;
   - there is no way to turn the check off.
 - **The roots:** `ClientTlsConfig(ca_file)` replaces the defaults with a
@@ -410,7 +417,15 @@ profile:
   server's Finished, even inside a fragmented handshake message (RFC 8446
   5). One goes out before our Finished (compatibility mode, D.4).
 - **After the handshake:** KeyUpdate both ways (ours before 2^24
-  records). Session tickets are checked for form and dropped, 32 at most.
+  records). A server's request for new keys is answered before the next
+  application data, behind whatever is being written at the time (a
+  WebSocket's other task may be in the middle of a message). One answer
+  waits at a time: a server that asks again before it has read the answer
+  is answered by that one, since what follows it is under a key newer
+  than every request. KeyUpdates and empty records in a row, with no
+  application data between them, are taken up to 32 and the 33rd
+  refused, the server's own bound ([PROTOCOLS.md](PROTOCOLS.md)).
+  Session tickets are checked for form and dropped, 32 at most.
 - **Refused, so the call fails:** TLS 1.2 and older, a HelloRetryRequest,
   another group or suite, a CertificateRequest after the handshake, PSK
   and 0-RTT, any alert but close_notify.
@@ -534,7 +549,10 @@ curl http://127.0.0.1:8090/upstream
   codes a peer may choose); none FAILED, and every close OK. The same
   with the client built under ASAN. `tests/client/test_websocket.mojo`
   has it against this server's WebSockets, in the clear and over TLS,
-  with one task sending while another receives.
+  with one task sending while another receives, and against a TLS server
+  that stops reading and asks for new keys while a message is being
+  written (`tests/tls/test_rekey.mojo` has the sessions' side of that, in
+  memory).
 - **`pixi run fuzz --target response`** reads generated responses as this
   client does, whole and in pieces, and compares with h11. Each is read a
   second time as a stream, which must give the same status, body and

@@ -28,7 +28,7 @@ from std.ffi import external_call
 from mojo_http.api import Date, DateTime, Field, IntEnum, Map, OneOf, UUID, from_json, to_json
 from mojo_http.api.api import _body_bytes, _from_text, _text
 from mojo_http.api.json import detail_json, quote
-from mojo_http.api.multipart import _Spool, _close_spool, _feed, _spool_at, _spool_end
+from mojo_http.api.multipart import _Spool, _close_spool, _feed, _spool_at, _spool_end, _upload_of
 from mojo_http.regex import Regex, compile_regex
 from mojo_http.api.security import b64decode
 from mojo_http.client.client import read_response
@@ -100,12 +100,9 @@ def spooled(boundary: List[UInt8], chunk: Int, body: List[UInt8], mut problem: S
             if k > 0:
                 out += ","
             if p.file:
-                ref f = sp.files[p.start]
-                var data = f.data.copy()
-                if f.path.byte_length() > 0:
-                    var h = open(f.path, "r")
-                    data = h.read_bytes()
-                    h.close()
+                # As a route is given it: from memory, or its range of the
+                # body's temporary file.
+                var data = _upload_of(sp, p).read()
                 out += part_json(p.name, True, p.filename, p.content_type, Span(data))
             else:
                 out += part_json(p.name, False, String(), None, p.text.as_bytes())

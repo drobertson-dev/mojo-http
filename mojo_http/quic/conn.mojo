@@ -524,8 +524,8 @@ struct QuicConn(Movable):
     var handshake_done: Bool
     var handshake_done_pending: Bool
     var half_open: Bool
-    """The endpoint counts it among the connections whose handshake is neither
-    complete nor failed (`QuicServer.half_open`); the endpoint's to set and clear."""
+    """The endpoint counts it among the connections whose handshake is not
+    complete (`QuicServer.half_open`); the endpoint's to set and clear."""
     var validated: Bool
     var bytes_received: Int
     var bytes_sent: Int
@@ -622,8 +622,9 @@ struct QuicConn(Movable):
     var fill: Bool
     """`next_datagram`'s fill, for `_packet`."""
     var new_token: List[UInt8]
-    """A token for the client's next connection (token.mojo), sent in
-    NEW_TOKEN once the handshake is confirmed; empty once acknowledged."""
+    """A token for the client's next connection (token.mojo), the endpoint's to
+    make once the handshake is complete (it sets `new_token_pending` with it);
+    sent in NEW_TOKEN, and empty once acknowledged."""
     var new_token_pending: Bool
     var pmtu: Int
     """The datagram size the path is known to carry (MAX_DATAGRAM to
@@ -1245,7 +1246,6 @@ struct QuicConn(Movable):
         if quic_handshake_done(self.tls) and not self.handshake_done:
             self.handshake_done = True
             self.handshake_done_pending = True
-            self.new_token_pending = len(self.new_token) > 0
             self._pmtu_start()
             self.state = STATE_OPEN
             self.recovery.handshake_confirmed = True  # a server's is (RFC 9001 4.1.2)

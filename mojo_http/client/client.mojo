@@ -75,14 +75,15 @@ from mojo_http.tls.client import (
     tls_closed,
     tls_code,
     tls_open,
-    tls_out,
-    tls_out_len,
+    tls_out_take,
     tls_received,
     tls_reusable,
     tls_room,
     tls_room_len,
     tls_seal,
-    tls_sent,
+    tls_taken,
+    tls_taken_len,
+    tls_taken_sent,
     tls_why,
 )
 from mojo_http.tls.client import TlsIdentity
@@ -469,7 +470,10 @@ def _call_step(addr: Int) -> Int:
         return _STEP_DONE
     if c[].tls != 0:
         # The handshake's flights, then the request, as records.
-        if tls_out_len(c[].tls) > 0:
+        # The write keeps the address of what it sends while it waits, and
+        # another task may read meanwhile (a WebSocket's): the records are
+        # set aside for it, and what a read seals waits behind them.
+        if tls_out_take(c[].tls) > 0:
             return _STEP_WRITE
         if not tls_open(c[].tls):
             return _STEP_READ
@@ -478,6 +482,7 @@ def _call_step(addr: Int) -> Int:
                 c[].fail(tls_code(c[].tls), tls_why(c[].tls))
                 return _STEP_DONE
             c[].out = List[UInt8]()
+            _ = tls_out_take(c[].tls)
             return _STEP_WRITE
     elif len(c[].out) > 0:
         return _STEP_WRITE
@@ -577,13 +582,13 @@ def _call_stream(addr: Int) -> TcpStream:
 @no_inline
 def _call_out(addr: Int) -> Int:
     var c = _call(addr)
-    return tls_out(c[].tls) if c[].tls != 0 else Int(c[].out.unsafe_ptr())
+    return tls_taken(c[].tls) if c[].tls != 0 else Int(c[].out.unsafe_ptr())
 
 
 @no_inline
 def _call_out_len(addr: Int) -> Int:
     var c = _call(addr)
-    return tls_out_len(c[].tls) if c[].tls != 0 else len(c[].out)
+    return tls_taken_len(c[].tls) if c[].tls != 0 else len(c[].out)
 
 
 @no_inline
@@ -595,7 +600,7 @@ def _call_wrote(addr: Int, result: IoResult):
         else:
             c[].fail(result.err, _io_failure(result.err))
     elif c[].tls != 0:
-        tls_sent(c[].tls)
+        tls_taken_sent(c[].tls)
     else:
         c[].out = List[UInt8]()
 

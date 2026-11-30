@@ -4,7 +4,8 @@
 # 1-RTT packet before the client's Finished goes unread and unacknowledged until it comes;
 # and a client that lists v1 before v2 gets v1. And what one client's Initial packets
 # alone can ask of a connection: CRYPTO data kept only within a window, an ACK Delay
-# that adds nothing to the RTT estimate, and a closed connection gone within a bound.
+# that adds nothing to the RTT estimate (and, wrapping to a small one, takes nothing
+# off it), and a closed connection gone within a bound.
 # A copy of a packet already taken (or older than the numbers kept) is dropped unread.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -266,6 +267,28 @@ def test_the_largest_ack_delay_is_no_more_than_a_long_one() raises:
         assert_equal(c.recovery.smoothed_rtt, (7 * 10 * _MS + 20 * _MS) // 8)
         _ = peer^
         _ = config^
+
+
+def test_an_ack_delay_that_wraps_to_a_small_one_takes_nothing_off() raises:
+    # A field whose product, shifted and scaled as it came, wraps round to a small
+    # positive delay: at exponent 3, ((2^58 + 500) << 3) * 1000 is 125 * 2^64 and
+    # 4 ms over. Bounded first, it is an hour: more than the sample has over the
+    # minimum, so nothing is taken off the sample (4 ms would be, unbounded, and
+    # the estimate would be 12 ms). The guard against a negative delay doesn't see
+    # this one: only the bound in the connection does.
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var peer = List[UInt8](length=PEER_SIZE, fill=0)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, peer.copy(), 0)
+    _sent(c, QUIC_INITIAL, INITIAL_SPACE, 90)  # packets 0 and 1, at time 0
+    _sent(c, QUIC_INITIAL, INITIAL_SPACE, 90)
+    _give(c, id, 0, _ack_frame(0, 0), peer, 10 * _MS)
+    assert_equal(c.recovery.smoothed_rtt, 10 * _MS)  # the first sample, and the minimum
+    _give(c, id, 1, _ack_frame(1, (1 << 58) + 500), peer, 30 * _MS)
+    assert_equal(c.recovery.latest_rtt, 30 * _MS)
+    assert_equal(c.recovery.smoothed_rtt, (7 * 10 * _MS + 30 * _MS) // 8)  # 12.5 ms
+    _ = peer^
+    _ = config^
 
 
 def test_a_closed_connection_is_gone_within_the_cap() raises:

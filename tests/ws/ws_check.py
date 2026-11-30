@@ -377,12 +377,15 @@ def ping_pong(port):
 @check
 def a_reader_that_stops_for_a_while_is_kept(port):
     # A client that sends pings and reads nothing for a while (less than the
-    # message timeout), then reads again: the connection is kept, in
-    # cleartext and over TLS, and what it asks then is answered. Every pong
-    # it gets is a whole frame with a ping's bytes; how many of the pings
-    # are answered is the server's to choose (it answers while little is
-    # waiting to go out, and over TLS it may read no further until the
-    # client does).
+    # message timeout), then one message, then only reads: the connection
+    # is kept, in cleartext and over TLS, and the message's echo comes,
+    # which is queued behind the pongs that were waiting, though the client
+    # sends nothing more to bring it. (Where the server reads on while its
+    # socket is full, the echo and those pongs once stayed in it until the
+    # client's next message.) One ping after that gets one pong: nothing
+    # older was still held back. Every pong is a whole frame with its
+    # ping's bytes; how many of the first pings are answered is the
+    # server's to choose (it answers while little is waiting to go out).
     ws = Ws(port)
     ping = Ws.encode(9, b"p" * 100) * 200
     ws.s.setblocking(False)
@@ -390,24 +393,41 @@ def a_reader_that_stops_for_a_while_is_kept(port):
     until = time.time() + 0.4
     out = b""
     sent = 0
+    held = False  # the last write is to be made again with the same bytes (TLS)
     while time.time() < until:
         if not out:
             out = ping
         try:
             n = ws.s.send(out)
         except waits:
+            held = True
             time.sleep(0.01)
             continue
+        held = False
         out = out[n:]
         sent += n
     assert sent > 1 << 20, "only %d bytes of pings went" % sent
-    # Reading again, and writing the frame under way and a message after it.
+    # The frame under way, to its end, and the message: without reading, if
+    # the server takes them (over TLS it may read no further until the
+    # client does: then they go while the client reads, below).
+    if not held:
+        out = out[: len(out) % len(Ws.encode(9, b"p" * 100))]
     out += Ws.encode(1, b"still here")
+    try:
+        while out:
+            n = ws.s.send(out)
+            out = out[n:]
+    except waits:
+        pass
+    if not out:
+        time.sleep(0.5)  # the server has the message, and waits, before its socket has room
     data = bytearray(ws.buf)
     pongs = 0
     echoed = False
+    asked = False
+    answered = 0
     until = time.time() + 10
-    while not echoed and time.time() < until:
+    while answered == 0 and time.time() < until:
         idle = True
         if out:
             try:
@@ -436,17 +456,27 @@ def a_reader_that_stops_for_a_while_is_kept(port):
                 break
             op, payload = data[0] & 0x0F, bytes(data[h : h + n])
             del data[: h + n]
-            if op == 10:
+            if op == 10 and not echoed:
                 assert payload == b"p" * 100, "a pong of %d bytes" % len(payload)
                 pongs += 1
-            else:
+            elif not echoed:
                 assert (op, payload) == (1, b"still here"), (op, payload[:20])
                 echoed = True
+            else:
+                # After the echo: the pong of the one ping, and nothing else.
+                assert asked and (op, payload) == (10, b"one more"), "after the echo: opcode %d, %d bytes (%r)" % (op, len(payload), payload[:8])
+                answered += 1
+        if echoed and not asked:
+            assert not out
+            out = Ws.encode(9, b"one more")
+            asked = True
         if idle:
             time.sleep(0.005)
-    assert echoed, "no answer after the client read again (%d pongs; %d bytes still to send, %d read and not yet a frame: %s)" % (
+    assert echoed, "no answer while the client only read (%d pongs; %d bytes still to send, %d read and not yet a frame: %s)" % (
         pongs, len(out), len(data), bytes(data[:8]).hex())
+    assert answered == 1, "no pong for the one ping after the echo"
     assert pongs > 0
+    assert not data, "%d bytes of a frame cut short" % len(data)
     ws.s.setblocking(True)
     ws.s.settimeout(5.0)
     ws.buf = bytes(data)

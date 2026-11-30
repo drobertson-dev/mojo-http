@@ -49,6 +49,7 @@ if [ -n "$FILES" ]; then
 fi
 failed=0
 total=0
+skipped=0
 for f in $FILES; do
     total=$((total + 1))
     name=$(echo "$f" | tr '/' '_' | sed 's/\.mojo$//')
@@ -62,6 +63,7 @@ for f in $FILES; do
     # launching /usr/bin/perl itself.
     if perl -e 'alarm shift; for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' 300 "$RUN_ENV" "$OUT/$name" >"$OUT/$name.log" 2>&1; then
         grep -h "Summary" "$OUT/$name.log" | sed "s|^|$f: |"
+        skipped=$((skipped + $(sed -n 's/.*Summary.* \([0-9][0-9]*\) skipped.*/\1/p' "$OUT/$name.log" | tail -1 | grep . || echo 0)))
     else
         echo "FAILED: $f"
         grep -E "FAIL|Error|error|Assertion" "$OUT/$name.log" | head -10
@@ -69,5 +71,7 @@ for f in $FILES; do
         failed=$((failed + 1))
     fi
 done
-echo "== $((total - failed))/$total test files passed"
+# A skipped test did not run here (no io_uring buffer ring on this kernel,
+# say): it is counted where it is seen, not among the passes.
+echo "== $((total - failed))/$total test files passed$([ $skipped -gt 0 ] && echo ", $skipped test(s) skipped")"
 [ $failed -eq 0 ]

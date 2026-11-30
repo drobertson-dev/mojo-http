@@ -116,6 +116,19 @@ yet.
   connection's task is created on its worker and never leaves it. The I/O
   driver uses edge-triggered kqueue (macOS) or epoll (Linux) behind one
   `Poller`, with an eventfd or user event for cross-thread wakes.
+- **Who waits on a socket.** A source (`runtime/io.mojo`) has three places
+  for a waiting task, each one task's at a time: the reading side waiting
+  for input, the sending side waiting for room, and the reading side
+  waiting for room. The third is there because one task may read a
+  connection while another sends on it (a WebSocket's handler and a second
+  task that sends; the reverse proxy's two directions; every WebSocket of
+  the ASGI bridge), and a read can need room: over TLS it writes a record
+  left unsent before it reads on, and a WebSocket's receive writes what was
+  queued behind it. Input wakes the first, room the other two, a hang-up or
+  an error all three, and closing the source hands all three back. A wait
+  writes its place when it begins and nothing reads a place to learn whose
+  it is: a token left by a wait that ended otherwise (its deadline, a
+  cancel) is no longer any task's wait, and waking it does nothing.
 - **io_uring for connections (Linux).** A server's accepted connections
   read and write through their worker's ring (`platform/uring.mojo`,
   written by hand: no liburing), handed to the kernel in one
@@ -294,7 +307,7 @@ the entries in it.
 | Applications, router | `mojo_http/http/app.mojo`, `router.mojo` |
 | Static files, access log, proxy headers | `mojo_http/http/static.mojo`, `access_log.mojo`, `proxy.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |
-| HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo` |
+| HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo`, `stall.mojo` |
 | The ASGI bridge | `mojo_http/asgi/bridge.mojo` (records, the worker endpoint, the host), `bridge_py.mojo` (the Python side), `mojo_http/runtime/notice.mojo` (wakes from other threads) |
 | The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `cleanup.mojo` (dependencies with cleanup), `multipart.mojo` (forms and uploads), `json.mojo`, `schema.mojo` and `openapi.mojo` (OpenAPI) |
 | TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |

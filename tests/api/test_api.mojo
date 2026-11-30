@@ -468,12 +468,20 @@ def _lists_steps(body: StringSpan, errors: Int) raises -> Int:
     a Lists (`JsonReader.steps`); it must leave `errors`."""
     var slot = unsafe_alloc[Lists](1)
     var r = JsonReader(body)
+    r.room = 1 << 60  # every error held: this is about what forgetting them costs
     decode[Lists](r, Int(slot))
     r.finish()
     _ = slot.unsafe_take_pointee()
-    slot.unsafe_free()
     assert_false(r.fatal)
     assert_equal(len(r.errors), errors)
+    # With the room an answer has, the cost is within the same bound.
+    var usual = JsonReader(body)
+    decode[Lists](usual, Int(slot))
+    usual.finish()
+    _ = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    assert_true(usual.steps <= 4 * body.byte_length(), String(usual.steps))
+    assert_equal(len(usual.errors) > 0, errors > 0)
     return r.steps
 
 
@@ -586,6 +594,281 @@ def test_a_422_holds_the_errors_that_fit() raises:
     for _ in range(100):
         few.append(item)
     assert_equal(detail_json(few).byte_length(), 100 * (item.byte_length() + 1) + 12)
+
+
+@fieldwise_init
+struct Wide(Copyable):
+    var a: Int
+    var b: Int
+    var c: Int
+    var d: Int
+    var e: Int
+    var f: Int
+    var g: Int
+    var h: Int
+    var i: Int
+    var j: Int
+    var k: Int
+    var l: Int
+    var m: Int
+    var n: Int
+    var o: Int
+    var p: Int
+
+
+@fieldwise_init
+struct Rows(Copyable):
+    var rows: List[Wide]
+    var named: Map[Wide]
+
+
+def _held[T: Movable & Deinitable](body: StringSpan, room: Int) -> Tuple[Int, Int, String]:
+    """Decoding `body` as a T: the most errors held at once, how many are
+    left, and the 422."""
+    var slot = unsafe_alloc[T](1)
+    var r = JsonReader(body)
+    if room > 0:
+        r.room = room
+    decode[T](r, Int(slot))
+    r.finish()
+    _ = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    return (r.most, len(r.errors), r.detail())
+
+
+def _empty_rows(n: Int) -> String:
+    """`{"rows":[{},{},...]}`: three bytes an item, sixteen errors each."""
+    var out = String('{"rows":[{}')
+    for _ in range(n - 1):
+        out += ",{}"
+    out += '],"named":{}}'
+    return out^
+
+
+def _empty_named(n: Int) -> String:
+    var out = String('{"rows":[],"named":{"k0":{}')
+    for k in range(1, n):
+        out += String(',"k', k, '":{}')
+    out += "}}"
+    return out^
+
+
+def test_the_errors_held_while_decoding_dont_follow_the_body() raises:
+    # An item `{}` of a model with sixteen required fields is sixteen
+    # errors for three bytes, and every one was held until the answer was
+    # cut to its 256 KiB: 320,000 errors for a body of 60 kB. What is held
+    # now is what an answer has room for, the same for a body ten times
+    # the size; the answers are the ones every error held gives.
+    var small = _held[Rows](_empty_rows(2_000), 0)
+    var large = _held[Rows](_empty_rows(20_000), 0)
+    var all = _held[Rows](_empty_rows(20_000), 1 << 60)
+    assert_equal(all[0], 320_000)  # every error held: what it was
+    assert_equal(all[1], 320_000)
+    assert_true(large[0] < 4_000, String("errors held at the most: ", large[0]))
+    assert_equal(large[0], small[0])
+    assert_equal(large[1], small[1])
+    assert_true(large[2] == all[2], "the answer is the one every error gives")
+    assert_true(large[2].byte_length() > MAX_DETAIL - 200 and large[2].byte_length() <= MAX_DETAIL, String(large[2].byte_length()))
+    # A Map's values the same.
+    small = _held[Rows](_empty_named(2_000), 0)
+    large = _held[Rows](_empty_named(20_000), 0)
+    all = _held[Rows](_empty_named(20_000), 1 << 60)
+    assert_equal(all[0], 320_000)
+    assert_true(large[0] < 4_000, String("errors held at the most: ", large[0]))
+    assert_equal(large[0], small[0])
+    assert_true(large[2] == all[2], "the answer is the one every error gives")
+    # A key repeated under another's errors for as long as the body lasts
+    # leaves no emptied places behind.
+    var again = String('{"tags":[[]],"notes":[[]]')
+    for _ in range(30_000):
+        again += ',"tags":[[]],"notes":[[]]'
+    again += "}"
+    var kept = _held[Lists](again, 0)
+    assert_true(kept[0] < 4_000, String(kept[0]))
+    assert_equal(kept[1], 2)
+    # Within what an answer has room for nothing is let go.
+    var few = _held[Rows](_empty_rows(100), 0)
+    assert_equal(few[0], 1600)
+    assert_equal(few[1], 1600)
+    # The items read after that are counted, not kept: a list past its
+    # `max_length` still says how long it is.
+    var long = String('{"codes":[[]')
+    for _ in range(9_999):
+        long += ",[]"
+    long += "]}"
+    var capped = _held[Capped](long, 0)
+    assert_equal(capped[2], String('{"detail":[{"type":"too_long","loc":["codes"],"msg":"List should have at most 5000 items after validation, not 10000","ctx":{"field_type":"List","max_length":5000,"actual_length":10000}}]}'))
+    assert_true(capped[0] < 4_000, String(capped[0]))
+
+
+@fieldwise_init
+struct Capped(Copyable):
+    var codes: Field[List[Int], max_length=5000]
+
+
+@fieldwise_init
+struct Leaf(Copyable):
+    var a: Int
+    var b: List[Int]
+    var c: Map[Int]
+
+
+@fieldwise_init
+struct Tree(Copyable):
+    var x: List[Leaf]
+    var y: Map[List[Int]]
+    var z: Leaf
+    var w: Int
+
+
+struct Dice(Movable):
+    var state: Int
+
+    def __init__(out self, seed: Int):
+        self.state = seed
+
+    def roll(mut self, n: Int) -> Int:
+        self.state = (self.state * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+        return (self.state >> 33) % n
+
+
+def _an_int(mut d: Dice) -> String:
+    var k = d.roll(6)
+    if k < 3:
+        return String(d.roll(100))
+    if k == 3:
+        return "[]"
+    if k == 4:
+        return String('"', "s" * d.roll(40), '"')
+    return "{}"
+
+
+def _ints(mut d: Dice, most: Int) -> String:
+    if d.roll(12) == 0:
+        return "7"  # not a list
+    var out = String("[")
+    for k in range(d.roll(most)):
+        out += String("," if k > 0 else "", _an_int(d))
+    out += "]"
+    return out^
+
+
+def _int_map(mut d: Dice, most: Int, repeats: Bool) -> String:
+    if d.roll(12) == 0:
+        return "[]"  # not an object
+    var out = String("{")
+    var n = d.roll(most)
+    for k in range(n):
+        var key = d.roll(n) if repeats and d.roll(4) == 0 else k
+        out += String("," if k > 0 else "", '"k', key, '":', _an_int(d))
+    out += "}"
+    return out^
+
+
+def _a_leaf(mut d: Dice, most: Int, repeats: Bool) -> String:
+    if d.roll(15) == 0:
+        return "3"
+    var out = String("{")
+    var n = d.roll(6)
+    for k in range(n):
+        var which = d.roll(4)
+        out += "," if k > 0 else ""
+        if which == 0:
+            out += String('"a":', _an_int(d))
+        elif which == 1:
+            out += String('"b":', _ints(d, most))
+        elif which == 2:
+            out += String('"c":', _int_map(d, most, repeats))
+        else:
+            out += '"other":1'
+    out += "}"
+    return out^
+
+
+def _a_tree(mut d: Dice, most: Int, repeats: Bool) -> String:
+    """A body for a Tree: its members in any order, some missing, some
+    twice; values of the right shape with bad leaves, or of the wrong one.
+    `repeats`: a Map's keys may come again too."""
+    var out = String("{")
+    var n = 1 + d.roll(7)
+    for k in range(n):
+        var which = d.roll(4)
+        out += "," if k > 0 else ""
+        if which == 0:
+            out += '"x":['
+            for j in range(d.roll(most)):
+                out += String("," if j > 0 else "", _a_leaf(d, most, repeats))
+            out += "]"
+        elif which == 1:
+            out += '"y":{'
+            var m = d.roll(most)
+            for j in range(m):
+                var key = d.roll(m) if repeats and d.roll(4) == 0 else j
+                out += String("," if j > 0 else "", '"q', key, '":', _ints(d, most))
+            out += "}"
+        elif which == 2:
+            out += String('"z":', _a_leaf(d, most, repeats))
+        else:
+            out += String('"w":', _an_int(d))
+    out += "}"
+    return out^
+
+
+def _answers(body: StringSpan, room: Int) -> Tuple[String, String, Int]:
+    """The 422 for `body` as a Tree when an answer has `room` bytes: with
+    the errors that fit held, and with every error held; and the most
+    errors the first held."""
+    var slot = unsafe_alloc[Tree](1)
+    var r = JsonReader(body)
+    r.room = room
+    decode[Tree](r, Int(slot))
+    r.finish()
+    _ = slot.unsafe_take_pointee()
+    var all = JsonReader(body)
+    all.room = 1 << 60
+    decode[Tree](all, Int(slot))
+    all.finish()
+    _ = slot.unsafe_take_pointee()
+    slot.unsafe_free()
+    if r.fatal or all.fatal:
+        return (String("fatal" if r.fatal else ""), String("fatal" if all.fatal else ""), 0)
+    return (detail_json(r.errors, room), detail_json(all.errors, room), r.most)
+
+
+def test_holding_the_errors_that_fit_gives_the_same_answer() raises:
+    # Three thousand bodies of lists, Maps and models inside one another,
+    # members in any order and repeated, with answers either side of what
+    # has room (2000 bytes here, so that small bodies are past it): the
+    # 422 is the same, byte for byte, as when every error is held.
+    var d = Dice(20261129)
+    var past = 0
+    var within = 0
+    var most = 0
+    for n in range(3000):
+        var body = _a_tree(d, 3 + n % 14, False)
+        var got = _answers(body, 2000)
+        assert_true(got[0] == got[1], String("body ", n, ": ", body, "\n held: ", got[0], "\n all:  ", got[1]))
+        if got[1].byte_length() > 1800:
+            past += 1
+        elif got[1].byte_length() > 13:
+            within += 1
+        most = max(most, got[2])
+    assert_true(past > 300 and within > 300, String(past, " past, ", within, " within"))
+    assert_true(most < 600, String(most))
+    # A Map's key that comes again after the Map's errors have passed what
+    # has room is not looked at: such a body may be answered with errors
+    # its later values withdrew, never with fewer than it has when it has
+    # any, and a body within the room is answered as ever.
+    var differ = 0
+    for n in range(3000):
+        var body = _a_tree(d, 3 + n % 14, True)
+        var got = _answers(body, 2000)
+        if got[0] != got[1]:
+            differ += 1
+            assert_true(got[1].byte_length() > 1800 or got[0].byte_length() > 1800, String("body ", n, ": ", body, "\n held: ", got[0], "\n all:  ", got[1]))
+        if got[1].byte_length() > 13:
+            assert_true(got[0].byte_length() > 13, String("body ", n, " has errors and was answered with none: ", body))
+    assert_true(differ < 300, String(differ, " of 3000 differ"))
 
 
 def test_a_long_key_is_cut_in_a_location() raises:

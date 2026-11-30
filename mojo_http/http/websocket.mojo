@@ -60,7 +60,10 @@ An async handler turns its request into a WebSocket. Any async route can
   none went out (1000 after a return of 0, 1011 otherwise), waits up to two
   seconds for the peer's, and closes the connection.
 - **One reader and one sender** at a time (else ERR_BUSY): a second task
-  may send while another receives.
+  may send while another receives. Each waits in a place of its own on the
+  connection's source, also when both wait for room (over TLS a receive may
+  have a record to write first): room wakes both, and the client's going
+  away wakes both.
 - **For code that decides first** (the ASGI bridge): `check()` gives
   `accept`'s verdict on the handshake without sending anything, and
   `offered()` the subprotocols offered. Once `receive` has reported the
@@ -711,6 +714,10 @@ struct _Ws(Movable):
     """The connection itself failed (reset, EOF, a send error or timeout)."""
     var flush_queued: Bool
     """A `before_poll` flush is pending for what `stream_out` holds."""
+    var out_peak: Int
+    """The most `stream_out` has held with a frame just queued (every
+    frame goes through `_frame` or `_queue_close`): what a test of the
+    bound on unread pongs reads."""
     var ended: Bool
     """`receive` reported the end; later calls return ERR_CLOSED."""
     var send_deadline: Int
@@ -759,6 +766,7 @@ struct _Ws(Movable):
         self.failed = 0
         self.broken = False
         self.flush_queued = False
+        self.out_peak = 0
         self.ended = False
         self.send_deadline = 0
         self.close_deadline = 0
@@ -813,6 +821,7 @@ def _frame(c: ConnPtr, op: Int, data: Int, n: Int, compressed: Bool = False):
             o[].append_byte(UInt8((n >> (56 - 8 * i)) & 0xFF))
     if n > 0:
         o[].append(data, n)
+    _ws(c)[].out_peak = max(_ws(c)[].out_peak, o[].readable())
 
 
 def _frame_deflated(c: ConnPtr, w: _WsPtr, op: Int, data: Int, n: Int) -> Int:
@@ -837,6 +846,7 @@ def _queue_close(c: ConnPtr, w: _WsPtr, code: Int, reason: Int, n: Int):
     o[].append_byte(UInt8(code & 0xFF))
     if n > 0:
         o[].append(reason, n)
+    w[].out_peak = max(w[].out_peak, o[].readable())
     w[].close_sent = True
 
 
@@ -878,15 +888,18 @@ def _deferred_flush(h: Int, g: Int):
 
 def _wake_for_room(c: ConnPtr):
     """The task waiting to read (if any) is woken when the socket has room
-    too: it then writes what's queued first. Called only while no send is
-    under way, so a writer the source still has is this task's own, from an
-    earlier wait that input ended: it is replaced. (Left in place, it took
-    the next sign of room for a wait that was over, and what was queued
-    stayed queued until the peer sent something more: a client that
-    stopped reading for a moment while it was sending never got the rest.)"""
+    too: it then writes what's queued first. (Without this, what was queued
+    stayed queued until the peer sent something more: a client that stopped
+    reading for a moment while it was sending never got the rest.) It is
+    registered as the reading side waiting for room, its own place on the
+    source: the sender's place may hold another task's wait (a second
+    sender, a proxy's other direction), and so does the reader's own once
+    it waits for room over TLS. Only a wait still on is registered: the
+    reader's place may hold one that ended at its deadline."""
     var s = src_at(c[].src)
-    if s[].r_rec != 0:
-        s[].set_writer(WaitToken(s[].r_rec, s[].r_gen, s[].r_seq))
+    var t = s[].reader_waits()
+    if t.rec != 0:
+        s[].set_reader_room(t)
 
 
 def _try_flush(c: ConnPtr, w: _WsPtr):
@@ -1546,9 +1559,9 @@ def ws_drain(c: ConnPtr):
     """The server drains: wake a receive waiting for frames, which then
     closes with 1001. (A handler busy elsewhere notices at its next send or
     receive, or is cancelled at the grace deadline.)"""
-    var src = src_at(c[].src)
-    if src[].r_rec != 0:
-        _ = exec_at(_ctx(c[].ctx)[].executor)[].wake(WaitToken(src[].r_rec, src[].r_gen, src[].r_seq), WAKE_NOTIFY)
+    var t = src_at(c[].src)[].reader_waits()  # for frames, or for room to write first
+    if t.rec != 0:
+        _ = exec_at(_ctx(c[].ctx)[].executor)[].wake(t, WAKE_NOTIFY)
 
 
 # --------------------------------------------------------------------------

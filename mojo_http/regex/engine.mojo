@@ -2069,7 +2069,8 @@ struct Regex(Copyable, Movable):
         var held = 0
         var built = 0
         var walked = 0
-        return self._dfa(cps, held, built, walked)
+        var tries = 0
+        return self._dfa(cps, held, built, walked, tries)
 
     def search_with(self, text: StringSpan, dfa: Bool) -> Bool:
         """`search` on one engine, whatever the input's length (for
@@ -2080,7 +2081,8 @@ struct Regex(Copyable, Movable):
         var held = 0
         var built = 0
         var walked = 0
-        return self._dfa(cps, held, built, walked) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
+        var tries = 0
+        return self._dfa(cps, held, built, walked, tries) if dfa else self._nfa(cps, 0, List[Int](), _B_EDGE)
 
     def _bits(self, c: Int) -> Int:
         """What the looks need to know of a character."""
@@ -2164,11 +2166,13 @@ struct Regex(Copyable, Movable):
             pos += 1
         return 0
 
-    def _dfa(self, cps: List[Int], mut most: Int, mut built: Int, mut walked: Int) -> Bool:
+    def _dfa(self, cps: List[Int], mut most: Int, mut built: Int, mut walked: Int, mut tries: Int) -> Bool:
         """The lazy DFA over `cps`. `most` is left at the most NFA states
         its cache held at once, `built` at the transitions it had to
-        compute, and `walked` at the steps NFA threads took (for the tests:
-        what a search keeps, what it reuses, and what it did the slow way).
+        compute, `walked` at the steps NFA threads took, and `tries` at
+        the times the DFA was started (for the tests: what a search keeps,
+        what it reuses, what it did the slow way, and how often it changed
+        over).
 
         A cache that keeps filling is given up for the NFA, but not for the
         rest of the text: after a stretch of the NFA's work the DFA is
@@ -2176,14 +2180,23 @@ struct Regex(Copyable, Movable):
         doubles each time it fails. A pattern whose states grow for a while
         and then settle (`x{1,2000}` in an unanchored search: one more copy
         alive at each character, then all of them at every character)
-        fills the cache while they grow and needs one state afterwards. The
-        tries cost no more than the stretches between them, so a search
-        that never settles costs what the NFA alone does, twice at most."""
+        fills the cache while they grow and needs one state afterwards.
+
+        A try takes the search one character on for each transition it
+        builds, from the closure the NFA would have taken there, with a
+        sort and a cache key besides; and the tries are few (the
+        logarithm of the work). So a search that never settles costs a
+        constant times what the NFA alone does, whatever the text. In
+        steps counted, the constant was 5 at most, on texts of a few
+        hundred characters that end inside the first try (the lazy DFA as
+        it was before there were stretches), and 1.0 to 1.4 on texts of
+        60,000 characters and more."""
         var at = 0
         var seeds = List[Int]()
         var prev = _B_EDGE
         var stretch = (_DFA_CLEARS + 1) * _DFA_HELD
         while True:
+            tries += 1
             var r = self._dfa_try(cps, at, seeds, prev, most, built)
             if r >= 0:
                 return r == 1

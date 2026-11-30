@@ -773,6 +773,75 @@ def _named(before: StringSpan, byte: Int) -> String:
     return String(unsafe_from_utf8=Span(b))
 
 
+def _odd_root(first: Int) -> String:
+    """A directory beside the usual root whose name begins with `first`."""
+    var b = List[UInt8]("/tmp/mojo-http-static-test/".as_bytes())
+    b.append(UInt8(first))
+    b.extend("root".as_bytes())
+    return String(unsafe_from_utf8=Span(b))
+
+
+def _remove_tree(root: String, inner: String):
+    """The two files and two directories of an odd root, whichever are there."""
+    for path in [inner + "/b.txt", root + "/a.txt"]:
+        try:
+            remove(path)
+        except:
+            pass
+    for path in [inner, root]:
+        try:
+            rmdir(path)
+        except:
+            pass
+
+
+def test_a_root_whose_path_isnt_utf8() raises:
+    # A directory's name is bytes too, the root's own and those above it:
+    # the cache watches each directory on a file's path, and names the
+    # entry it goes through in those above the root. (That name was a byte
+    # slice of the path as text: under a directory whose name begins with
+    # a byte no character begins with, the first request for any file
+    # ended the server, and this program with it.)
+    setup()
+    var answers = 0
+    for first in [0x80, 0xBF, 0xE2]:
+        var root = _odd_root(first)
+        var inner = String(root, "/", _named("in", 0xA0))
+        # Made under plain names and renamed: `open` and `makedirs` take a
+        # path apart as text.
+        var plain = String("/tmp/mojo-http-static-test/plain-root")
+        _remove_tree(root, inner)  # (what a run that ended here left)
+        _remove_tree(plain, plain + "/in")
+        _remove_tree(plain, plain + "/" + _named("in", 0xA0))
+        makedirs(plain + "/in")
+        write_file(plain + "/a.txt", "under an odd name")
+        write_file(plain + "/in/b.txt", "and deeper")
+        rename(plain + "/in", plain + "/" + _named("in", 0xA0))
+        rename(plain, root)
+        var r = Router()
+        r.get("/api", api)
+        var server = HttpServer.start(Static(r^, inner, prefix="/in/"), "127.0.0.1", 0, workers=1)
+        var q = Router()
+        q.get("/api", api)
+        var outer = HttpServer.start(Static(q^, root), "127.0.0.1", 0, workers=1)
+        var a = get(outer.port(), req("GET", "/a.txt"))
+        var again = get(outer.port(), req("GET", "/a.txt"))
+        var b = get(server.port(), req("GET", "/in/b.txt"))
+        server.stop()
+        _ = server.join()
+        outer.stop()
+        _ = outer.join()
+        _remove_tree(root, inner)
+        assert_true(a.head.startswith("HTTP/1.1 200 OK"), a.head)
+        assert_equal(a.text(), "under an odd name")
+        assert_equal(again.text(), "under an odd name")
+        assert_true(b.head.startswith("HTTP/1.1 200 OK"), b.head)
+        assert_equal(b.text(), "and deeper")
+        answers += 3
+    teardown()
+    assert_equal(answers, 9)
+
+
 def test_a_file_whose_name_isnt_utf8() raises:
     # A file's name is bytes. One whose extension begins with a byte that
     # no character begins with, and one that ends part way through a

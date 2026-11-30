@@ -145,7 +145,9 @@ struct Ipv6(TrivialRegisterPassable):
 
 def parse_ipv6(text: StringSpan, mut out: Ipv6) -> Bool:
     """An IPv6 address's text (RFC 4291 2.2: hex groups, one "::", an IPv4
-    tail) into `out`; False if malformed. No zone ("%eth0")."""
+    tail) into `out`; False if malformed. No zone ("%eth0"). The text is
+    read as bytes and never cut as text: whatever bytes it holds, this
+    returns."""
     var b = text.as_bytes()
     var n = len(b)
     if n < 2 or n > 45:
@@ -168,7 +170,7 @@ def parse_ipv6(text: StringSpan, mut out: Ipv6) -> Bool:
         if dots:
             if j != n:
                 return False
-            var v4 = parse_ipv4(text[byte=i:n])
+            var v4 = _dotted_quad(b, i, n)
             if v4 < 0:
                 return False
             groups.append(v4 >> 16)
@@ -321,23 +323,31 @@ def sys_chmod(path: StringSpan, mode: Int) -> c_int:
 
 def parse_ipv4(text: StringSpan) -> Int:
     """Dotted-quad to host-order address; -1 if malformed. `localhost` is
-    accepted as 127.0.0.1."""
+    accepted as 127.0.0.1. Read as bytes, like `parse_ipv6`."""
     if text == "localhost":
         return 0x7F000001
+    var b = text.as_bytes()
+    return _dotted_quad(b, 0, len(b))
+
+
+def _dotted_quad(b: Span[UInt8, _], start: Int, end: Int) -> Int:
+    """The host-order address of the dotted quad in `b[start:end]`, or -1:
+    four decimal numbers of one to three digits, none over 255."""
     var parts = 0
     var octet = 0
     var digits = 0
     var result = 0
-    for b in text.as_bytes():
-        if b == UInt8(ord(".")):
+    for i in range(start, end):
+        var c = b[i]
+        if c == UInt8(ord(".")):
             if digits == 0 or octet > 255:
                 return -1
             result = (result << 8) | octet
             parts += 1
             octet = 0
             digits = 0
-        elif b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-            octet = octet * 10 + Int(b - UInt8(ord("0")))
+        elif c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
+            octet = octet * 10 + Int(c - UInt8(ord("0")))
             digits += 1
             if digits > 3:
                 return -1
@@ -346,6 +356,25 @@ def parse_ipv4(text: StringSpan) -> Int:
     if digits == 0 or octet > 255 or parts != 3:
         return -1
     return (result << 8) | octet
+
+
+def ends_in_number(host: StringSpan) -> Bool:
+    """Whether the host's last label is a number as `inet_aton` reads one:
+    digits only, or `0x` and hexadecimal digits, in either case (the URL
+    Standard's "ends in a number": such a host is an IPv4 address or
+    nothing, never a name, to a URL and to a certificate alike)."""
+    var b = host.as_bytes()
+    var start = len(b)
+    while start > 0 and b[start - 1] != 0x2E:
+        start -= 1
+    if start == len(b):
+        return False
+    var hex = len(b) - start >= 2 and b[start] == 0x30 and (b[start + 1] | 0x20) == 0x78
+    for i in range(start + 2 if hex else start, len(b)):
+        var c = b[i]
+        if not ((c >= 0x30 and c <= 0x39) or (hex and (c | 0x20) >= 0x61 and (c | 0x20) <= 0x66)):
+            return False
+    return True
 
 
 def format_ipv4(addr: UInt32) -> String:

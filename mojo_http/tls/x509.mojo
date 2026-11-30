@@ -22,7 +22,7 @@ from std.os.path import exists
 from std.sys.info import CompilationTarget
 
 from .crypto import PublicKey, digest_once, sha256
-from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
+from mojo_http.platform.socket import Ipv6, ends_in_number, parse_ipv4, parse_ipv6
 
 from .identity import ClientCertificate
 
@@ -235,9 +235,10 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
     TrustStore's `store`, for `host`, or for the IP address `ip` (4 or 16
     bytes; empty for a DNS name), or for any name (`check_name` False). A
     name is matched against the certificate's subjectAltName only; an
-    empty one, or one that begins with a dot, matches nothing; and a
-    `host` that is an IP literal is checked as that address whether or not
-    `ip` was given. The
+    empty one, one that begins with a dot, or one whose last label is a
+    number (`ends_in_number`: an address to the resolver, written some
+    other way than `a.b.c.d`) matches nothing; and a `host` that is an IP
+    literal is checked as that address whether or not `ip` was given. The
     leaf's public key (an `EVP_PKEY` to give to `PublicKey(owned_pkey=)`)
     and "", or 0 and why not."""
     if len(chain) == 0:
@@ -269,11 +270,15 @@ def verify_chain(store: Int, chain: List[List[UInt8]], host: String, ip: List[UI
                 pass
             elif len(address) > 0:
                 named = external_call["X509_VERIFY_PARAM_set1_ip", c_int](param, address.unsafe_ptr(), len(address))
-            elif host.byte_length() == 0 or host.startswith("."):
+            elif host.byte_length() == 0 or host.startswith(".") or ends_in_number(host):
                 # No name is no name to check it against: AWS-LC takes an
                 # empty one as "check none" and says it's set. And a name
                 # with nothing before its first dot is no host: a wildcard
-                # would be matched by the label that isn't there.
+                # would be matched by the label that isn't there. Nor is a
+                # host whose last label is a number, which is an address
+                # to the resolver however it is written (`127.1`,
+                # `192.2.1`): it is not matched as text against a name
+                # (`*.2.1`), and it is no address a certificate can hold.
                 named = 0
             else:
                 # A certificate's names are its subjectAltName's (RFC 9110

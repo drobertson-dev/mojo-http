@@ -60,7 +60,7 @@ most 2000 bytes, anything else 30000 (its length's four bytes counted);
 once AuthenticationOk has come, a notice or an error may be what a
 message may be after. After, `max_result` and 1 MiB. One that announces more is refused when
 its length is read (ERR_PG_PROTOCOL), as is a transaction answered with
-more results than it has statements.
+more results than it has statements, or with fewer and no error.
 
 TLS as libpq's `sslmode` says: `prefer` asks for it (SSLRequest) and goes
 on in plain text if the server says no; `require` insists, unverified (or
@@ -1708,6 +1708,11 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
                     return False
         return True
     if t == MSG_READY:
+        if q[].batch_n > 0 and q[].code == 0 and len(q[].batch) != q[].batch_n:
+            # Every statement of a transaction ends in a result or the
+            # transaction in an error: the application reads one each.
+            _die(addr, ERR_PG_PROTOCOL, "fewer results from the database than the transaction has statements")
+            return False
         c[].txn = get_u8(p) if n >= 1 else 73
         _ = c[].queue.pop(0)
         c[].sent -= 1

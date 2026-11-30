@@ -8,7 +8,7 @@ from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import connect
-from mojo_http.platform.socket import Ipv6, format_ipv6, parse_ipv6
+from mojo_http.platform.socket import Ipv6, format_ipv6, parse_ipv4, parse_ipv6
 from mojo_http.runtime import Runtime, now_ns
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
@@ -40,6 +40,40 @@ def test_ipv6_text() raises:
     assert_equal(a.mapped_ipv4(), 0x0A010203)
     assert_true(parse_ipv6("::1", a))
     assert_equal(a.mapped_ipv4(), -1)
+
+
+def test_address_text_of_any_bytes() raises:
+    """`parse_ipv6` and `parse_ipv4` read bytes: text that isn't UTF-8, with
+    any byte first in a group or an IPv4 tail, is no address, and is
+    answered."""
+    var taken = 0
+    var calls = 0
+    for x in range(256):
+        for shape in range(4):
+            var b = List[UInt8]()
+            if shape == 0:
+                b.append(UInt8(x))
+                b.append(46)
+            elif shape == 1:
+                b.extend("::".as_bytes())
+                b.append(UInt8(x))
+                b.extend(".1".as_bytes())
+            elif shape == 2:
+                b.extend("::ffff:1.2.3.".as_bytes())
+                b.append(UInt8(x))
+            else:
+                b.extend("1.2.3.".as_bytes())
+                b.append(UInt8(x))
+            var text = StringSlice(unsafe_from_utf8=Span(b))
+            var a = Ipv6(0, 0)
+            calls += 1
+            if shape == 3:
+                if parse_ipv4(text) >= 0:
+                    taken += 1
+            elif parse_ipv6(text, a):
+                taken += 1
+    assert_equal(calls, 1024)
+    assert_equal(taken, 20)  # a digit ends "::ffff:1.2.3." and "1.2.3."; nothing else is an address
 
 
 def v6(s: StringSpan) raises -> Ipv6:

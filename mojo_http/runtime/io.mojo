@@ -11,6 +11,20 @@ Readiness protocol (edge-triggered backend):
   `reader`/`writer` and suspends.
 - `dispatch` (run by the executor, never while a task runs) sets flags from
   events and wakes the registered waiter.
+- A source has three places for a waiter, each one task's at a time: the
+  reading side waiting for input (`r_rec`), the sending side waiting for room
+  (`w_rec`), and the reading side waiting for room (`rr_rec`: over TLS a read
+  may have a record to write first; and a reader with output queued behind
+  it wants to hear of room as well as of input). The third is its own place
+  because a connection may be read by one task while another sends on it (a
+  WebSocket's handler and its second sender, a proxy's two directions): a
+  reader that waited in the sender's place took the sender's wake-up, or
+  lost its own to it. Room wakes both; a hang-up or an error wakes all three;
+  `close` returns all three.
+- A place is written by the wait that begins, never looked at to decide
+  whose it is: a token left by a wait that ended some other way (its
+  deadline, a cancel, the other place) is no task's wait any more
+  (`WaitToken.is_current`), and waking it does nothing.
 Because events are only applied between task resumptions, "saw EAGAIN ->
 cleared flag -> registered waiter" cannot interleave with an incoming edge:
 the edge is applied afterwards and finds the waiter. No readiness is lost.
@@ -106,6 +120,10 @@ struct IoSource(Movable):
     var w_rec: Int
     var w_gen: Int
     var w_seq: Int
+    var rr_rec: Int
+    var rr_gen: Int
+    var rr_seq: Int
+    """The reading side's wait for room (module docs); 0 for none."""
     var rx_op: Int
     """The receive armed (multishot: until a completion without F_MORE),
     its op index + 1; or 0."""
@@ -198,6 +216,9 @@ struct IoSource(Movable):
         self.w_rec = 0
         self.w_gen = 0
         self.w_seq = 0
+        self.rr_rec = 0
+        self.rr_gen = 0
+        self.rr_seq = 0
         self.executor = 0
         self.next_free = 0
         self.connecting = False
@@ -240,6 +261,8 @@ struct IoSource(Movable):
     def take_reader(mut self) -> WaitToken:
         var t = WaitToken(self.r_rec, self.r_gen, self.r_seq)
         self.r_rec = 0
+        if self.rr_rec == t.rec and self.rr_seq == t.seq and self.rr_gen == t.gen:
+            self.rr_rec = 0  # the same wait, registered for room as well: it is over
         return t
 
     @always_inline
@@ -247,6 +270,34 @@ struct IoSource(Movable):
         var t = WaitToken(self.w_rec, self.w_gen, self.w_seq)
         self.w_rec = 0
         return t
+
+    @always_inline
+    def set_reader_room(mut self, tok: WaitToken):
+        """The reading side's wait is woken by room too (or by room alone,
+        if `tok` isn't in the reader's place)."""
+        self.rr_rec = tok.rec
+        self.rr_gen = tok.gen
+        self.rr_seq = tok.seq
+
+    @always_inline
+    def take_reader_room(mut self) -> WaitToken:
+        var t = WaitToken(self.rr_rec, self.rr_gen, self.rr_seq)
+        self.rr_rec = 0
+        if self.r_rec == t.rec and self.r_seq == t.seq and self.r_gen == t.gen:
+            self.r_rec = 0  # the same wait, registered for input as well: it is over
+        return t
+
+    @always_inline
+    def reader_waits(self) -> WaitToken:
+        """The reading side's wait, whichever it waits for, if it is still
+        on; else a token with `rec` 0."""
+        var t = WaitToken(self.r_rec, self.r_gen, self.r_seq)
+        if t.rec != 0 and t.is_current():
+            return t
+        t = WaitToken(self.rr_rec, self.rr_gen, self.rr_seq)
+        if t.rec != 0 and t.is_current():
+            return t
+        return WaitToken(0, 0, 0)
 
 
 comptime SrcPtr = Pointer[IoSource, MutUntrackedOrigin]
@@ -496,6 +547,7 @@ struct IoDriver(Movable):
         s[].err = False
         s[].r_rec = 0
         s[].w_rec = 0
+        s[].rr_rec = 0
         s[].connecting = False
         s[].borrowed = False
         s[].has_write = False
@@ -584,6 +636,8 @@ struct IoDriver(Movable):
             woken.append(s[].take_reader())
         if s[].w_rec != 0:
             woken.append(s[].take_writer())
+        if s[].rr_rec != 0:
+            woken.append(s[].take_reader_room())
         if s[].uring and self._uring_forget(addr):
             # Lingering: the ring closes the fd once the queue is sent.
             self._recycle(addr)
@@ -1381,9 +1435,12 @@ struct IoDriver(Movable):
             s[].tx_fin = False
             _ = sys_shutdown(Int32(s[].fd), SHUT_WR)
         s[].writable = True
-        if (s[].tx_full or s[].tx_err != 0) and s[].w_rec != 0:
+        if (s[].tx_full or s[].tx_err != 0) and (s[].w_rec != 0 or s[].rr_rec != 0):
             s[].tx_full = False
-            woken.append(s[].take_writer())
+            if s[].w_rec != 0:
+                woken.append(s[].take_writer())
+            if s[].rr_rec != 0:
+                woken.append(s[].take_reader_room())
 
     def _reap_linger(mut self, i: Int, fd: Int, res: Int):
         var queued = ByteBuf(64)
@@ -1578,6 +1635,8 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
                     woken.append(s[].take_reader())
                 if s[].writable and s[].w_rec != 0:
                     woken.append(s[].take_writer())
+                if s[].writable and s[].rr_rec != 0:
+                    woken.append(s[].take_reader_room())
         i += 1
 
 

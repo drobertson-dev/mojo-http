@@ -87,6 +87,54 @@ def test_host_values() raises:
     assert_true(parse("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n", h) > 0)
 
 
+def test_host_literal_of_any_bytes() raises:
+    """What a Host's brackets hold is a field value's bytes: any of them
+    (RFC 9110 5.5 lets a value carry obs-text). Every byte in each place of
+    an address is answered, and none that isn't an address's is taken."""
+    var h = RequestHead()
+    var refused = 0
+    var taken = 0
+    for x in range(256):
+        if x == 0x0A or x == 0x0D or x == 0x5D:
+            continue  # the line's end, and the bracket's
+        for shape in range(5):
+            var req = List[UInt8]()
+            req.extend("GET / HTTP/1.1\r\nHost: [".as_bytes())
+            if shape == 0:
+                req.append(UInt8(x))
+                req.extend(".]".as_bytes())
+            elif shape == 1:
+                req.extend("::".as_bytes())
+                req.append(UInt8(x))
+                req.extend(".1]".as_bytes())
+            elif shape == 2:
+                req.extend("1:".as_bytes())
+                req.append(UInt8(x))
+                req.extend(".2.3.4]:80".as_bytes())
+            elif shape == 3:
+                req.extend("::ffff:1.2.3.".as_bytes())
+                req.append(UInt8(x))
+                req.extend("]".as_bytes())
+            else:
+                req.extend("::".as_bytes())
+                req.append(UInt8(x))
+                req.extend("]".as_bytes())
+            req.extend("\r\n\r\n".as_bytes())
+            var n = parse_head(Int(req.unsafe_ptr()), len(req), h)
+            if n == -400:
+                refused += 1
+            else:
+                assert_equal(n, len(req), String("byte ", x, " shape ", shape))
+                taken += 1
+                # Only a digit ends an IPv4 tail, only a hex digit a group.
+                assert_true(x < 0x80, String("byte ", x, " shape ", shape))
+            _ = len(req)  # keep the bytes alive across the address-based call
+    # Shape 3 takes the ten digits; shape 4 the twenty-two hex digits; shape
+    # 1 the digits too ("::7.1" is no address: three numbers short).
+    assert_equal(taken, 10 + 22)
+    assert_equal(refused, 253 * 5 - 32)
+
+
 def test_connection_semantics() raises:
     var h = RequestHead()
     _ = parse("GET / HTTP/1.0\r\n\r\n", h)

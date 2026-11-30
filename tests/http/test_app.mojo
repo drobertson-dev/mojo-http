@@ -26,7 +26,7 @@ from mojo_http.http import (
 )
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
-from mojo_http.http.lifecycle import connection_share
+from mojo_http.http.lifecycle import connection_share, grace_deadline_ns
 from mojo_http.http.server import _buf, _conn
 from mojo_http.net import connect
 from mojo_http.platform.socket import format_ipv4
@@ -166,6 +166,13 @@ __async def sleepy(req: Request, res: Response) -> Int:
     _ = __await sleep_ms(300)
     res.text("slept")
     return 0
+
+
+__async def nap(req: Request, res: Response) -> Int:
+    """300 ms, then "rested"; nothing if the sleep was cut short."""
+    var st = __await sleep_ms(300)
+    res.text("rested")
+    return 0 if st.ok() else 1
 
 
 __async def forever(req: Request, res: Response) -> Int:
@@ -395,6 +402,7 @@ def build_app() -> Router:
     r.get[fail_mid]("/fail-mid")
     r.get[sleepy]("/sleepy")
     r.get[forever]("/forever")
+    r.get[nap]("/nap")
     r.get[stale]("/stale")
     r.post[busy_read]("/busy")
     r.get[commit_rules]("/commit")
@@ -502,6 +510,7 @@ comptime SLEEPY = "GET /sleepy HTTP/1.1\r\nHost: t\r\n\r\n"
 comptime SLEEPY_CLOSE = "GET /sleepy HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
 comptime INDEX = "GET / HTTP/1.1\r\nHost: t\r\n\r\n"
 comptime FOREVER = "GET /forever HTTP/1.1\r\nHost: t\r\n\r\n"
+comptime NAP = "GET /nap HTTP/1.1\r\nHost: t\r\n\r\n"
 
 
 def count(s: String, sub: StringSpan) -> Int:
@@ -983,18 +992,62 @@ def test_shutdown_cancels_after_grace() raises:
     assert_true(join_ms < 1000, String(join_ms))
 
 
-def test_shutdown_takes_its_grace_from_the_settings() raises:
-    # A shutdown given no figure waits `shutdown_grace_ms`: 300 ms here,
-    # where the default's 10 s would outlast the client's 5 s of patience.
-    assert_equal(ServerConfig.default().shutdown_grace_ms, 10_000)
-    var server = start_app(workers=1, shutdown_grace_ms=300)
+__async def settings_grace_scenario(server: Int, port: Int) -> String:
+    """A request in its handler (/nap, with 250 ms to go) when a shutdown
+    with no figure starts: what it was answered, nothing if it was cancelled."""
+    var slow = spawn(exchange(port, Int(NAP.ptr()), NAP.byte_length(), 5000))
+    _ = __await sleep_ms(50)
+    shutdown_server(server, -1)
+    return __await slow^.join()
+
+
+def _answer_under_grace(shutdown_grace_ms: Int) raises -> String:
+    var cfg = ServerConfig.default()
+    cfg.max_body = 64 * 1024
+    cfg.shutdown_grace_ms = shutdown_grace_ms
+    var server = HttpServer.start(build_app(), "127.0.0.1", 0, workers=1, config=cfg)
     var rt = Runtime()
-    var r = rt.block_on(grace_scenario(Int(Pointer(to=server)), server.port(), -1))
+    var r = rt.block_on(settings_grace_scenario(Int(Pointer(to=server)), server.port()))
     _ = server.join()
-    var bar = r.find("|")
-    var ms = Int(String(r[byte=:bar]))
-    assert_true(ms >= 250 and ms < 1500, r)
-    assert_equal(String(r[byte = bar + 1 :]), "")  # cancelled, not answered
+    return r
+
+
+def test_shutdown_takes_its_grace_from_the_settings() raises:
+    # A shutdown given no figure waits `shutdown_grace_ms`. What shows it is
+    # what a request in its handler is answered, not how long the stop took:
+    # a grace the handler fits in lets it answer, one it doesn't cancels it,
+    # and the default (10 s) would have let both.
+    assert_equal(ServerConfig.default().shutdown_grace_ms, 10_000)
+    assert_true(_answer_under_grace(5_000).endswith("rested"))
+    assert_equal(_answer_under_grace(20), "")  # cancelled, not answered
+
+
+def test_a_grace_of_any_length() raises:
+    # No grace, or less, ends at once; a grace has no most, and one that the
+    # clock can't count is no deadline, not one already past.
+    var now = 5_000_000_000
+    var never = 1 << 62
+    assert_equal(grace_deadline_ns(now, 0), now)
+    assert_equal(grace_deadline_ns(now, -1), now)
+    assert_equal(grace_deadline_ns(now, Int.MIN), now)
+    assert_equal(grace_deadline_ns(now, 1), now + 1_000_000)
+    assert_equal(grace_deadline_ns(now, 10_000), now + 10_000_000_000)
+    assert_equal(grace_deadline_ns(now, 1_000_000_000_000), now + 1_000_000_000_000_000_000)
+    var later = 0
+    for ms in [4_611_686_018_421, 4_611_686_018_422, 4_611_686_018_428, 9_223_372_036_853, 9_223_372_036_854, 9_000_000_000_000_000, Int.MAX - 1, Int.MAX]:
+        var d = grace_deadline_ns(now, ms)
+        assert_true(d <= never, String(ms))
+        if d > now + 1_000_000_000_000_000_000:
+            later += 1
+    assert_equal(later, 8)
+    assert_equal(grace_deadline_ns(now, Int.MAX), never)
+    assert_equal(grace_deadline_ns(never - 1, 1), never)
+    # And through a server: a request in its handler when a stop with such
+    # a grace begins is answered; with no grace it is cancelled.
+    assert_true(_answer_under_grace(9_000_000_000_000_000).endswith("rested"))
+    assert_true(_answer_under_grace(Int.MAX).endswith("rested"))
+    assert_equal(_answer_under_grace(0), "")
+    assert_equal(_answer_under_grace(-1), "")
 
 
 def test_stale_handles_fail_safely() raises:
@@ -1655,6 +1708,81 @@ def test_response_hook_and_stats() raises:
     assert_equal(st.s4xx, 4, String(st))
     assert_equal(st.s5xx, 1, String(st))
     assert_equal(st.aborted, 1, String(st))
+
+
+struct Reporting(App):
+    """The test app, leaving a note on every request it is asked about and
+    recording what each report carries: the status, the path, a path
+    parameter and the note (one worker)."""
+
+    var router: Router
+    var sink: Int
+    """A List[String] on the heap."""
+
+    def __init__(out self, sink: Int):
+        self.router = build_app()
+        self.sink = sink
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        var e = self.router.endpoint(req)
+        req._note("probe", 41, 1)
+        return e
+
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        var a = 0
+        var b = 0
+        var noted = req._noted("probe", 0, a, b)
+        Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=self.sink)[].append(
+            String(info.status, " path=", req.path(), " id=", req.param("id"), " note=", noted, " ", a)
+        )
+
+
+def reports(request: String) raises -> String:
+    """What `on_response` recorded for the bytes of one connection."""
+    var mem = alloc(Layout[List[String]].single())
+    mem.unsafe_ptr().unsafe_write(List[String]())
+    var sink = mem^.unsafe_leak()
+    var server = HttpServer.start(Reporting(Int(sink)), "127.0.0.1", 0, workers=1)
+    _ = run_exchange(server.port(), request, 5000)
+    server.stop()
+    _ = server.join()
+    var all = String()
+    for k in range(len(sink[])):
+        all += sink[][k] + "\n"
+    sink.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=sink).unsafe_with_layout(Layout[List[String]].single()))
+    return all
+
+
+comptime USER_7 = "GET /users/7 HTTP/1.1\r\nHost: t\r\n\r\n"
+comptime REPORT_7 = "200 path=/users/7 id=7 note=True 41\n"
+comptime NOTHING_NOTED = " path= id= note=False 0\n"
+
+
+def test_a_refused_head_is_reported_with_no_notes() raises:
+    # A head the server refuses before it asks the application anything is
+    # reported with no path, no parameter and no note, whatever the request
+    # before it on the connection left: each kind of refusal.
+    assert_equal(reports(String(USER_7) + "NOT A REQUEST\r\n\r\n"), String(REPORT_7) + "400" + NOTHING_NOTED)
+    assert_equal(reports(String(USER_7) + "GET / HTTP/9.9\r\nHost: t\r\n\r\n"), String(REPORT_7) + "505" + NOTHING_NOTED)
+    assert_equal(reports(String(USER_7) + "GET / HTTP/1.1\r\n\r\n"), String(REPORT_7) + "400" + NOTHING_NOTED)
+    assert_equal(
+        reports(String(USER_7) + "POST /users/7 HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\nExpect: 200-ok\r\n\r\n"),
+        String(REPORT_7) + "417" + NOTHING_NOTED,
+    )
+    assert_equal(
+        reports(String(USER_7) + "GET / HTTP/1.1\r\nHost: t\r\nX-Big: " + "a" * 200000 + "\r\n\r\n"),
+        String(REPORT_7) + "431" + NOTHING_NOTED,
+    )
+
+
+def test_a_request_is_reported_with_its_own_notes() raises:
+    # Two requests on a connection: the second's report has one note and
+    # its own parameter, not the first's as well.
+    assert_equal(
+        reports(String(USER_7) + "GET /users/8 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"),
+        String(REPORT_7) + "200 path=/users/8 id=8 note=True 41\n",
+    )
 
 
 def test_access_log() raises:

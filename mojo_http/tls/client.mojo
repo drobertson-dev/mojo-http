@@ -2,7 +2,12 @@
 one connection's handshake and records, with no I/O of their own. The
 caller writes `tx` to the socket, reads into the room `tls_room` gives,
 and hands what arrived to `tls_received`, which appends the application
-data to the caller's buffer:
+data to the caller's buffer. A caller that sends in one step and may be
+left with a part unsent uses `tls_out` and `tls_sent_part`; one whose write
+waits on the socket, keeping the address it was given while another task
+reads, sets the records aside first (`tls_out_take`): what a read seals
+meanwhile, the answer to a KeyUpdate, waits behind them and never moves
+them.
 
     ClientHello                       ->
                                       <-  ServerHello, [ChangeCipherSpec],
@@ -35,8 +40,12 @@ The profile (docs/OUTBOUND.md):
 - **The end:** a TCP EOF without close_notify is truncation
   (ERR_TLS_TRUNCATED), which the caller reports.
 
-No alert is sent on a failure: the connection is closed. Temporaries live
-in the session, on the heap, not on the stack (probes/p31)."""
+No alert is sent on a failure: the connection is closed. Secrets, hashes
+and what is signed live in the session, on the heap: no address of a
+stack value goes to a call (probes/p31). The table of the extension
+types a message has shown (`ExtensionTypes`, 8 KiB) is on the stack of
+the function that reads the message: it is indexed in place, through a
+method that is always inlined, and its address is given to no call."""
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
@@ -138,6 +147,13 @@ comptime _MAX_TICKETS = 32
 comptime _REKEY_AFTER = 1 << 24
 """Records sent under one key before a KeyUpdate replaces it (the server's
 bound, session.mojo)."""
+comptime _MAX_IDLE_RECORDS = 32
+"""KeyUpdates and empty application data records in a row, with no
+application data between them, taken at most: the 33rd is refused (the
+server's bound, session.mojo)."""
+comptime _KEEP_TAKEN = 1 << 16
+"""The most storage kept for the records set aside for a write once they
+are sent: a large message's is freed."""
 
 comptime _HRR_RANDOM = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
 """SHA-256("HelloRetryRequest"), the random of a HelloRetryRequest (RFC
@@ -145,6 +161,7 @@ comptime _HRR_RANDOM = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65
 comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
 """The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
 comptime _KEY_UPDATE_NOT_REQUESTED = "\x18\x00\x00\x01\x00"
+comptime _KEY_UPDATE_REQUESTED = "\x18\x00\x00\x01\x01"
 
 
 comptime VERIFY_FULL = 2
@@ -248,6 +265,18 @@ struct TlsClient(Movable):
     """The TrustStore's X509_STORE (the client's TLS config keeps it)."""
     var rx: ByteBuf
     var tx: ByteBuf
+    var taken: ByteBuf
+    """The records set aside for a write that waits (`tls_out_take`), where
+    they stay until `tls_taken_sent`. Nothing is appended here."""
+    var answer_waits: Bool
+    """Our answer to a KeyUpdate is in `tx`, not yet on its way: a request
+    that arrives meanwhile is answered by it too."""
+    var idle: Int
+    """KeyUpdates and empty records in a row (`_MAX_IDLE_RECORDS`)."""
+    var ext_lookups: Int
+    """The lookups made to tell a repeated extension, in the messages taken
+    so far: one for each extension (`ExtensionTypes.looked`; the tests
+    count them)."""
     var hs: ByteBuf
     var s: Suite
     var ks: KeySchedule
@@ -290,6 +319,10 @@ struct TlsClient(Movable):
         self.store = store
         self.rx = ByteBuf(HEADER_LEN + MAX_CIPHERTEXT)
         self.tx = ByteBuf(1024)
+        self.taken = ByteBuf(1024)
+        self.answer_waits = False
+        self.idle = 0
+        self.ext_lookups = 0
         self.hs = ByteBuf(4096)
         self.s = Suite(0, 0, 0, 0, 0)
         self.ks = KeySchedule()
@@ -420,7 +453,8 @@ def tls_reusable(addr: Int) -> Bool:
     """Whether the connection can carry another request: open, with
     nothing received or queued past the last response."""
     var t = _tls(addr)
-    return t[].state == _OPEN and t[].rx.readable() == 0 and t[].tx.readable() == 0 and t[].hs.readable() == 0
+    var unsent = t[].tx.readable() + t[].taken.readable()
+    return t[].state == _OPEN and t[].rx.readable() == 0 and unsent == 0 and t[].hs.readable() == 0
 
 
 def tls_out(addr: Int) -> Int:
@@ -433,14 +467,52 @@ def tls_out_len(addr: Int) -> Int:
 
 
 def tls_sent(addr: Int):
-    """`tls_out` was written whole."""
-    _tls(addr)[].tx.clear()
+    """`tls_out` was written whole, in one step: nothing was sealed since
+    `tls_out_len` was read."""
+    var t = _tls(addr)
+    t[].tx.clear()
+    t[].answer_waits = False
 
 
 def tls_sent_part(addr: Int, n: Int):
     """`n` bytes of `tls_out` were written (a non-blocking socket's partial
     write); the rest stays."""
-    _tls(addr)[].tx.consume(n)
+    var t = _tls(addr)
+    t[].tx.consume(n)
+    if t[].tx.readable() == 0:
+        t[].answer_waits = False
+
+
+def tls_out_take(addr: Int) -> Int:
+    """Set the records waiting for the socket aside for a write that waits
+    (it keeps their address across its waits, while another task may read):
+    their length. They are at `tls_taken` and stay there until
+    `tls_taken_sent`; what is sealed meanwhile waits in `tls_out` for the
+    next write, so the bytes go out in the order they were sealed. One
+    write at a time: not called again before `tls_taken_sent`."""
+    var t = _tls(addr)
+    if t[].taken.readable() == 0:
+        swap(t[].tx, t[].taken)
+        t[].answer_waits = False
+    return t[].taken.readable()
+
+
+def tls_taken(addr: Int) -> Int:
+    """The records `tls_out_take` set aside, and their length."""
+    return _tls(addr)[].taken.read_ptr()
+
+
+def tls_taken_len(addr: Int) -> Int:
+    return _tls(addr)[].taken.readable()
+
+
+def tls_taken_sent(addr: Int):
+    """The records set aside were written whole."""
+    var t = _tls(addr)
+    if t[].taken.cap > _KEEP_TAKEN:
+        t[].taken = ByteBuf(1024)
+    else:
+        t[].taken.clear()
 
 
 def tls_room(addr: Int) -> Int:
@@ -661,6 +733,7 @@ def _extensions(t: _Ptr, m: Int, n: Int) -> Bool:
             return _bad(t, "malformed EncryptedExtensions")
     if not exts.ok or not t[].transcript.update(m, n):
         return _bad(t, "malformed EncryptedExtensions")
+    t[].ext_lookups += seen.looked
     t[].state = _WAIT_CERTIFICATE
     return True
 
@@ -779,6 +852,7 @@ def _cert_request(t: _Ptr, m: Int, n: Int) -> Bool:
         return _bad(t, "a CertificateRequest without signature_algorithms")
     if not t[].transcript.update(m, n):
         return _bad(t, "TLS hashing failed")
+    t[].ext_lookups += seen.looked
     t[].cert_requested = True
     t[].cert_scheme = scheme
     return True
@@ -904,12 +978,15 @@ def _ticket(t: _Ptr, m: Int, n: Int) -> Bool:
             return _bad(t, "a malformed NewSessionTicket")
     if not exts.ok:
         return _bad(t, "a malformed NewSessionTicket")
+    t[].ext_lookups += seen.looked
     return True
 
 
-def _update_write(t: _Ptr) -> Bool:
-    """Our KeyUpdate (update_not_requested), then our next keys."""
-    var ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
+def _update_write(t: _Ptr, request: Bool = False) -> Bool:
+    """Our KeyUpdate (update_not_requested, unless `request`: this client
+    never asks, its tests do), then our next keys."""
+    var message = Int(_KEY_UPDATE_REQUESTED.ptr()) if request else Int(_KEY_UPDATE_NOT_REQUESTED.ptr())
+    var ok = t[].write.seal(t[].tx, CT_HANDSHAKE, message, 5)
     ok = ok and next_traffic_secret(t[].s, _at(t[].client_secret), _at(t[].h))
     for i in range(MAX_HASH):
         t[].client_secret[i] = t[].h[i]
@@ -922,13 +999,21 @@ def _key_update(t: _Ptr, m: Int, n: Int) -> Bool:
     if it asks."""
     if n != 5 or _byte(m + 4) > 1:
         return _bad(t, "a malformed KeyUpdate")
+    t[].idle += 1
+    if t[].idle > _MAX_IDLE_RECORDS:
+        return _bad(t, "more than 32 TLS KeyUpdates in a row")
     var ok = next_traffic_secret(t[].s, _at(t[].server_secret), _at(t[].h))
     for i in range(MAX_HASH):
         t[].server_secret[i] = t[].h[i]
     wipe(_at(t[].h), MAX_HASH)
     ok = ok and t[].read.set(t[].s, _at(t[].server_secret))
-    if ok and _byte(m + 4) == 1:
+    # One answer waits at a time, behind what a write is sending: a server
+    # that asks again before it has read the answer is answered by that
+    # one (the next application data is under a key newer than every
+    # request), so a server that doesn't read can't make answers pile up.
+    if ok and _byte(m + 4) == 1 and not t[].answer_waits:
         ok = _update_write(t)
+        t[].answer_waits = ok
     return ok or _bad(t, "the TLS key update failed")
 
 
@@ -1023,6 +1108,12 @@ def _record(t: _Ptr, mut dest: List[UInt8], mut filled: Int) -> Bool:
     elif kind == CT_APPLICATION_DATA:
         if t[].state != _OPEN:
             return _bad(t, "application data before the TLS handshake finished")
+        if count > 0:
+            t[].idle = 0
+        else:
+            t[].idle += 1
+            if t[].idle > _MAX_IDLE_RECORDS:
+                return _bad(t, "more than 32 empty TLS records in a row")
         if len(dest) - filled < count:
             dest.resize(filled + count + MAX_PLAINTEXT, 0)
         copy_bytes(Int(dest.unsafe_ptr()) + filled, content, count)

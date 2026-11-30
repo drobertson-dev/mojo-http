@@ -484,10 +484,13 @@ struct _Cache(Movable):
         a change anywhere along it (a parent renamed, a symlink retargeted)
         is heard. Above the root only the entry on the way down counts, so
         a busy `/tmp` above it doesn't make every request `stat` again. If
-        one can't be watched, the watch stops: `stat` from then on."""
+        one can't be watched, the watch stops: `stat` from then on. The path
+        is the disk's, whose names are bytes and need not be UTF-8: it is
+        taken apart as bytes."""
         if self.watch < 0:
             return
-        var end = path.byte_length()
+        var b = path.as_bytes()
+        var end = len(b)
         var p = path.unsafe_ptr()
         var rl = self.root.byte_length()
         while end > 0:
@@ -495,7 +498,7 @@ struct _Cache(Movable):
             end -= 1
             while end > 0 and p[unsafe_offset=end] != UInt8(47):  # back to the previous "/"
                 end -= 1
-            var dir = path[byte = 0 : max(end, 1)]
+            var dir = StringSpan(unsafe_from_utf8=b[0 : max(end, 1)])
             var known = False
             for k in range(len(self.dirs)):
                 if self.dirs[k] == dir:
@@ -513,10 +516,10 @@ struct _Cache(Movable):
             self.dirs.append(String(dir))
             self.wds.append(wd)
             # Above the root (a proper prefix of it): the next entry only.
-            var above = end < rl and path.byte_length() > rl and self.root == path[byte = 0 : rl]
+            var above = end < rl and len(b) > rl and _same(Int(p), Int(self.root.unsafe_ptr()), rl)
             if above:
                 var from_ = end + 1 if end > 0 or p[unsafe_offset=0] == UInt8(47) else end
-                self.only.append(String(path[byte = from_ : child_end]))
+                self.only.append(String(unsafe_from_utf8=b[from_:child_end]))
             else:
                 self.only.append(String())
 

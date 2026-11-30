@@ -166,13 +166,18 @@ struct ExtensionTypes:
     extensions the message has."""
 
     var bits: Array[UInt64, 1024]
+    var looked: Int
+    """The lookups made: one for each type asked about, whatever came
+    before it (the tests count them)."""
 
     def __init__(out self):
         self.bits = Array[UInt64, 1024](fill=0)
+        self.looked = 0
 
     @always_inline
     def first(mut self, kind: Int) -> Bool:
         """Note the type `kind` (16 bits): whether this is its first time."""
+        self.looked += 1
         var bit = UInt64(1) << UInt64(kind & 63)
         if (self.bits[(kind >> 6) & 1023] & bit) != 0:
             return False

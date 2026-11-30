@@ -29,7 +29,7 @@ from hyperframe.frame import (
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 PATTERN = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
-NO_ERROR, PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED = 0, 1, 3, 5
+NO_ERROR, PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED, FRAME_SIZE_ERROR = 0, 1, 3, 5, 6
 REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM = 7, 8, 9, 11
 
 
@@ -525,6 +525,10 @@ def malformed_requests(port, tls):
         [(":method", "GET"), (":scheme", "https"), (":authority", "[::1"), (":path", "/")],
         [(":method", "GET"), (":scheme", "https"), (":authority", ""), (":path", "/")],
         [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "example.test/path")],
+        # Nor is a host whose IP literal holds what no address does: a field
+        # value's bytes are any bytes (RFC 9110 5.5).
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", b"[\x80.]")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", b"[::\xbf.1]:443")],
         # A :method that is no token (RFC 9110 9.1). Whatever forwards the
         # request writes it into an HTTP/1.1 request line.
         [(":method", "G ET"), (":scheme", "https"), (":path", "/")],
@@ -580,32 +584,106 @@ def rapid_reset(port, tls):
     assert c.goaway_code() == ENHANCE_YOUR_CALM
 
 
-@check
-def provoked_resets(port, tls):
+def raw_frame(kind, flags, sid, payload=b""):
+    """A frame hyperframe would not build (a WINDOW_UPDATE of 0, a
+    PRIORITY of four bytes, a stream that depends on itself)."""
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + sid.to_bytes(4, "big") + payload
+
+
+GRPC = (("content-type", "application/grpc"), ("te", "trailers"))
+SLEEP_5S = b"\x00\x00\x00\x00\x03\x08\x88\x27"  # test.Check/Sleep's Num{5000}
+
+
+def asleep(c, sid):
+    """A call whose handler sleeps, the request complete: half-closed (remote)."""
+    return [c.headers(sid, "/test.Check/Sleep", "POST", extra=GRPC, end=False), DataFrame(sid, SLEEP_5S, flags=["END_STREAM"])]
+
+
+def reading(path, length=None):
+    """A request whose body is still to come (to an async route, its
+    handler waiting for it), with a content-length or without."""
+    extra = () if length is None else (("content-length", str(length)),)
+    return lambda c, sid: [c.headers(sid, path, "POST", extra=extra, end=False)]
+
+
+def trailer_frame(c, sid, fields, end=True, depends_on=None):
+    flags = 0x4 | (0x1 if end else 0) | (0x20 if depends_on is not None else 0)
+    priority = b"" if depends_on is None else depends_on.to_bytes(4, "big") + b"\x10"
+    return raw_frame(1, flags, sid, priority + c.enc.encode(fields))
+
+
+# Every way a client's frame makes the server reset a stream: what opens
+# the stream, the frame that gets it reset, and the code it is reset with.
+# One for each place the server does it, and for each condition where a
+# place has several.
+PROVOKED = [
+    ("window_update_of_zero", asleep, lambda c, sid: raw_frame(8, 0, sid, b"\x00\x00\x00\x00"), PROTOCOL_ERROR),
+    ("window_update_past_the_maximum", asleep, lambda c, sid: raw_frame(8, 0, sid, b"\x7f\xff\xff\xff"), FLOW_CONTROL_ERROR),
+    ("data_after_end_stream", asleep, lambda c, sid: DataFrame(sid, b"x"), STREAM_CLOSED),
+    ("headers_after_end_stream", asleep, lambda c, sid: trailer_frame(c, sid, [("x-t", "1")]), STREAM_CLOSED),
+    ("priority_on_itself", asleep, lambda c, sid: raw_frame(2, 0, sid, sid.to_bytes(4, "big") + b"\x10"), PROTOCOL_ERROR),
+    ("priority_of_four_bytes", asleep, lambda c, sid: raw_frame(2, 0, sid, b"\x00\x00\x00\x00"), FRAME_SIZE_ERROR),
+    ("trailers_without_end_stream", reading("/a/count"), lambda c, sid: trailer_frame(c, sid, [("x-t", "1")], end=False), PROTOCOL_ERROR),
+    ("trailers_with_a_pseudo_header", reading("/a/count"), lambda c, sid: trailer_frame(c, sid, [(":path", "/")]), PROTOCOL_ERROR),
+    ("trailers_that_depend_on_themselves", reading("/a/count"), lambda c, sid: trailer_frame(c, sid, [("x-t", "1")], depends_on=sid), PROTOCOL_ERROR),
+    # The handler reads nothing for half a second: the window is not reopened.
+    ("data_past_the_window", reading("/a/slow-count"), lambda c, sid: [DataFrame(sid, bytes(16384))] * 5, FLOW_CONTROL_ERROR),
+    ("data_past_content_length", reading("/a/count", 8), lambda c, sid: DataFrame(sid, b"123456789"), PROTOCOL_ERROR),
+    ("body_short_of_content_length", reading("/a/count", 8), lambda c, sid: DataFrame(sid, b"123", flags=["END_STREAM"]), PROTOCOL_ERROR),
+    ("body_short_of_content_length_no_handler_yet", reading("/echo", 8), lambda c, sid: DataFrame(sid, b"123", flags=["END_STREAM"]), PROTOCOL_ERROR),
+    # And requests that are reset as they come, no handler started.
+    ("request_that_depends_on_itself", None, lambda c, sid: raw_frame(1, 0x25, sid, sid.to_bytes(4, "big") + b"\x10" + c.enc.encode(
+        [(":method", "GET"), (":scheme", "https"), (":authority", "example.test"), (":path", "/")])), PROTOCOL_ERROR),
+    ("malformed_request", None, lambda c, sid: c.headers(sid, raw_list=[
+        (":method", "G ET"), (":scheme", "https"), (":authority", "example.test"), (":path", "/")]), PROTOCOL_ERROR),
+    ("content_length_without_a_body", None, lambda c, sid: c.headers(sid, "/echo", "POST", extra=(("content-length", "8"),)), PROTOCOL_ERROR),
+]
+
+
+def provoked(name, opener, ender, code):
     # Streams the server is made to reset cost what the client's own resets
-    # cost (CVE-2025-8671). Each of these opens a request whose handler is
-    # waiting for its body, then sends a WINDOW_UPDATE of 0 on it, which the
-    # server answers with RST_STREAM(PROTOCOL_ERROR). A hundred at a time
-    # (the stream limit), the next hundred once those are reset: 256 are
-    # let by, so the third hundred ends the connection.
-    c = Client(port, tls)
-    sid = 1
-    for batch in range(6):
-        frames = []
-        for _ in range(100):
-            zero = b"\x00\x00\x04\x08\x00" + sid.to_bytes(4, "big") + b"\x00\x00\x00\x00"
-            frames += [c.headers(sid, "/a/count", method="POST", end=False), zero]
-            sid += 2
-        c.send_flood(*frames)
-        resets = 0
-        while resets < 100 and c.goaway is None:
-            f = c.until(lambda f: isinstance(f, (RstStreamFrame, GoAwayFrame)), 5)
-            if f is None:
+    # cost (CVE-2025-8671): 256 at once and 128 a second, then GOAWAY
+    # (ENHANCE_YOUR_CALM). A hundred streams at a time (the stream limit),
+    # each reset by the frame of this case, the next hundred once those
+    # are reset. What is counted is the RST_STREAMs with the case's code
+    # before the GOAWAY: no fewer than the 256 let by, and no more than
+    # the allowance had time to refill. Without the charge there is no
+    # GOAWAY and all 600 are reset.
+    def run(port, tls):
+        c = Client(port, tls)
+        sid, resets, others = 1, 0, {}
+        started = time.time()
+        for batch in range(6):
+            frames = []
+            for _ in range(100):
+                frames += opener(c, sid) if opener else []
+                made = ender(c, sid)
+                frames += made if isinstance(made, list) else [made]
+                sid += 2
+            c.send_flood(*frames)
+            seen = 0
+            while seen < 100 and c.goaway is None:
+                f = c.until(lambda f: isinstance(f, (RstStreamFrame, GoAwayFrame)), 5)
+                if f is None:
+                    break
+                if isinstance(f, RstStreamFrame):
+                    seen += 1
+                    if f.error_code == code:
+                        resets += 1
+                    else:
+                        others[f.error_code] = others.get(f.error_code, 0) + 1
+            if c.goaway is not None or seen < 100:
                 break
-            resets += isinstance(f, RstStreamFrame)
-        if c.goaway is not None or resets < 100:
-            break
-    assert c.goaway_code(1) == ENHANCE_YOUR_CALM and batch == 2, (batch, c.goaway)
+        allowed = 256 + int(128 * (time.time() - started)) + 1
+        assert c.goaway_code(1) == ENHANCE_YOUR_CALM, (resets, others, c.goaway)
+        assert 256 <= resets <= allowed, (resets, allowed, others)
+
+    run.__name__ = "provoked_resets_" + name
+    return run
+
+
+for _case in PROVOKED:
+    check(provoked(*_case))
 
 
 @check
@@ -825,6 +903,90 @@ def dribbled_window(port, tls):
             assert isinstance(f, DataFrame), f
             got += len(f.data)
     assert got == 100000, got
+
+
+@check
+def blocked_once_then_quiet(port, tls):
+    # A streamed response whose first piece is larger than the window
+    # (70,000 bytes against 65,535), then nothing for longer than the write
+    # timeout, then a last line. The client gives back every byte's window
+    # as it comes and so took all there was: the stream is not reset for
+    # the quiet that follows.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/burst?n=70000&quiet=2500"))
+    r = c.response(1, timeout=10)
+    assert r["rst"] is None and "timeout" not in r, (r["rst"], len(r["body"]))
+    assert r["body"] == pattern(70000) + b"end\n", len(r["body"])
+    # The same with a window of five bytes and a line every 50 ms: forty
+    # lines come, each one stopped by the window on its way.
+    c = Client(port, tls, settings={4: 5})
+    c.send(c.headers(1, "/slow"))
+    lines = 0
+    while lines < 40:
+        f = c.until(lambda f: isinstance(f, (DataFrame, RstStreamFrame)) and f.stream_id == 1, timeout=5)
+        assert isinstance(f, DataFrame), (f, lines)
+        lines += f.data.count(b"\n")
+    c.send(RstStreamFrame(1, CANCEL))
+
+
+@check
+def dribbled_connection_window(port, tls):
+    # The dribble by the connection's window: the streams' own are wide
+    # open, the connection's is used up and then opened a byte at a time.
+    # The ten responses wait for it together, and all ten are reset.
+    n = 10
+    c = Client(port, tls, settings={4: 0x7FFFFFFF}, auto_window=False)
+    c.send(*[c.headers(1 + 2 * k, "/big?n=200000") for k in range(n)])
+    resets, got = {}, 0
+    started = time.time()
+    while len(resets) < n and time.time() - started < 8:
+        c.send(WindowUpdateFrame(0, 1))
+        pause = time.time() + 0.3
+        while len(resets) < n and time.time() < pause:
+            f = c.frame(max(pause - time.time(), 0.001))
+            if isinstance(f, DataFrame):
+                got += len(f.data)
+            elif isinstance(f, RstStreamFrame):
+                resets[f.stream_id] = f.error_code
+    assert sorted(resets) == [1 + 2 * k for k in range(n)] and set(resets.values()) == {CANCEL}, resets
+    assert got < 65535 + 30, got
+
+
+@check
+def slow_connection_keeps_what_it_takes(port, tls):
+    # Eight responses share a connection whose window comes back in small
+    # pieces: about a frame's worth for four or five of them in a write
+    # timeout, and each stream gets its share in turn, less than a frame's
+    # worth for any one. It is the connection that is timed: the newest
+    # responses, which it did not take enough for, are reset, and the
+    # oldest are kept and complete once the window opens.
+    n, size = 8, 150000
+    c = Client(port, tls, settings={4: 0x7FFFFFFF}, auto_window=False)
+    c.send(*[c.headers(1 + 2 * k, "/big?n=%d" % size) for k in range(n)])
+    got, resets, done = {}, {}, set()
+
+    def take(f):
+        if isinstance(f, DataFrame):
+            got[f.stream_id] = got.get(f.stream_id, 0) + len(f.data)
+            if "END_STREAM" in f.flags:
+                done.add(f.stream_id)
+        elif isinstance(f, RstStreamFrame):
+            resets[f.stream_id] = f.error_code
+
+    started = time.time()
+    while not resets and time.time() - started < 6:
+        c.send(WindowUpdateFrame(0, 2048))
+        pause = time.time() + 0.04
+        while time.time() < pause:
+            take(c.frame(max(pause - time.time(), 0.001)))
+    c.send(WindowUpdateFrame(0, 1 << 24))
+    while len(done) + len(resets) < n:
+        f = c.frame(5)
+        assert f is not None, (sorted(done), resets)
+        take(f)
+    assert 1 <= len(resets) < n and set(resets.values()) == {CANCEL}, (sorted(done), resets)
+    assert max(done) < min(resets), (sorted(done), resets)
+    assert all(got[sid] == size for sid in done), got
 
 
 @check

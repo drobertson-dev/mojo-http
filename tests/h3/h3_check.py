@@ -557,6 +557,32 @@ async def bad_qpack(port):
     check(r["headers"].get(":status") == "200", "the server answers after it")
 
 
+async def method_and_host(port):
+    """A `:method` that is not a token, and a Host that names another host
+    than `:authority` (or comes twice), make a request malformed over
+    HTTP/3 as over HTTP/2: each is answered 400 and no handler sees it.
+    What forwards a request writes its method into a request line, and
+    what routes by one name must not answer by the other."""
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
+        for bad in (b"G ET", b"GET /other HTTP/1.1\r\nX: y", b"GET\t", b"G(E)T", b""):
+            r = await c.request(bad, b"/hello")
+            check(r.get("headers", {}).get(":status") == "400", f"a method of {bad!r}: 400")
+        r = await c.request(b"PURGE", b"/hello")
+        check(r.get("headers", {}).get(":status") not in (None, "400"), "a method that is a token, known or not, is no malformed request")
+        for hosts, what in (((b"other.example",), "another host than :authority"),
+                            ((b"localhost:8443",), "another port than :authority"),
+                            ((b"localhost", b"localhost"), "twice, the same"),
+                            ((b"localhost", b"other.example"), "twice, the second another")):
+            r = await c.request(b"GET", b"/hello", extra=[(b"host", h) for h in hosts])
+            check(r.get("headers", {}).get(":status") == "400", f"a Host {what}: 400")
+        r = await c.request(b"GET", b"/hello", extra=[(b"host", b"LocalHost")])
+        check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "a Host that is :authority in another case: answered")
+        r = await c.request(b"GET", b"/hello")
+        check(r["headers"].get(":status") == "200", "and the connection goes on")
+
+
 async def views_outlive_a_cancel(port):
     """A request the client gives up on (STOP_SENDING, RESET_STREAM) while its
     async handler waits: the views the handler took of the head still read as they did when
@@ -742,9 +768,15 @@ async def new_tokens(port):
     back is served (its address taken as proven)."""
     retries, tokens = await connected(port, label="NEW_TOKEN")
     check(retries == 0 and len(tokens) == 1 and tokens[0][0] == 1, f"NEW_TOKEN: a token for the next connection ({len(tokens)})")
-    retries, _ = await connected(port, tokens[0], "NEW_TOKEN, presented")
+    retries, again = await connected(port, tokens[0], "NEW_TOKEN, presented")
     check(retries == 0, "NEW_TOKEN, presented: no Retry")
-    await keeps_answering(port, "NEW_TOKEN, presented", tokens[0])
+    check(len(again) == 1 and again[0] != tokens[0], "NEW_TOKEN, presented: a new token for the one after")
+    await keeps_answering(port, "NEW_TOKEN, presented", again[0])
+    # A token is good once. Here nobody is asked for a Retry, so one presented again
+    # is served like a client without one (what it no longer skips is the
+    # amplification limit, which tests/quic/test_server.mojo counts).
+    retries, _ = await connected(port, tokens[0], "NEW_TOKEN, presented again")
+    check(retries == 0, "NEW_TOKEN, presented again: served, as without a token")
 
 
 async def retry_lane(port):
@@ -753,10 +785,16 @@ async def retry_lane(port):
     # original and the Retry's connection IDs): the handshake fails if not.
     check(retries == 1, f"Retry: one before the first connection ({retries})")
     check(len(tokens) == 1, "Retry: then a NEW_TOKEN token")
-    retries, _ = await connected(port, tokens[0], "Retry, token back")
+    retries, again = await connected(port, tokens[0], "Retry, token back")
     check(retries == 0, "Retry, token back: none")
+    check(len(again) == 1 and again[0] != tokens[0], "Retry, token back: a new token for the one after")
     await keeps_answering(port, "Retry")
-    await keeps_answering(port, "Retry, token back", tokens[0])
+    await keeps_answering(port, "Retry, token back", again[0])
+    # A token is good once: presented again it is no token, and the client is asked.
+    retries, _ = await connected(port, tokens[0], "Retry, token back again")
+    check(retries == 1, f"Retry, token back again: taken as none, so one Retry ({retries})")
+    retries, _ = await connected(port, again[0], "Retry, the second token again")
+    check(retries == 1, f"Retry, the second token again: one Retry ({retries})")
     forged = bytes([1]) + bytes(random.randrange(256) for _ in range(60))
     retries, _ = await connected(port, forged, "Retry, a forged token")
     check(retries == 1, "Retry, a forged token: taken as none, so one Retry")
@@ -822,7 +860,9 @@ async def main(port):
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         # A host that is no host and port (RFC 9110 7.2) makes the request
         # malformed, which HTTP/3 answers (RFC 9114 4.1.2).
-        for bad in (b"one two", b"user@localhost", b"localhost:bad", b"localhost/path", b""):
+        # So does an IP literal holding what no address does: a field
+        # value's bytes are any bytes (RFC 9110 5.5).
+        for bad in (b"one two", b"user@localhost", b"localhost:bad", b"localhost/path", b"", b"[\x80.]", b"[::\xbf.1]:443"):
             r = await c.request(b"GET", b"/hello", extra=[(b"host", bad)])
             check(r.get("headers", {}).get(":status") == "400", f"a host of {bad!r}: 400")
         # Middleware (tests/h3/h3_server.mojo's `Seen`): `on_head` before a
@@ -839,6 +879,7 @@ async def main(port):
         check("x-middleware" not in r["headers"], "middleware: not around what Static serves")
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
+    await asyncio.wait_for(method_and_host(port), 30)
     await asyncio.wait_for(bad_qpack(port), 30)
     await asyncio.wait_for(views_outlive_a_cancel(port), 30)
     await asyncio.wait_for(rapid_resets(port), 60)

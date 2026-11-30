@@ -183,6 +183,60 @@ def test_row_description() raises:
     assert_equal(rows.column_type(1), 25)
     assert_equal(rows.column("name"), 1)
     assert_equal(rows.column("nope"), -1)
+    assert_equal(rows.column("id"), 0)
+    assert_equal(rows.column("nam"), -1)
+    assert_equal(rows.column("names"), -1)
+    assert_equal(rows.column(""), -1)
+    assert_equal(Rows().column("id"), -1)
+
+
+def _described(columns: Int, name: Int) -> Rows:
+    """A result described with `columns` columns whose names are `name`
+    bytes long, each its own."""
+    var d = List[UInt8]()
+    d.append(UInt8(columns >> 8))
+    d.append(UInt8(columns & 255))
+    for i in range(columns):
+        var digits = String(i)
+        for _ in range(name - digits.byte_length()):
+            d.append(99)  # 'c'
+        d.extend(digits.as_bytes())
+        for _ in range(19):
+            d.append(0)
+    var rows = Rows()
+    rows.desc = d^
+    return rows^
+
+
+def test_a_column_is_found_in_one_pass_over_the_description() raises:
+    # What a lookup reads of the description, counted: no more than the
+    # description, however many columns it has. (Each name used to be
+    # found from the description's start: for 2,000 columns of 50 bytes,
+    # 100 MB read to find the last or to find none, where the description
+    # is 138,002 bytes.)
+    for columns in [1, 20, 2000]:
+        var rows = _described(columns, 50)
+        assert_equal(len(rows.desc), 2 + 69 * columns)
+        var last = String("c" * (50 - String(columns - 1).byte_length()), columns - 1)
+        assert_equal(rows.column_name(columns - 1), last)
+        var read = 0
+        assert_equal(rows._find(last, read), columns - 1)
+        assert_equal(read, 51 * columns)
+        read = 0
+        assert_equal(rows._find("no_such_column", read), -1)
+        assert_equal(read, 51 * columns)
+        assert_true(read <= len(rows.desc))
+        read = 0
+        assert_equal(rows._find(rows.column_name(0), read), 0)
+        assert_equal(read, 51)
+    # A description cut short of the columns it counts (the client refuses
+    # one, so only a `Rows` made by hand has it): the pass ends with it.
+    var cut = _described(4, 5)
+    cut.desc.resize(2 + 24 + 3, 0)
+    var read = 0
+    assert_equal(cut._find("cccc1", read), -1)
+    assert_equal(read, 6 + 4)
+    assert_equal(cut.column("cccc0"), 0)
 
 
 def test_config_urls() raises:
