@@ -646,7 +646,14 @@ __async def held_back(port: Int, at: Int, dest: Int, scheme: StaticString, ca: S
     # filled), eight seconds at most, and then a little longer. What is
     # asked is a count, not a time: however long it was given, it has sent
     # less than a quarter of what it has to send. (A sender that is slow
-    # today has sent less still.)
+    # today has sent less still.) The sender counts a piece once its send
+    # returns, and the reader may have the piece's first bytes before that
+    # (over TLS, its first record): so the first count is waited for, and
+    # only then is the count asked whether it still moves.
+    var counted = 0
+    while count(at, 0) == 0 and counted < 400:
+        _ = __await sleep_ms(20)
+        counted += 1
     var tries = 0
     while moved(at) and tries < 40:
         _ = __await sleep_ms(200)

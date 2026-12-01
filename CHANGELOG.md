@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **The slow-reader test over TLS waits for the sender's first count.**
+  `tests/client/test_stream.mojo` let its reader take a first piece and
+  then asked whether the sender's count of pieces still moved. The sender
+  counts a piece when its send returns; over TLS the reader has the
+  piece's first record before that, and on a busy machine it asked while
+  the count was still nothing: "not moving", so nothing sent, and
+  `test_streams_over_tls` failed (10 runs in 20 with every core taken).
+  The reader now waits for the first count, eight seconds at most, before
+  it asks.
+
 - **The toolchain: seven more repairs to the standard library and the
   compiler (patches 0070 to 0076).** `toolchain/NOTES.md` has each.
   - *`Dict`, `Set`, `Counter` and `hash()`.* The default hasher has a key
