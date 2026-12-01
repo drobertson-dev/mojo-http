@@ -80,7 +80,9 @@ lists it:
 - Python's json reads `NaN` and `Infinity`, which aren't JSON, and takes a
   body with a NUL in its first two bytes for UTF-16 or UTF-32.
 - FastAPI fails with a 500 to write a response holding infinity, NaN or a
-  lone surrogate; this layer answers.
+  lone surrogate; this layer answers. A lone surrogate in a map's key
+  FastAPI does write, as three bytes that aren't UTF-8; this layer writes
+  U+FFFD there too.
 
 ## Protocol fuzzing
 

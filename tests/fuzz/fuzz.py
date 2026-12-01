@@ -497,6 +497,15 @@ def json_kind(ref, ours):
     return "200 body differs"
 
 
+def one_replacement(value):
+    """`value` with each run of three U+FFFD in a dict's key made one."""
+    if isinstance(value, dict):
+        return {key.replace("\ufffd" * 3, "\ufffd"): one_replacement(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [one_replacement(item) for item in value]
+    return value
+
+
 def known_json_difference(body, ref, ours):
     text = body.decode("utf-8", "replace")
     if body[:1] == b"\x00" or body[1:2] == b"\x00":
@@ -504,6 +513,9 @@ def known_json_difference(body, ref, ours):
     if ref["status"] == 500 and ours["status"] in (200, 422):
         return ("FastAPI fails (500) to write a response holding infinity, NaN or a lone surrogate; "
                 "this layer answers (U+FFFD for the surrogate)")
+    if ref["status"] == 200 and ours["status"] == 200 and same(one_replacement(ref["json"]), ours["json"]):
+        return ("a lone surrogate in a map's key: FastAPI writes it as three bytes that aren't UTF-8 "
+                "(read here as three U+FFFD); this layer writes U+FFFD")
     ours_types = [e["type"] for e in ours["json"]["detail"]] if ours["status"] == 422 else []
     big = any(s in text for s in ("9223372036854775808", "-9223372036854775809", "100000000000000000000"))
     if big and "int_parsing_size" in ours_types:
