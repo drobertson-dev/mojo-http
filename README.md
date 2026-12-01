@@ -1,8 +1,15 @@
 # mojo-http
 
 A native Mojo HTTP server and runtime built around compiler-generated
-coroutines, its own cooperative scheduler, and nonblocking kqueue/epoll I/O.
-Each worker owns its executor and connections.
+coroutines, its own cooperative scheduler, and nonblocking I/O on io_uring
+(epoll and kqueue where it is not available). Each worker owns its executor
+and connections.
+
+![mojo-http's composite score in each of HttpArena's seven families, beside the untuned frameworks of the Flagship and Emerging leagues](docs/images/families-dark.png)
+
+From [HttpArena](https://github.com/http-arena/HttpArena)'s official run of
+this project's entry: one build, the framework's defaults, no setting
+changed between profiles. [Benchmarks](#benchmarks) has every profile.
 
 It is built with **its own toolchain: Mojo 1.2 with this project's compiler
 and standard-library patches**, whose recipe is in this repository
@@ -131,6 +138,36 @@ builder's backend on PostgreSQL, behind the reverse proxy, with a
 WebSocket feed, a summary streamed from another service, and a gRPC side
 generated from its `.proto` file. `pixi run app-check` runs it and checks
 it as one, failures, cancellations and concurrency included.
+
+## Benchmarks
+
+[HttpArena](https://github.com/http-arena/HttpArena) runs every entry on
+one 64-core machine, with the same load and connection counts for each. The
+figures here are from its official run of [this project's
+entry](bench/httparena/README.md) ([pull request
+1893](https://github.com/http-arena/HttpArena/pull/1893)), the same binary
+for all 26 profiles, beside the leaderboard's current results.
+
+Profile by profile, against the best untuned framework that ran each:
+
+![Each of the 26 profiles beside the best untuned framework that ran it: mojo-http is ahead on 21](docs/images/profiles-dark.png)
+
+And in requests per second, beside frameworks in wide use:
+
+![Requests per second on eight profiles, beside ntex, actix, fiber, Vert.x, Drogon, Bun, ASP.NET and others](docs/images/rps-dark.png)
+
+The [benchmark history](bench/README.md) has this project's own
+measurements, workload by workload, and what each change did to them.
+
+## Architecture
+
+Every layer is Mojo, from the io_uring driver to the FastAPI-shaped layer;
+the one outside dependency is AWS-LC, for cryptographic primitives.
+
+![The layers, from the application down to the toolchain, and four of the design's ideas: requests parsed in place, pinned workers that fold onto two cores when idle, backpressure by buffer starvation, a cache-aware buffer pool](docs/images/architecture-dark.png)
+
+[Architecture](docs/ARCHITECTURE.md) describes each layer and the rules
+between them.
 
 ## Included
 
