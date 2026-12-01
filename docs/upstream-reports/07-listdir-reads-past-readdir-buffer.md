@@ -61,7 +61,6 @@ Mojo 1.2.0, macOS 27 arm64.
 
 ### Workaround
 
-mojo-http lists directories with its own `opendir`/`readdir`/`closedir`
-calls (`mojo_http/platform/fs.mojo`, `list_dir`). Each name is read within
-its record, and the calls are declared with the standard library's
-signatures, so a program can use both.
+This project's toolchain repairs `os.listdir` (patch 0055): each name is
+read where it lies, within its own record. Until then mojo-http listed
+directories with its own `opendir`/`readdir`/`closedir` calls.

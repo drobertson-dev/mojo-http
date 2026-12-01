@@ -141,6 +141,11 @@
   and has counted another piece once the reader holds part of the piece
   after it.
 
+- **`mojo_http.platform.fs.list_dir` is gone.** It was there because
+  `std.os.listdir` read past readdir's buffer; the toolchain repairs
+  `listdir` (patch 0055), and the tests and the lint that listed
+  directories with it use the standard library's again.
+
 - **Buffers kept off the stack for Mojo 1.2.0's sake are locals again.**
   Modular's 1.2.0 emits a call that is given the address of a value on
   the stack as one that cannot reach its caller's stack, and the callee

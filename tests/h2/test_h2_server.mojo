@@ -3,7 +3,7 @@
 # whose responses are read back with the decoder. The behaviour in detail
 # (limits, timeouts, flow control, TLS) is checked by scripts/h2-check.sh.
 
-from std.os import makedirs, remove, rmdir
+from std.os import listdir, makedirs, remove, rmdir
 from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -33,7 +33,6 @@ from mojo_http.http import Compress, HttpServer, Request, Response, Router, Serv
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.static import DEFAULT_CACHE_FILE_MAX
 from mojo_http.net import connect
-from mojo_http.platform.fs import list_dir
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
@@ -875,8 +874,8 @@ def append_u32(mut b: ByteBuf, v: Int):
 def open_fds() raises -> Int:
     """The descriptors this process has open."""
     comptime if CompilationTarget.is_macos():
-        return len(list_dir("/dev/fd"))
-    return len(list_dir("/proc/self/fd"))
+        return len(listdir("/dev/fd"))
+    return len(listdir("/proc/self/fd"))
 
 
 def h2c_static_files(cache_file_max: Int) raises:

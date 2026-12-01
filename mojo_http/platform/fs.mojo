@@ -34,8 +34,6 @@ st_nlink (4 + 2 + 2) on macOS."""
 comptime _PATH_MAX = platform_map["PATH_MAX", linux=4096, macos=1024]()
 comptime _STAT_WORDS = (_STAT_SIZE + 16) // 8
 """A `struct stat` on the stack, as Ints for its alignment."""
-comptime _DIRENT_RECLEN_AT = 16
-comptime _DIRENT_NAME_AT = platform_map["DIRENT_NAME_AT", linux=19, macos=21]()
 comptime _S_IFMT = 0o170000
 comptime S_IFDIR = 0o040000
 comptime S_IFREG = 0o100000
@@ -468,45 +466,3 @@ def watchable(path: StringSpan) -> Bool:
         return not _remote_fs(kind)
     else:
         return False
-
-
-def list_dir(path: StringSpan) raises -> List[String]:
-    """The names in a directory, "." and ".." left out, in readdir(3)'s
-    order; invalid UTF-8 becomes U+FFFD. For `std.os.listdir`, which copies
-    a whole `struct dirent` (its name array at full size) out of each
-    record, reading past the end of readdir's buffer when a short record
-    ends it (AddressSanitizer reports it; finding R15). Here a name is read
-    within its own record."""
-    # Declared as the stdlib declares them, pointers in and out: a program
-    # that also uses `std.os` would otherwise fail to link.
-    var z = _cstr(path)
-    var handle = external_call["opendir", OptionalPointer[NoneType, MutUntrackedOrigin]](z.unsafe_ptr())
-    _ = z^
-    if not handle:
-        raise Error(String("can't list ", path))
-    var dir = handle.value()
-    var out = List[String]()
-    while True:
-        var record = external_call["readdir", OptionalPointer[NoneType, MutUntrackedOrigin]](dir)
-        if not record:
-            break
-        var ent = Int(record.value())
-        var name = ent + _DIRENT_NAME_AT
-        var n: Int
-        comptime if CompilationTarget.is_macos():
-            n = Int(Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=ent + 18)[])
-        else:
-            var room = Int(Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=ent + _DIRENT_RECLEN_AT)[])
-            room -= _DIRENT_NAME_AT
-            n = 0
-            while n < room and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name + n)[] != 0:
-                n += 1
-        var text = String(
-            from_utf8_lossy=Span[UInt8, ImmUntrackedOrigin](
-                unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name), length=n
-            )
-        )
-        if text != "." and text != "..":
-            out.append(text^)
-    _ = external_call["closedir", Int32](dir)
-    return out^

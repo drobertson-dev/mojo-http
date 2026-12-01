@@ -84,10 +84,10 @@
 # is right as it stands is silenced with a trailing `# lint: ok`.
 
 from std.collections import Dict
+from std.os import listdir
 from std.os.path import isdir
 from std.sys import argv, exit
 
-from mojo_http.platform.fs import list_dir
 
 
 def is_ident(b: UInt8) -> Bool:
@@ -1050,7 +1050,7 @@ def lint_file(src: Source, all: Known, mut problems: Int):
 
 def walk(path: String, mut files: List[String]) raises:
     if isdir(path):
-        for name in list_dir(path):  # not std.os.listdir (finding R15)
+        for name in listdir(path):
             if name.startswith(".") or name == "crashers" or name == "build":
                 continue
             walk(path + "/" + name, files)

@@ -14,7 +14,7 @@
 # settings), and a client that leaves mid-upload (its file removed too).
 
 from std.ffi import _Global
-from std.os import getenv, remove, rmdir, setenv, stat, symlink, unsetenv
+from std.os import getenv, listdir, remove, rmdir, setenv, stat, symlink, unsetenv
 from std.os.path import exists, islink
 from std.tempfile import gettempdir, mkdtemp
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
@@ -36,7 +36,7 @@ from mojo_http.http.buffer import ByteBuf
 
 comptime BufPtr = Pointer[ByteBuf, MutUntrackedOrigin]
 from mojo_http.net import connect
-from mojo_http.platform.fs import close_file, create_new_file, list_dir
+from mojo_http.platform.fs import close_file, create_new_file
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
@@ -207,7 +207,7 @@ def test_past_a_mebibyte_to_disk() raises:
 def open_descriptors() raises -> Int:
     """How many descriptors the process has open (the listing's own is one
     of them each time)."""
-    return len(list_dir("/dev/fd"))
+    return len(listdir("/dev/fd"))
 
 
 def ones(b: List[UInt8], c: Int) -> Int:
@@ -355,7 +355,7 @@ def test_a_spool_file_is_private_and_newly_named() raises:
     _ = setenv("TMPDIR", dir)
     var first = spooled_path(big)
     var second = spooled_path(big)
-    var left = len(list_dir(dir))
+    var left = len(listdir(dir))
     tmpdir_back(before)
     if left == 0:
         rmdir(dir)
@@ -454,7 +454,7 @@ def test_a_spool_file_whose_name_becomes_a_link_takes_the_rest() raises:
             pass
         whole = StringSlice(unsafe_from_utf8=Span(back)) == big
     _close_spool(s)
-    var left = len(list_dir(dir))  # the name went with the spool, link or not
+    var left = len(listdir(dir))  # the name went with the spool, link or not
     if exists(target):
         remove(target)
     tmpdir_back(before)
@@ -689,10 +689,8 @@ def upload_request(content: String) -> String:
 
 
 def spooled_files() raises -> Int:
-    # list_dir, not std.os.listdir, which reads past readdir's buffer
-    # (finding R15).
     var n = 0
-    for name in list_dir(gettempdir().value()):
+    for name in listdir(gettempdir().value()):
         if name.startswith("mojo-http-upload-"):
             n += 1
     return n
