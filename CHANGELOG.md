@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.0.6 (2026-12-07)
+
+The release after the project's security review (the README's "Security
+review"): the fixes for what it found, entry by entry below, and a
+toolchain with thirty more repairs to Mojo 1.2's compiler and standard
+library (patches 0047 to 0076). Two of those change what a program sees:
+`hash()` of a value differs from one process to the next, and
+`NamedTemporaryFile(name=...)` makes its file new or not at all.
 
 - **The slow-reader test over TLS waits for the sender's first count.**
   `tests/client/test_stream.mojo` let its reader take a first piece and
