@@ -116,15 +116,26 @@ compare with each other, not with HttpArena's leaderboard.
 
 ## Profiles
 
-The profiles the three entries subscribe to: all of HttpArena's but its
-held-connection ones (`connections-1m`, `connections-1m-tls`,
-`connections-5m`), which these entries haven't been run on.
+The profiles the three entries subscribe to: all of HttpArena's but
+`connections-5m` (five million held connections: unscored, and run only for
+the entries on HttpArena's allowlist).
 
 `mojo-http`:
 - `baseline`, `pipelined` and `limited-conn` (HTTP/1.1), and `async`
   (`GET /delay/{ms}` over held connections);
 - `latency-1m` and `latency-10k`: baseline's GET at a fixed offered rate,
   ranked on the CPU it cost the server (zrk, below);
+- `connections-1m` and `connections-1m-tls`: the same GET over keep-alive
+  connections held open, a request on each every four seconds, the fleet
+  grown 100,000 a step to a million (plaintext on 8080, TLS 1.3 on 8081).
+  Scored on how many are held and what holding them costs: CPU a request,
+  memory a connection, median and p99 latency. Nothing in the entry is set
+  for them: the listeners are on every address, there is no connection
+  limit, and the server's default idle timeout is the five seconds the
+  profile asks for at least. Run on a 24 GB machine, in a network namespace
+  of their own: the whole million in plaintext, 400,000 over TLS (the
+  generator's and the kernel's share of a million TLS sessions doesn't fit
+  there);
 - `json-comp` (gzip from `Compress`) and `json-tls`;
 - `8gbit` (a 10 KB echo over TLS, also at a fixed rate) and `static-tls`
   (HTTP/1.1 over TLS);
