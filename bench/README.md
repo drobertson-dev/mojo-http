@@ -3515,3 +3515,145 @@ checks of 122, `mojo-http_nginx` 39 of 39 and `mojo-http_caddy` 24 of 24.
 Since the last run here HttpArena has retired `latency-500k-8cpu` and added
 `connections-1m`, `connections-1m-tls` and `connections-5m`, which these
 entries don't subscribe to and haven't been run on.
+
+## Large responses: a full send queue is written to the socket at once (2026-12-07)
+
+HttpArena's run of 2026-11-30 (v0.0.5 on a Threadripper PRO 3995WX, the server
+on 64 threads of 32 cores) has one pattern in every profile with large responses
+(static-h2 at both connection counts, static-tls, json-h2c): with every thread
+busy this server stops at 12.9 to 14.0 GB/s of responses and the leaders reach
+16 to 23. A worker there has half of a core's 512 KiB of L2; the limit on a
+turn's output (`TURN_SEND_MAX`, a megabyte, above) was sized where a worker had
+a megabyte of its own.
+
+This machine can't show that gap (a Ryzen 7 9800X3D under WSL2, 1 MiB of L2 a
+core and 96 MiB of L3: static-h2 here is 1.17M requests a second on eight
+threads). What it can do is put two workers on a core: the entry's eight
+workers on CPUs 0 to 7 are four cores' sibling pairs. Loads are h2load's from
+`bench/httparena`, in a network namespace of their own, four runs of five
+seconds a point, the variants in order and then reversed; the counters are
+`perf stat`'s for the server's user side.
+
+### The limit swept
+
+Against a megabyte, eight workers on four cores:
+
+| `TURN_SEND_MAX` | static-h2, 256 | static-h2, 1,024 | json-h2c, 1,024 |
+|---|---|---|---|
+| 128 KiB | +4.2% | +19.3% | -13.9% |
+| 256 KiB | +2.8% | +6.9% | -10.3% |
+| 512 KiB | +1.1% | +3.0% | -4.5% |
+| 2 MiB | -3.3% | -3.4% | +1.4% |
+| 16 MiB | -10.7% | -5.2% | -3.6% |
+
+Instructions a request are the same in every row; cycles are what move. 32 and
+64 KiB do no better than 128. With four workers, a core each, 128 KiB is 6 to 7%
+worse than a megabyte on static-h2 too. So no constant serves both loads, and
+the right one depends on whether workers share a core.
+
+### A limit each worker steers for itself: built, and it doesn't work
+
+Each worker compared its limit with half and with twice of it on its own time a
+byte queued, and moved to the cheaper. At samples of 4 ms and of 50 ms the
+workers wandered and nothing was gained. With all workers switched together
+every three seconds the difference is plain, 452 to 465 ns a KiB at 128 KiB
+against 545 to 565 at a megabyte, but it takes 0.25 to 1.25 s to settle after a
+switch, and it is there only when two workers share a core. One worker trying a
+setting for milliseconds measures nothing; a controller would have to move every
+worker at once and hold each trial for seconds.
+
+### What the small limit was buying
+
+A connection's output waits in its queue (`tx_pend`, `_TX_HIGH`: 256 KiB) for
+the worker's next trip to the kernel. On static-h2 a connection has up to 32
+responses to write at once, about 480 KiB: its writer filled the queue, was told
+not yet, and waited a turn. A turn of a megabyte so ended with four full queues
+in four buffers, the first of them long out of a shared core's cache when the
+kernel copied it. A smaller limit made that fewer buffers; it also made every
+other load's turns shorter.
+
+Now a queue that fills with no send in flight is written there and then
+(`IoDriver._tx_through`: `send` with `MSG_DONTWAIT`). If the socket took it all,
+the writer goes on into the same storage; if it took part or nothing, the rest
+is the queued send's, which waits for room, as before. A queue that never fills
+is sent as it was: json-h2c's batches, and every HTTP/1.1 response in these
+profiles.
+
+Main (`ed29b99`) against the change:
+
+| Eight workers, two a core | Requests a second | CPU a request | Cycles a request | Memory |
+|---|---|---|---|---|
+| static-h2, 1,024 | 875k to 952k | 9.07 to 8.02 us | 31.1k to 26.7k | 602 to 501 MiB |
+| static-h2, 256 | 1,149k to 1,158k | 6.31 to 6.10 us | 19.3k to 18.6k | 296 to 225 MiB |
+| json-h2c, 1,024 | 2,873k to 2,873k | 2.77 to 2.77 us | 10.55k to 10.54k | 161 to 162 MiB |
+| json-h2c, 4,096 | 2,738k to 2,733k | 2.91 to 2.92 us | 11.02k to 11.03k | 286 to 287 MiB |
+
+| Four workers, a core each | Requests a second | Cycles a request |
+|---|---|---|
+| static-h2, 1,024 | 596k to 600k | 19.2k to 20.0k |
+| static-h2, 256 | 670k to 699k | 15.3k to 15.1k |
+| json-h2c, 1,024 | 1,674k to 1,679k | 7.9k to 7.9k |
+
+With eight workers the server is not the limit on static-h2 here (it idles part
+of a core waiting for h2load), so the rate says less than the CPU a request
+does. At 1,024 connections the changed server's runs fall in two groups, about
+890k requests a second at 7.0 to 7.4 us and 950k to 990k at 8.1 to 8.4; main's
+are all at 9.0 to 9.1. With four workers the server is the limit, and the rate
+is the measure.
+
+With the change the turn's limit matters little to static-h2 (128 KiB, 1 MiB
+and 4 MiB: 7.68, 7.85 and 8.24 us a request at 1,024 connections) and json-h2c
+still wants a megabyte or more, so `TURN_SEND_MAX` stays where it was and
+nothing is steered.
+
+static-tls is not helped: an HTTP/1.1 connection has one 15 KiB response to
+write, which fills no queue (336k requests a second before and after; wrk is
+the limit here). Its instructions a request are the same with four workers and
+with eight, 25k to 26k, while its cycles go from 13.1k to 23.7k and its cache
+misses from 249 to 528: that load's cost on a shared core is somewhere else,
+not yet found.
+
+### One writer's turn
+
+A writer whose reader keeps up would never find its queue full, and never give
+up its turn. So a source writes through `_THROUGH_MAX` times (four queues, a
+megabyte) and then waits for the ring like any full queue; the count starts
+again when the ring has its sends (`_rearm`).
+
+The first bound tried was the turn's: no writing through once the turn had
+queued `TURN_SEND_MAX`. With eight workers it cost nothing. With four it was
+9.7% and 8.5% slower than main on static-h2 (596k to 538k, 666k to 609k), where
+the change without a bound is level or ahead. Counters in the driver, a worker
+and a second: 4,267 queues written through, 3,343 refused and their writers
+parked, 9,108 sends through the ring of 137 KiB on average; without the bound
+7,633 written through, none parked, 4,811 sends of 117 KiB. A writer stopped at
+the turn's limit sends the rest of its batch a turn later as a small send of
+its own, and the kernel's cost on this path is by the segment: `TCPOrigDataSent`
+against the bytes gives 49 KiB a data segment for main, 51.6 without a bound and
+44.7 with the turn's, and the rates stand in the same proportion (0.912 against
+0.909). The bound that is in is a source's own, which the profiles' batches
+never reach: with four workers +0.7% and +4.4% on static-h2 against main, as
+without one.
+
+### Tried and left out
+
+| | |
+|---|---|
+| Writing through at 64 KiB, every queue | json-h2c -13%: a system call a batch where the ring took them all in one |
+| The full queue handed to the ring at once, not to `send` | +6.5% on static-h2 at 1,024 and no more: the buffer is the kernel's until its completion is reaped |
+| The emptied queue's storage back to the pool at once | Slower: the next record takes a small buffer and grows it |
+| TLS records written through from 64 or 128 KiB | The same CPU a request, a lower rate |
+| `MSG_MORE` on a write that more follows | +1.5% with four workers, inside the noise, and a tail the kernel then holds needs a flush when nothing follows after all |
+
+### Every profile
+
+Main against the change (as it was before the bound, which no profile reaches),
+order old, new, new, old: the median of 33 settings is -0.2% and +0.1% in the
+two pairs. The largest differences are the run's own: fortunes -6.5% and +11.0%
+(main against main: -9.9%), echo-ws at 16,384 +10.8% and +0.5% (main against
+main: +10.5%). limited-conn is +3.3% and +3.8%, a load whose responses never
+fill a queue: not this change's doing, and not explained.
+
+What this is worth on the hardware of the official run is not known: the
+mechanism is the one that hardware's caches make dearer, but nothing here
+measures by how much.

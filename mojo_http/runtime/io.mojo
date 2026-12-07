@@ -55,8 +55,18 @@ from what queued meanwhile. A queue becomes a send just before the
 ring's entries go to the kernel (`_rearm`), not when its first bytes
 arrive, so everything a turn of the worker's tasks wrote goes in one
 (TLS writes a batch record by record: handed over at the first, a batch
-went as that record alone and then the rest). Past _TX_HIGH queued,
-`uring_send` says not yet and the writer waits. A failed send fails the ones after. Every
+went as that record alone and then the rest). A queue that reaches
+_TX_HIGH doesn't wait for that: with no send in flight it is written to
+the socket there and then (`_tx_through`, a send(2) that doesn't wait), and
+if the socket took it all the writer goes on into the same storage
+(_THROUGH_MAX times at most before the ring has the source's sends again:
+a writer whose peer keeps up must give up its turn too). A
+large response so leaves a quarter of a megabyte at a time, each piece
+taken by the kernel while it is still in the core's cache, and through one
+warm buffer, where a turn's worth of full queues were as many buffers, all
+cold by the time the kernel read them. What the socket didn't take stays
+queued, `uring_send` says not yet and the writer waits for a send that
+waits for room. A failed send fails the ones after. Every
 operation is an entry in the driver's table (`ops`), its user data that
 entry's index and a sequence number, and a completion for a source since
 closed (its generation moved on) only frees the entry. A close cancels
@@ -86,7 +96,7 @@ from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
-from mojo_http.platform.socket import PEEK_EOF, PEEK_ERROR, PEEK_NONE, SHUT_WR, Ipv6, sys_close, sys_peek, sys_shutdown
+from mojo_http.platform.socket import EINTR, PEEK_EOF, PEEK_ERROR, PEEK_NONE, SHUT_WR, Ipv6, errno, sys_close, sys_peek, sys_send_now, sys_shutdown
 from mojo_http.platform.uring import (
     OP_ASYNC_CANCEL,
     OP_POLL_ADD,
@@ -171,6 +181,9 @@ struct IoSource(Movable):
     var tx_wait: Bool
     """The socket's buffer was full for the last send: the next waits for room
     (`_tx_issue`), until one goes whole."""
+    var tx_thru: UInt8
+    """Times the queue has been written through (`_tx_through`) since the
+    ring last took the source's sends (`_rearm`)."""
     var connecting: Bool
     """A nonblocking connect() is in progress."""
     var borrowed: Bool
@@ -244,6 +257,7 @@ struct IoSource(Movable):
         self.tx_full = False
         self.tx_kicked = False
         self.tx_wait = False
+        self.tx_thru = 0
 
     @always_inline
     def set_reader(mut self, tok: WaitToken):
@@ -344,6 +358,9 @@ comptime TURN_SEND_MAX = 1024 * 1024
 """`IoDriver.turn_bytes`' limit: about what a core's own cache holds."""
 comptime _TX_HIGH = 256 * 1024
 """Queued bytes past which `uring_send` says not yet."""
+comptime _THROUGH_MAX = TURN_SEND_MAX // _TX_HIGH
+"""Full queues one source writes through (`_tx_through`) between two trips
+to the ring: a turn's limit of them."""
 comptime URING_TX_SLACK = 2 * _TX_HIGH
 """How many bytes an io_uring source may take beyond what its socket has:
 the send in flight and the queue behind it (write-behind: module docs)."""
@@ -571,6 +588,7 @@ struct IoDriver(Movable):
         s[].tx_full = False
         s[].tx_kicked = False
         s[].tx_wait = False
+        s[].tx_thru = 0
         return addr
 
     def open_uring(mut self, fd: Int, executor: Int) -> Int:
@@ -778,6 +796,10 @@ struct IoDriver(Movable):
         if s[].tx_err != 0:
             return s[].tx_err
         var room = _TX_HIGH - s[].tx_pend.readable()
+        if room <= 0 and self._tx_through(src):
+            room = _TX_HIGH
+        if s[].tx_err != 0:
+            return s[].tx_err
         if room <= 0:
             s[].writable = False
             s[].tx_full = True
@@ -828,6 +850,10 @@ struct IoDriver(Movable):
         if s[].tx_err != 0:
             return s[].tx_err
         var held = s[].tx_pend.readable()
+        if held > 0 and held + n > _TX_HIGH and self._tx_through(src):
+            held = 0
+        if s[].tx_err != 0:
+            return s[].tx_err
         if held > 0 and held + n > _TX_HIGH:
             # Kept within _TX_HIGH: the largest buffer the pool keeps, so a full
             # queue never grows past it (a copy of all it holds, into storage
@@ -855,6 +881,52 @@ struct IoDriver(Movable):
         if s[].tx_err == 0:
             self.bufs.take(s[].tx_pend, min(n, _TX_HIGH), 0)
 
+    @no_inline
+    def _tx_through(mut self, src: Int) -> Bool:
+        """The source's queue is full: write it to the socket now, without
+        waiting, if no send is in flight ahead of it. True if all of it went:
+        the queue is empty and keeps its storage, still in the cache, for what
+        its writer queues next. False if not: a send is in flight, the last
+        one found the socket full (`tx_wait`: this one would too), or the
+        socket took a part or nothing; the rest goes as queued bytes do, by a
+        send that waits for room. An error is the source's, as a failed
+        send's is (`tx_err`).
+
+        _THROUGH_MAX times at most between two trips to the ring: after that
+        the queue waits for the ring, its writer for the queue, and the worker
+        goes to the kernel and to its other tasks (those bytes alone are the
+        turn's limit, `turn_bytes`). A writer whose peer reads as fast as it
+        writes would otherwise never find a full queue, and so never give up
+        its turn. The count is the source's own, not the turn's: stopping
+        every writer once the turn had queued its limit cut their batches in
+        two, a small send more for each, and cost a tenth of the rate where a
+        worker has a core to itself (bench/README.md).
+
+        The bytes are in order either way: nothing of this source's is in the
+        kernel's hands when this writes, and what it leaves is the front of
+        the queue."""
+        var s = src_at(src)
+        if s[].tx_op != 0 or s[].tx_wait or s[].tx_err != 0 or s[].tx_thru >= _THROUGH_MAX:
+            return False
+        var n = s[].tx_pend.readable()
+        var k = sys_send_now(Int32(s[].fd), s[].tx_pend.read_ptr(), n)
+        if k == n:
+            s[].tx_pend.clear()
+            s[].tx_thru += 1
+            return True
+        if k >= 0:
+            s[].tx_pend.consume(k)
+            s[].tx_wait = True
+            return False
+        var e = errno()
+        if e == _EAGAIN:
+            s[].tx_wait = True
+        elif e != EINTR:
+            s[].tx_err = errno_code(e)
+            s[].err = True
+            s[].tx_pend.clear()
+        return False
+
     @always_inline
     def _tx_kick(mut self, src: Int):
         """The source has bytes queued: with no send in flight, its queue is
@@ -879,6 +951,9 @@ struct IoDriver(Movable):
         send that didn't go whole is finished by one that waits (`tx_wait`)."""
         var s = src_at(src)
         if s[].tx_pend.readable() == 0:
+            # Written through since it was queued (`_tx_through`): its storage
+            # back to the pool, as a finished send's goes.
+            self.bufs.give(s[].tx_pend)
             return
         var e = self._sqe()
         if e == 0:
@@ -1201,6 +1276,7 @@ struct IoDriver(Movable):
                 var src = self.tx_kick[k]
                 var s = src_at(src)
                 s[].tx_kicked = False
+                s[].tx_thru = 0
                 if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
                     self._tx_issue(src, now)
             if len(self.tx_kick) == kicked:

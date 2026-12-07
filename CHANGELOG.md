@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- **A full send queue is written to the socket at once.** What a
+  connection's tasks write waits in its queue, 256 KiB at most, until
+  its worker next goes to the kernel. A writer with more than that (a
+  large response, or a burst of them on one HTTP/2 connection) stopped at
+  the full queue and waited a turn, so a busy worker ended a turn with
+  several full queues, each in a buffer of its own and out of the core's
+  cache by the time the kernel copied it. A full queue with no send ahead
+  of it is now written with a `send` that doesn't wait: if the socket
+  takes all of it the writer carries on into the same buffer, and if not,
+  the rest goes as before, by the queued send that waits for room. One
+  connection does so four times at most (a megabyte) before its worker
+  has been to the kernel again, so a writer whose reader keeps up still
+  gives up its turn. Responses that fit a queue are sent as they were.
+  On the development machine, 15 KiB static files over HTTP/2 and TLS
+  cost 12% less CPU a request at 1,024 connections and 3% less at 256
+  with two workers on a core, in a sixth to a quarter less memory; with
+  a core a worker the rate is 1% and 4% higher. JSON over HTTP/2 and
+  every HTTP/1.1 load are unchanged. `bench/README.md` has the
+  measurements, what led here and what was tried and left out.
+
+- **The HttpArena entry runs the held-connection profiles.**
+  `bench/httparena/meta.json` lists `connections-1m` and
+  `connections-1m-tls` (25 tests); the entry's README says what was run
+  here.
+
 ## 0.0.6 (2026-12-07)
 
 The release after the project's security review (the README's "Security

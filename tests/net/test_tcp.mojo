@@ -17,10 +17,10 @@ from mojo_http.net import (
     connect,
 )
 from mojo_http.net.transport import TcpTransport, WANT_READ
-from mojo_http.platform.socket import ECONNREFUSED
+from mojo_http.platform.socket import ECONNREFUSED, SO_SNDBUF, SOL_SOCKET, sys_setsockopt_int
 from mojo_http.runtime.executor import current_executor
 from mojo_http.platform.uring import Uring
-from mojo_http.runtime.io import _BUF_GROUP, _RING_BUFFER, _RING_BUFFERS, _RING_CQ, _RING_ENTRIES, _RING_START, src_at
+from mojo_http.runtime.io import _BUF_GROUP, _RING_BUFFER, _RING_BUFFERS, _RING_CQ, _RING_ENTRIES, _RING_START, _THROUGH_MAX, TURN_SEND_MAX, URING_TX_SLACK, src_at
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn, yield_now
 
 comptime Buf = Pointer[UInt8, MutUntrackedOrigin]
@@ -573,6 +573,12 @@ def _send_in_flight(s: TcpStream) -> Bool:
     return src_at(s.src)[].tx_op != 0
 
 
+@no_inline
+def _queued(s: TcpStream) -> Int:
+    """Bytes in the connection's send queue, no send holding them yet."""
+    return src_at(s.src)[].tx_pend.readable()
+
+
 __async def silent_client(port: Int, closed: Channel[Int]) -> Int:
     """Connect, read nothing, and leave once the server side has closed."""
     var c = __await connect("127.0.0.1", port)
@@ -925,6 +931,128 @@ def test_small_sends_to_a_peer_not_reading_arrive_whole() raises:
     assert_equal(code, 0)
 
 
+comptime _THROUGH_TOTAL = 8 * 1024 * 1024
+
+
+@no_inline
+def _send_more(s: TcpStream, buf: Buf, sent: Pointer[Int, MutUntrackedOrigin]) -> Bool:
+    """The pattern's next piece, as much of it as the queue took (a queue
+    written through in part has room for less than a piece): `sent[]` counts
+    it. False when none was taken."""
+    var n = min(_PIECE, _THROUGH_TOTAL - sent[])
+    fill_pattern(buf, n, sent[], 11)
+    var k = TcpTransport.send(s.src, s.gen, 0, Int(buf), n)
+    if k <= 0:
+        return False
+    sent[] += k
+    return True
+
+
+__async def full_queue_case(turn_had: Bool) -> Int:
+    """A writer that queues without waiting, far more than its connection's
+    queue holds (half of URING_TX_SLACK), to a reader that doesn't read yet.
+    A full queue with no send in flight is written to the socket there and
+    then, so in its first step, before any trip to the ring, part of what
+    the writer had taken has left the queue; and it has had no more taken
+    than the turn's limit and a queue, whatever room the socket has. With
+    `turn_had` the connection has written through as often as it may before
+    the ring has its sends again: its queue then fills once and waits for
+    the ring, as every full queue did.
+    Turn after turn the socket fills; from there what is queued waits for a
+    send that waits, and the rest follows once the reader reads. Every byte
+    must arrive once, in order. 0, or which check failed; -100 if not on
+    io_uring here."""
+    comptime if CompilationTarget.is_linux():
+        current_executor()[].io.main_wait = True
+        current_executor()[].io.uring_wanted = True
+    var l = listen_any()
+    if l.src == 0:
+        return -1
+    var go = Channel[Int].create(1)
+    var results = Channel[Int].create(2)
+    var reader = spawn(late_reader(l.local_port(), go, results))
+    var a = __await l.accept()
+    if not a.ok():
+        return -2
+    var s = a.stream
+    var buf = unsafe_alloc[UInt8](_PIECE)
+    var sent = unsafe_alloc[Int](1)  # in memory: read after a loop that suspends
+    sent[] = 0
+    var code = -100
+    if _uring_of(s):
+        code = 0
+        # Room for the turn's limit where the system allows it (it grants what
+        # its own limit does: the checks hold for any size).
+        _ = sys_setsockopt_int(Int32(src_at(s.src)[].fd), SOL_SOCKET, SO_SNDBUF, 1024 * 1024)
+        if turn_had:
+            src_at(s.src)[].tx_thru = _THROUGH_MAX
+        # One step, no turn given up: only what is written through leaves.
+        while sent[] < _THROUGH_TOTAL and _send_more(s, buf, sent):
+            pass
+        var queue = URING_TX_SLACK // 2
+        if turn_had:
+            if sent[] != queue:
+                code = 7  # written through again, its turn already had
+        elif _queued(s) == sent[]:
+            code = 1  # all of it is still queued: nothing went through
+        elif sent[] > TURN_SEND_MAX + queue:
+            code = 8  # the writer went on past its turn
+        if code == 0 and _send_in_flight(s):
+            code = 3  # a send was handed to the ring within the step
+        # Turn after turn, the reader not reading yet, until the socket is
+        # full: nothing more taken for 50 ms.
+        var quiet = 0
+        while code == 0 and sent[] < _THROUGH_TOTAL and quiet < 50:
+            if _send_more(s, buf, sent):
+                quiet = 0
+            else:
+                _ = __await sleep_ms(1)
+                quiet += 1
+        if code == 0 and sent[] == _THROUGH_TOTAL:
+            code = 2  # the socket never filled: a write taken in part isn't tested
+        _ = go.try_send(_THROUGH_TOTAL)  # the reader reads from here
+        var waits = 0
+        while code == 0 and sent[] < _THROUGH_TOTAL and waits < 20000:
+            if not _send_more(s, buf, sent):
+                _ = __await sleep_ms(1)
+                waits += 1
+        if code == 0 and sent[] < _THROUGH_TOTAL:
+            code = 4
+    else:
+        _ = go.try_send(0)
+    s.shutdown_write()
+    _ = __await results.ready()
+    if results.pop() != 1 and code == 0:
+        code = 5  # bytes lost, repeated or out of order
+    _ = __await results.ready()
+    if results.pop() != 0 and code == 0:
+        code = 6  # more came than was sent
+    _ = __await reader^.join()
+    buf.unsafe_free()
+    sent.unsafe_free()
+    s.close()
+    l.close()
+    go.free()
+    results.free()
+    return code
+
+
+def test_a_full_queue_is_written_to_the_socket_at_once() raises:
+    var rt = Runtime()
+    var code = rt.block_on(full_queue_case(False))
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
+def test_a_full_queue_waits_once_its_writer_has_had_a_turn() raises:
+    var rt = Runtime()
+    var code = rt.block_on(full_queue_case(True))
+    if code == -100:
+        return  # not on io_uring here
+    assert_equal(code, 0)
+
+
 __async def nap_took(ms: Int) -> Int:
     var t0 = now_ns()
     _ = __await sleep_ms(ms)
@@ -1120,5 +1248,7 @@ def main() raises:
         suite.skip[test_a_connection_not_being_read_holds_none_of_the_rings_buffers]()
         suite.skip[test_a_lingering_send_limits_a_quiet_workers_wait]()
         suite.skip[test_small_sends_to_a_peer_not_reading_arrive_whole]()
+        suite.skip[test_a_full_queue_is_written_to_the_socket_at_once]()
+        suite.skip[test_a_full_queue_waits_once_its_writer_has_had_a_turn]()
         suite.skip[test_a_far_deadline_wakes_a_worker_waiting_in_its_ring]()
     suite^.run()

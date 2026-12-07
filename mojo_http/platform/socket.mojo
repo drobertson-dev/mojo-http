@@ -33,6 +33,8 @@ comptime MSG_NOSIGNAL = c_int(platform_map["MSG_NOSIGNAL", linux=0x4000, macos=0
 isn't enough on macOS: XNU refuses socket options (EINVAL) on a socket
 already shut down both ways, so a client that resets before it is accepted
 leaves a socket without the option."""
+comptime MSG_DONTWAIT = c_int(platform_map["MSG_DONTWAIT", linux=0x40, macos=0x80]())
+"""This send doesn't wait for room, whatever the socket's mode."""
 comptime F_GETFL = c_int(3)
 comptime F_SETFL = c_int(4)
 comptime O_NONBLOCK = c_int(platform_map["O_NONBLOCK", linux=0o4000, macos=4]())
@@ -536,6 +538,13 @@ def sys_peek(fd: c_int) -> Int:
 @always_inline
 def sys_send(fd: c_int, buf: Int, len: Int) -> Int:
     return external_call["send", Int](fd, buf, len, MSG_NOSIGNAL)
+
+
+@always_inline
+def sys_send_now(fd: c_int, buf: Int, len: Int) -> Int:
+    """send(2) that doesn't wait for room, whatever the socket's own mode:
+    the bytes taken, or -1 (errno; EAGAIN for none)."""
+    return external_call["send", Int](fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT)
 
 
 @always_inline

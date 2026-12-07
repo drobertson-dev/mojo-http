@@ -145,7 +145,9 @@ yet.
   64 KiB waiting that way is not received from again until it reads. Sends
   are write-behind (taken at once, sent from the driver's own
   copy, one at a time per connection; TLS seals its records straight into
-  that copy), and a connection closed with bytes still going lingers until
+  that copy; a copy that fills, 256 KiB, is written to the socket there and
+  then if the socket has room, so a large response leaves through one warm
+  buffer), and a connection closed with bytes still going lingers until
   they're sent. `runtime/io.mojo` has the
   details; `ServerConfig.io_uring` (on by default) or
   `MOJO_HTTP_IO_URING=0` turns it off.
