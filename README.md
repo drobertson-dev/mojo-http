@@ -20,7 +20,8 @@ Modular's own 1.2.0 release does not build this code.
 
 The toolchain is a bridge, not a fork. Each patch repairs one fault of
 Modular's release and has a reproduction that Modular's own compiler can
-be run against, so at every Mojo release the toolchain moves to it, the
+be run against (those of a few recent repairs are kept back while Modular
+looks at them), so at every Mojo release the toolchain moves to it, the
 patches that release has made unnecessary are dropped, and the rest are
 carried over. When a release of Modular's builds this code and gets every
 reproduction right, the project goes back to Modular's compiler and the
@@ -220,6 +221,29 @@ The [protocol profile](docs/PROTOCOLS.md) records the implemented bounds and
 omissions. The [benchmark history](bench/README.md) includes workloads and
 measured limits; local loopback results are not deployment performance
 guarantees.
+
+## Security review
+
+Before 0.0.6 the whole project went through a security audit and
+adversarial review by Anthropic's Claude Mythos model, run in an isolated
+environment under Anthropic's Cyber Verification Program. It covered the
+protocol implementations (HTTP/1.1, HTTP/2 and gRPC, QUIC and HTTP/3,
+TLS 1.3, WebSockets), the runtime, the application layer and the ASGI
+bridge, the outbound clients, and the compiler and standard library the
+project is built with. It went in rounds: a review, the fixes, then an
+independent check of the findings and their fixes.
+
+- What it found in this project's own code is fixed and tested; the
+  [changelog](CHANGELOG.md) describes each fix. The few costs that remain
+  by design are documented where they apply, as the cost of some
+  unanchored patterns is in the [API guide](docs/API.md).
+- What it found in Mojo 1.2.0's compiler and standard library is repaired
+  in this project's [toolchain](toolchain/README.md), which builds
+  everything here and every package released from here, and has been
+  passed on to Modular.
+
+[SECURITY.md](SECURITY.md) lists the other checks behind the code and says
+how to report a vulnerability.
 
 ## Development commands
 
