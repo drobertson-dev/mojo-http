@@ -77,6 +77,8 @@ lists it:
 - Pydantic's integers are unbounded; here they are 64-bit
   (`int_parsing_size` past them).
 - Pydantic drops leading zeros before a sign (`"0-1"` is -1).
+- Pydantic drops a run of underscores with the leading zeros (`"0__3"` is 3,
+  where `"1__3"` is refused).
 - Python's json reads `NaN` and `Infinity`, which aren't JSON, and takes a
   body with a NUL in its first two bytes for UTF-16 or UTF-32.
 - FastAPI fails with a 500 to write a response holding infinity, NaN or a

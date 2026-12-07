@@ -560,6 +560,9 @@ def fuzz_scalars(oracle, rng, n, seed):
         if kind == "int" and "ok" in ref and re.match(r"^\s*0+[-+]", text):
             f.known["Pydantic drops leading zeros before a sign (\"0-1\" is -1)"] += 1
             continue
+        if kind == "int" and "ok" in ref and re.match(r"^\s*[-+]?0[0_]*__", text):
+            f.known["Pydantic drops a run of underscores with the leading zeros (\"0__3\" is 3)"] += 1
+            continue
         f.add(f"{kind}: {ref.get('type', 'ok')} vs {ours.get('type', 'ok')}", {"seed": seed, "it": it, "kind": kind, "text": text, "pydantic": ref, "ours": ours})
     return f
 

@@ -1327,6 +1327,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | an integer past 64 bits, as text ("-9223372036854775809") | accepted where any integer is (Pydantic's are unbounded); an IntEnum's error echoes the number it parsed | `int_parsing_size` (integers are 64-bit), echoing the text as sent |
 | text that isn't UTF-8 in a form part, name or filename | decoded as Latin-1 (Starlette's fallback) | its bad bytes as U+FFFD, as everywhere else |
 | `"0-1"` as an integer | -1: Pydantic drops leading zeros before the sign | `int_parsing` |
+| `"0__3"` as an integer | 3: Pydantic drops a run of underscores with the leading zeros (it refuses `"1__3"`) | `int_parsing` |
 | `NaN`, `Infinity` in a JSON body, or a body whose first two bytes hold a NUL | read: Python's json takes them, and the NUL for UTF-16 or UTF-32 | malformed JSON: JSON is UTF-8, and has no such tokens |
 | a response or 422 holding infinity, NaN or a lone surrogate (`"\ud800"`) | 500: FastAPI can't write it | the 422, or the response, with U+FFFD for the surrogate |
 | a lone surrogate in the key of a `Map` (`{"\ud800a": 1}`) | written back as three bytes that aren't UTF-8 | U+FFFD for the surrogate, as everywhere else |
