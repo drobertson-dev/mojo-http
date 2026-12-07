@@ -1,0 +1,102 @@
+diff --git a/Mojo/stdlib/std/os/os.mojo b/Mojo/stdlib/std/os/os.mojo
+--- a/Mojo/stdlib/std/os/os.mojo
++++ b/Mojo/stdlib/std/os/os.mojo
+@@ -58,6 +58,8 @@
+ 
+ struct _dirent_linux(Copyable):
+     comptime MAX_NAME_SIZE = 256
++    comptime NAME_OFFSET = 19
++    """Where `name` begins in a record: the size of the fields before it."""
+     var d_ino: Int64
+     """File serial number."""
+     var d_off: Int64
+@@ -146,14 +148,19 @@
+             ](self._handle)
+             if not ep:
+                 break
+-            ref name = ep.unsafe_value().unsafe_take_pointee().name
+-            var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
++            # What readdir gives is a record of `d_reclen` bytes in its own
++            # buffer, not a whole `_dirent_linux`: the name is read where it
++            # is, and no further than its record goes.
++            ref entry = ep.unsafe_value()[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
++            var room = min(
++                Int(entry.d_reclen) - _dirent_linux.NAME_OFFSET,
++                _dirent_linux.MAX_NAME_SIZE,
++            )
+             var name_str = StringSlice(
+                 unsafe_from_utf8=Span(
+                     unsafe_ptr=name_ptr,
+-                    length=Int(
+-                        _unsafe_strlen(name_ptr, _dirent_linux.MAX_NAME_SIZE)
+-                    ),
++                    length=Int(_unsafe_strlen(name_ptr, room)),
+                 )
+             )
+             if name_str == "." or name_str == "..":
+@@ -176,13 +183,15 @@
+             ](self._handle)
+             if not ep:
+                 break
+-            ref name = ep.unsafe_value().unsafe_take_pointee().name
+-            var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
++            # As on Linux, a record is shorter than a whole `_dirent_macos`.
++            # Its name is `d_namlen` bytes long.
++            ref entry = ep.unsafe_value()[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
+             var name_str = StringSlice(
+                 unsafe_from_utf8=Span(
+                     unsafe_ptr=name_ptr,
+-                    length=Int(
+-                        _unsafe_strlen(name_ptr, _dirent_macos.MAX_NAME_SIZE)
++                    length=min(
++                        Int(entry.d_namlen), _dirent_macos.MAX_NAME_SIZE - 1
+                     ),
+                 )
+             )
+diff --git a/Mojo/stdlib/test/os/test_listdir.mojo b/Mojo/stdlib/test/os/test_listdir.mojo
+--- a/Mojo/stdlib/test/os/test_listdir.mojo
++++ b/Mojo/stdlib/test/os/test_listdir.mojo
+@@ -11,10 +11,11 @@
+ # limitations under the License.
+ # ===----------------------------------------------------------------------=== #
+ 
+-from std.os import listdir
++from std.os import listdir, remove, rmdir
+ from std.pathlib import Path
++from std.tempfile import mkdtemp
+ 
+-from std.testing import TestSuite, assert_true
++from std.testing import TestSuite, assert_equal, assert_true
+ 
+ 
+ def test_listdir() raises:
+@@ -22,5 +23,27 @@
+     assert_true(len(ls) > 0)
+ 
+ 
++def test_listdir_many_entries() raises:
++    """Every name of a directory large enough to fill readdir's buffer
++    several times. A record at the end of that buffer is shorter than a whole
++    `dirent`, and is read within itself (a sanitizer build reports a read
++    past it)."""
++    comptime COUNT = 1200
++    var dir = mkdtemp()
++    for i in range(COUNT):
++        with open(String(dir, "/entry-", i), "w") as f:
++            f.write("")
++    var names = listdir(dir)
++    assert_equal(len(names), COUNT)
++    var seen = List[Bool](length=COUNT, fill=False)
++    for name in names:
++        assert_true(name.startswith("entry-"))
++        seen[Int(name[byte=6:])] = True
++    for i in range(COUNT):
++        assert_true(seen[i])
++        remove(String(dir, "/entry-", i))
++    rmdir(dir)
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

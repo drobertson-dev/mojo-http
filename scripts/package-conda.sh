@@ -13,7 +13,7 @@
 # The archive is fetched from its release if it is not on disk, and checked
 # and unpacked by toolchain/dist.py, whose tree is the toolchain package's
 # source. The toolchain's version is Mojo's with the pin's revision
-# (1.2.0.1), and its build string carries the recipe's hash.
+# (1.2.0.2), and its build string carries the recipe's hash.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"

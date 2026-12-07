@@ -1,0 +1,44 @@
+diff --git a/Mojo/lib/Transforms/SimplifyCF.cpp b/Mojo/lib/Transforms/SimplifyCF.cpp
+--- a/Mojo/lib/Transforms/SimplifyCF.cpp
++++ b/Mojo/lib/Transforms/SimplifyCF.cpp
+@@ -155,6 +155,11 @@
+     // subsequent operations are erased.
+     b.inlineBlockBefore(&body, loop, loop.getOperands());
+     Block *toErase = b.splitBlock(loop->getBlock(), loop->getIterator());
++    // The operations after the loop go with it. A `lit.try` among them is
++    // still listed in `triesInOrder`, which is walked after the loops: it
++    // must not be taken for one to elide once it is erased.
++    for (Operation &dead : *toErase)
++      dead.walk([&](LIT::TryOp tryOp) { elidableTries.erase(tryOp); });
+     b.eraseBlock(toErase);
+     return true;
+   }
+diff --git a/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir b/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
+--- a/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
++++ b/Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir
+@@ -689,3 +689,25 @@
+   }
+   hlcf.return
+ }
++
++// A loop that every pass leaves by returning takes the rest of its block with
++// it. A `lit.try` among what is erased is no longer one to elide.
++// CHECK-LABEL: @try_after_loop_that_returns
++kgen.func @try_after_loop_that_returns(%arg0: index) -> index {
++  // CHECK-NEXT: foo.op
++  // CHECK-NEXT: hlcf.return %arg0
++  // CHECK-NEXT: }
++  hlcf.loop {
++    "foo.op"() : () -> ()
++    hlcf.return %arg0 : index
++  }
++  lit.try "try0" {
++    "bar.op"() : () -> ()
++    lit.try.yield
++  } except (%e: index) {
++    lit.try.yield
++  } else {
++    lit.try.yield
++  }
++  hlcf.return %arg0 : index
++}

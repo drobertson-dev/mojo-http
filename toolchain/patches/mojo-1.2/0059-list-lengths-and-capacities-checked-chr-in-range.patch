@@ -1,0 +1,57 @@
+diff --git a/Mojo/stdlib/std/collections/list.mojo b/Mojo/stdlib/std/collections/list.mojo
+--- a/Mojo/stdlib/std/collections/list.mojo
++++ b/Mojo/stdlib/std/collections/list.mojo
+@@ -1234,6 +1234,10 @@
+         # numbers.shrink(8)               # Error: new size is bigger than current
+         ```
+         """
++        # A length below zero is no length: with one, every index would pass
++        # the bounds check, which compares as unsigned numbers.
++        if new_length < 0:
++            abort("List.shrink: the new length is negative")
+         if len(self) < new_length:
+             abort(
+                 "You are calling List.shrink with a new_size bigger than the"
+diff --git a/Mojo/stdlib/std/collections/string/string.mojo b/Mojo/stdlib/std/collections/string/string.mojo
+--- a/Mojo/stdlib/std/collections/string/string.mojo
++++ b/Mojo/stdlib/std/collections/string/string.mojo
+@@ -2384,6 +2384,13 @@
+     print(chr(97), chr(8364)) # "a €"
+     ```
+     """
++    # A number below zero or past the last code point is none. (Left to the
++    # conversions below, one would wrap into range: a negative number into a
++    # byte that is no character by itself.)
++    if c < 0 or c > 0x10FFFF:
++        # TODO: Raise ValueError instead.
++        abort(t"chr({c}) is not a valid Unicode codepoint")
++
+     if c <= _LARGEST_UNICODE_ASCII_BYTE:
+         return _unsafe_chr_ascii(UInt8(c))
+ 
+diff --git a/Mojo/stdlib/std/memory/alloc.mojo b/Mojo/stdlib/std/memory/alloc.mojo
+--- a/Mojo/stdlib/std/memory/alloc.mojo
++++ b/Mojo/stdlib/std/memory/alloc.mojo
+@@ -837,6 +837,11 @@
+         "]() count must be non-negative: ",
+         Int(count),
+     )
++    # The byte count is a product. One that passes the largest `Int` wraps,
++    # and the storage would be smaller than `count` elements.
++    comptime if size_of_t > 1:
++        if unlikely(count > Int.MAX // size_of_t):
++            abort("alloc: the elements are more bytes than can be allocated")
+     var pointer = _malloc[type](size_of_t * count, alignment=alignment)
+     if unlikely(not pointer):
+         abort("alloc failed: returned a null pointer")
+@@ -892,6 +897,10 @@
+             unsafe_owned_ptr=Pointer[T, MutUntrackedOrigin].unsafe_dangling()
+         ).unsafe_with_layout(layout)
+     else:
++        # The byte count is a product. One that passes the largest `Int`
++        # wraps, and the storage would be smaller than the layout says.
++        if unlikely(layout.count() > Int.MAX // size_of_t):
++            abort("alloc: the layout is more bytes than can be allocated")
+         return ThinAllocation[T](
+             unsafe_owned_ptr=_alloc_bytes(
+                 layout.as_byte_layout()

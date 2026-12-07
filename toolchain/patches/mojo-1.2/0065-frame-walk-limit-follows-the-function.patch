@@ -1,0 +1,27 @@
+diff --git a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -279,9 +279,21 @@
+           }
+         };
+ 
+-    int j = 0;
++    // Each turn takes one path off the list.  A virtual block is walked only
++    // when a path reaches it in a later state than any walk of it recorded,
++    // and a state is a count of the suspensions passed on a path that enters
++    // no block twice, so a block is walked at most once for each state; a
++    // walk adds at most one path for each block it leads to.  A walk that
++    // takes more turns than that does not end.  (The limit was 20000 turns
++    // whatever the function: a coroutine with some ninety awaits each under
++    // its own `if` takes more, and was refused as an endless walk.)
++    uint64_t numSuspendEnds = 0;
++    originalFunction.walk([&](SuspendEndOp) { ++numSuspendEnds; });
++    const uint64_t numBlocks = predecessors.size() + 1;
++    const uint64_t maxTurns = numBlocks * numBlocks * (numSuspendEnds + 1) + 1;
++    uint64_t j = 0;
+     while (!paths.empty()) {
+-      if (j > 20000)
++      if (j > maxTurns)
+         llvm_unreachable("infinite loop");
+ 
+       ++j;

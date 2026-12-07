@@ -1,0 +1,1297 @@
+diff --git a/Mojo/docs/site/manual/metaprogramming/reflection.mdx b/Mojo/docs/site/manual/metaprogramming/reflection.mdx
+--- a/Mojo/docs/site/manual/metaprogramming/reflection.mdx
++++ b/Mojo/docs/site/manual/metaprogramming/reflection.mdx
+@@ -120,10 +120,9 @@
+ └── var _value: std.utils.variant.Variant[<unprintable>, {}]
+ 
+ struct std.collections.dict.Dict[SIMD[DType.int, 1], String, \
+-    std.hash._ahash.AHasher[[0, 0, 0, 0] : SIMD[DType.uint64, 4]]]
++    std.hash._ahash.ProcessAHasher]
+ ├── var _table: std.collections._swisstable.SwissTable[\
+-    SIMD[DType.int, 1], String, std.hash._ahash.AHasher[\
+-    [0, 0, 0, 0] : SIMD[DType.uint64, 4]]]
++    SIMD[DType.int, 1], String, std.hash._ahash.ProcessAHasher]
+ └── var _order: List[SIMD[DType.int32, 1]]
+ 
+ struct tests.ParameterizedStruct[String, 5 : SIMD[DType.int, 1]]
+diff --git a/Mojo/lib/CompilerRT/Globals.cpp b/Mojo/lib/CompilerRT/Globals.cpp
+--- a/Mojo/lib/CompilerRT/Globals.cpp
++++ b/Mojo/lib/CompilerRT/Globals.cpp
+@@ -16,6 +16,15 @@
+ #include "llvm/ADT/StringRef.h"
+ 
+ #include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++#if defined(__APPLE__)
++#include <sys/random.h>
++#elif defined(__linux__)
++#include <unistd.h>
++#endif
+ 
+ using namespace M;
+ 
+@@ -119,3 +128,82 @@
+   for (auto &entry : indexedTable)
+     entry.destroy();
+ }
++
++//===----------------------------------------------------------------------===//
++// The process's hash key.
++//===----------------------------------------------------------------------===//
++
++namespace {
++/// Four words from the system's random source, drawn when the first one is
++/// asked for. A process that cannot have them does not go on with words
++/// anybody could know: it stops.
++struct ProcessHashKey {
++  uint64_t words[4];
++
++  ProcessHashKey() {
++#if defined(__APPLE__) || defined(__linux__)
++    if (getentropy(words, sizeof(words)) == 0)
++      return;
++    perror("mojo: the system gave no random bytes for the hash key");
++#else
++    fputs("mojo: no random source for the hash key on this platform\n",
++          stderr);
++#endif
++    abort();
++  }
++};
++} // namespace
++
++/// How many probes of a table that was filled while the compiler evaluated
++/// this thread is inside (KGEN_CompilerRT_HashKeyCompileTime).
++static thread_local unsigned CompileTimeHashDepth = 0;
++
++/// The key the standard library's default hasher starts from: the same four
++/// words for every caller and every thread of the process, different in every
++/// process. A child made by fork() keeps its parent's key, and with it the
++/// tables it inherited. The key is never destroyed, so a table that outlives
++/// KGEN_CompilerRT_DestroyGlobals is still probed under the key it was filled
++/// with. The first call may come from several threads at once: the language
++/// initializes a function's static exactly once.
++///
++/// While the calling thread hashes a key for a table that was filled while
++/// the compiler evaluated, the words are the compiler's: four zeros, which
++/// leave the hasher on its fixed key. Every default hasher made in that time
++/// gets them, the ones a key's own `__hash__` makes for its parts included.
++COMPILERRT_EXPORT COMPILERRT_VISIBILITY_EXPORT const uint64_t *
++KGEN_CompilerRT_HashKey() {
++  static const ProcessHashKey key;
++  static const uint64_t compileTimeKey[4] = {0, 0, 0, 0};
++  if (__builtin_expect(CompileTimeHashDepth != 0, 0))
++    return compileTimeKey;
++  return key.words;
++}
++
++/// Brackets the hashing of one key for a table that was filled while the
++/// compiler evaluated: `enter` true before the key is hashed, false after.
++/// Between the two, KGEN_CompilerRT_HashKey gives this thread the compiler's
++/// key. The calls nest, since a key's `__hash__` may probe such a table
++/// itself; other threads are not touched.
++COMPILERRT_EXPORT COMPILERRT_VISIBILITY_EXPORT void
++KGEN_CompilerRT_HashKeyCompileTime(bool enter) {
++  if (enter)
++    ++CompileTimeHashDepth;
++  else
++    --CompileTimeHashDepth;
++}
++
++/// Leaves every such bracket this thread is inside, for the time a key is
++/// hashed for a table that holds the process's hashes (a key's `__hash__` may
++/// use any table of the program while it is hashed for a compile-time one).
++/// Returns what KGEN_CompilerRT_HashKeyResumeCompileTime must be given back.
++COMPILERRT_EXPORT COMPILERRT_VISIBILITY_EXPORT unsigned
++KGEN_CompilerRT_HashKeySuspendCompileTime() {
++  unsigned depth = CompileTimeHashDepth;
++  CompileTimeHashDepth = 0;
++  return depth;
++}
++
++COMPILERRT_EXPORT COMPILERRT_VISIBILITY_EXPORT void
++KGEN_CompilerRT_HashKeyResumeCompileTime(unsigned depth) {
++  CompileTimeHashDepth = depth;
++}
+diff --git a/Mojo/stdlib/std/collections/_swisstable.mojo b/Mojo/stdlib/std/collections/_swisstable.mojo
+--- a/Mojo/stdlib/std/collections/_swisstable.mojo
++++ b/Mojo/stdlib/std/collections/_swisstable.mojo
+@@ -22,6 +22,7 @@
+ """
+ 
+ from std.bit import count_trailing_zeros, next_power_of_two
++from std.ffi import external_call
+ from std.hash import Hasher, default_hasher
+ from std.math import ceildiv
+ from std.memory import (
+@@ -35,7 +36,7 @@
+ )
+ from std.memory.alloc import Layout
+ from std.traits import IsTriviallyDeinitable
+-from std.sys.intrinsics import likely
++from std.sys.intrinsics import likely, unlikely
+ 
+ # ===-----------------------------------------------------------------------===#
+ # Swiss Table constants and helpers
+@@ -206,6 +207,52 @@
+ # ===-----------------------------------------------------------------------===#
+ 
+ 
++@inline(.always)
++def hash_now[
++    K: Hashable, H: Hasher & Defaultable & Deinitable
++](key: K) -> UInt64:
++    """Hash a key for a table that holds the running program's hashes.
++
++    This is `hash[H](key)`, except when the caller is itself inside the
++    `__hash__` of a key that is being hashed for a table filled at compile
++    time (`SwissTable.hash_of`). There every default hasher the thread makes
++    has the compiler's key, and a table of the program's own, filled under the
++    process's key, would be probed in the wrong place: its keys not found,
++    an entry put in lost, a second copy of a key added later. So the bracket
++    is left for the time this key is hashed, and entered again after.
++
++    The check is one comparison of the fresh hasher's state, which the hasher
++    has just loaded; no call is added to a lookup outside a bracket.
++
++    Args:
++        key: The key to hash.
++
++    Returns:
++        The hash under the running program's key.
++    """
++    var hasher = H()
++    if unlikely(hasher._has_compile_time_key()):
++        return _hash_outside_compile_time_probe[K, H](key)
++    key.__hash__(hasher)
++    return hasher.finish()
++
++
++@inline(.never)
++def _hash_outside_compile_time_probe[
++    K: Hashable, H: Hasher & Defaultable & Deinitable
++](
++    key: K,
++) -> UInt64:
++    var depth = external_call[
++        "KGEN_CompilerRT_HashKeySuspendCompileTime", UInt32
++    ]()
++    var hasher = H()
++    key.__hash__(hasher)
++    var result = hasher.finish()
++    external_call["KGEN_CompilerRT_HashKeyResumeCompileTime", NoneType](depth)
++    return result
++
++
+ @fieldwise_init
+ @explicit_destroy(
+     "Use `deinit_with()` to explicitly destroy a `SwissTableEntry` with"
+@@ -244,7 +291,7 @@
+             key: The key of the entry.
+             value: The value of the entry.
+         """
+-        self._hash = hash[Self.H](key)
++        self._hash = hash_now[Self.K, Self.H](key)
+         self.key = key^
+         self.value = value^
+ 
+@@ -359,6 +406,16 @@
+     Decremented on each new insertion into an EMPTY slot. Reset on resize.
+     """
+ 
++    var _compile_time: Bool
++    """Whether the hashes stored with the entries were computed while the
++    compiler evaluated a `comptime` expression.
++
++    A hasher may give other values there than in the running program
++    (`default_hasher` does). A table that comes into the program from compile
++    time is probed with `hash_of()`, which follows this mark, until `rekey()`
++    has stored the running program's hashes.
++    """
++
+     # ===-------------------------------------------------------------------===#
+     # Life cycle methods
+     # ===-------------------------------------------------------------------===#
+@@ -371,6 +428,7 @@
+         self._slots = type_of(self._slots).unsafe_dangling()
+         self._len = 0
+         self._growth_left = 0
++        self._compile_time = __is_run_in_comptime_interpreter
+ 
+     @inline(.always)
+     def __init__(out self, *, capacity: Int):
+@@ -400,6 +458,7 @@
+         ).unsafe_leak()
+         self._len = 0
+         self._growth_left = self._capacity * 7 // 8
++        self._compile_time = __is_run_in_comptime_interpreter
+ 
+     def __init__(
+         out self, *, copy: Self
+@@ -416,6 +475,8 @@
+         self._capacity = copy._capacity
+         self._len = copy._len
+         self._growth_left = copy._growth_left
++        # The entries are copied with the hashes they hold.
++        self._compile_time = copy._compile_time
+ 
+         self._ctrl = alloc(
+             Layout[UInt8](count=self._capacity + GROUP_WIDTH)
+@@ -538,6 +599,67 @@
+             self._ctrl[unsafe_offset=self._capacity + index] = value
+ 
+     @inline(.always)
++    def hash_of(self, key: Self.K) -> UInt64:
++        """Hash a key the way the hashes stored in this table were computed.
++
++        Every probe of the table for a key must take its hash from here, not
++        from `hash[H](key)`: for a table that came into the program from
++        compile time the two can differ.
++
++        Args:
++            key: The key to hash.
++
++        Returns:
++            The hash to probe this table with.
++        """
++        if unlikely(self._compile_time):
++            if not __is_run_in_comptime_interpreter:
++                # The key may make hashers of its own for its parts (a `Set`
++                # or a `Dict` that is a key does, and so does a `__hash__`
++                # that calls `hash()`): until this key is hashed, every
++                # default hasher this thread makes has the compiler's key.
++                external_call["KGEN_CompilerRT_HashKeyCompileTime", NoneType](
++                    True
++                )
++                var probe_hasher = Self.H()
++                probe_hasher._use_compile_time_key()
++                key.__hash__(probe_hasher)
++                var probe_hash = probe_hasher.finish()
++                external_call["KGEN_CompilerRT_HashKeyCompileTime", NoneType](
++                    False
++                )
++                return probe_hash
++        return hash_now[Self.K, Self.H](key)
++
++    @inline(.always)
++    def holds_current_hashes(self) -> Bool:
++        """Whether the stored hashes are what `hash[H]` computes right here.
++
++        They are not when the table was filled at compile time and the
++        running program has not rekeyed it yet. Only then may a stored hash
++        not be given to another table, and only then must `rekey()` run
++        before an entry made with `hash[H]` is put in.
++
++        Returns:
++            True if a stored hash equals `hash[H]` of its key.
++        """
++        return __is_run_in_comptime_interpreter or not self._compile_time
++
++    @inline(.never)
++    def rekey(mut self):
++        """Store the running program's hash with every entry.
++
++        The entries stay in their slots, which no longer match their hashes:
++        the caller must place them again, with `resize()` to the capacity the
++        table has, before the next probe.
++        """
++        for i in range(self._capacity):
++            if is_occupied(self._ctrl[unsafe_offset=i]):
++                var slot = self._slots.unsafe_offset(i)
++                slot[]._hash = hash_now[Self.K, Self.H](slot[].key)
++        self._compile_time = False
++
++    @inline(.always)
+     def find_slot(self, hash: UInt64, key: Self.K) -> Tuple[Bool, Int]:
+         """Find a slot matching the given key, or the first EMPTY slot.
+ 
+@@ -763,7 +885,9 @@
+         update any external ordering structures.
+ 
+         Args:
+-            new_capacity: The new capacity (must be a power of 2).
++            new_capacity: The new capacity (must be a power of 2). It may be
++                the capacity the table has: the entries are then placed again
++                by their stored hashes, in fresh storage of the same size.
+ 
+         Returns:
+             A list of (old_slot, new_slot) pairs for each relocated entry.
+diff --git a/Mojo/stdlib/std/collections/dict.mojo b/Mojo/stdlib/std/collections/dict.mojo
+--- a/Mojo/stdlib/std/collections/dict.mojo
++++ b/Mojo/stdlib/std/collections/dict.mojo
+@@ -46,6 +46,7 @@
+ 
+ from std.memory import alloc, dealloc, unsafe_memset
+ from std.memory.alloc import Layout
++from std.sys.intrinsics import unlikely
+ 
+ from ._swisstable import (
+     CTRL_DELETED,
+@@ -53,6 +54,7 @@
+     SwissTable,
+     SwissTableEntry,
+     h2,
++    hash_now,
+     is_occupied,
+ )
+ 
+@@ -968,7 +970,7 @@
+         Returns:
+             True if the key exists in the dictionary, False otherwise.
+         """
+-        var found, _ = self._table.find_slot(hash[Self.H](key), key)
++        var found, _ = self._table.find_slot(self._table.hash_of(key), key)
+         return found
+ 
+     # TODO(MOCO-4308): Remove redundant 'KeyElement' and 'Movable' constraints
+@@ -1106,9 +1108,13 @@
+ 
+         # Probe `other` with the hash cached on the entry rather than through
+         # `_find_ref`, which rehashes every key. Both dicts share the hasher
+-        # `H`, so the cached hash is the one `other`'s table was built with.
++        # `H`, so the cached hash is the one `other`'s table was built with,
++        # unless one of the two was filled at compile time and the other was
++        # not.
++        var shared = self._table._compile_time == other._table._compile_time
+         for entry in self.items():
+-            var found, slot_idx = other._table.find_slot(entry._hash, entry.key)
++            var h = entry._hash if shared else other._table.hash_of(entry.key)
++            var found, slot_idx = other._table.find_slot(h, entry.key)
+             if not found:
+                 return False
+             if entry.value != other._table._slots[unsafe_offset=slot_idx].value:
+@@ -1252,7 +1258,9 @@
+         # Probes the table directly rather than catching `_find_ref`'s
+         # `DictKeyError`: a `try` region around the copy fences the optimizer
+         # and the raising path costs an extra copy of the value.
+-        var found, slot_idx = self._table.find_slot(hash[Self.H](key), key)
++        var found, slot_idx = self._table.find_slot(
++            self._table.hash_of(key), key
++        )
+         if not found:
+             return Optional[Self.V](None)
+         return (self._table._slots.unsafe_offset(slot_idx))[].value.copy()
+@@ -1272,7 +1280,7 @@
+             An optional value containing a reference to the value if it is
+             present, otherwise an empty Optional.
+         """
+-        var h = hash[Self.H](key)
++        var h = self._table.hash_of(key)
+         var found, slot_idx = self._table.find_slot(h, key)
+ 
+         if found:
+@@ -1383,7 +1391,9 @@
+         """
+         # Probes the table directly instead of going through `find`, which
+         # would build an `Optional` only for `or_else` to unwrap it again.
+-        var found, slot_idx = self._table.find_slot(hash[Self.H](key), key)
++        var found, slot_idx = self._table.find_slot(
++            self._table.hash_of(key), key
++        )
+         if not found:
+             return default^
+         return (self._table._slots.unsafe_offset(slot_idx))[].value.copy()
+@@ -1424,7 +1434,9 @@
+         """
+         # Probes the table directly rather than catching the raising `pop`'s
+         # `DictKeyError`, which fences the optimizer around the whole removal.
+-        var found, slot_idx = self._table.find_slot(hash[Self.H](key), key)
++        var found, slot_idx = self._table.find_slot(
++            self._table.hash_of(key), key
++        )
+         if not found:
+             return default^
+         assert is_occupied(
+@@ -1470,7 +1482,7 @@
+         print(missing_value)  # => 99
+         ```
+         """
+-        var h = hash[Self.H](key)
++        var h = self._table.hash_of(key)
+         var found, slot_idx = self._table.find_slot(h, key)
+ 
+         if found:
+@@ -1698,13 +1710,20 @@
+         ```
+         """
+         # `other` shares the hasher `H`, so reuse each entry's cached hash
+-        # instead of letting `__setitem__` recompute it.
++        # instead of letting `__setitem__` recompute it. A table that came
++        # from compile time and was not rekeyed holds other hashes than the
++        # ones an entry is inserted with.
++        var reuse = other._table.holds_current_hashes()
+         for entry in other.items():
+             self._insert(
+                 DictEntry[Self.K, Self.V, Self.H](
+                     entry.key.copy(),
+                     entry.value.copy(),
+-                    unsafe_hash=entry._hash,
++                    unsafe_hash=(
++                        entry._hash
++                        if reuse
++                        else hash_now[Self.K, Self.H](entry.key)
++                    ),
+                 )
+             )
+ 
+@@ -1800,7 +1819,7 @@
+         ```
+         """
+         self._ensure_capacity()
+-        var h = hash[Self.H](key)
++        var h = hash_now[Self.K, Self.H](key)
+         var found, slot_idx = self._table.find_slot(h, key)
+         if not found:
+             var entry = DictEntry[Self.K, Self.V, Self.H](
+@@ -1916,11 +1935,17 @@
+         meaningless slot index that is only safe to use after this call
+         has allocated the backing buffer.
+ 
++        A table that came into the program from compile time is rekeyed
++        first: every insert stores the hash of the running program, so from
++        its first insert on the table holds no other.
++
+         Notes:
+             Only the guard is inlined into the caller; the cold resize body
+             lives in `_grow_slow` so that inlining an insert does not drag a
+             rehash along with it.
+         """
++        if unlikely(not self._table.holds_current_hashes()):
++            self._rekey()
+         if self._table.needs_resize():
+             self._grow_slow()
+         else:
+@@ -1944,8 +1969,25 @@
+             return
+ 
+         # Double capacity and rehash
++        self._resize_to(self._table._capacity * 2)
++
++    @inline(.never)
++    def _rekey(mut self):
++        """Give a table that was filled at compile time the hashes of the
++        running program, and put every entry where its new hash says.
++
++        Until here the table was probed under the fixed key the compiler
++        hashes with. Whoever adds keys to it at run time adds them under the
++        process's key, like to any other table.
++        """
++        self._table.rekey()
++        if self._table._capacity != 0:
++            self._resize_to(self._table._capacity)
++
++    def _resize_to(mut self, new_capacity: Int):
++        """Move the entries to fresh storage of `new_capacity` slots, placed
++        by their stored hashes, and rebuild `_order` to follow them."""
+         var old_capacity = self._table._capacity
+-        var new_capacity = old_capacity * 2
+         var old_order = self._order^
+ 
+         var relocations = self._table.resize(new_capacity)
+diff --git a/Mojo/stdlib/std/collections/set.mojo b/Mojo/stdlib/std/collections/set.mojo
+--- a/Mojo/stdlib/std/collections/set.mojo
++++ b/Mojo/stdlib/std/collections/set.mojo
+@@ -192,8 +192,18 @@
+             return False
+         # Iterate over dict entries directly to reuse cached hash values,
+         # avoiding redundant hash recomputation for each lookup in `other`.
++        # A cached hash is only `other`'s when both sets were filled at
++        # compile time or neither was.
++        var shared = (
++            self._data._table._compile_time == other._data._table._compile_time
++        )
+         for entry in self._data.items():
+-            if not other._data._find_slot(entry._hash, entry.key)[0]:
++            var h = (
++                entry._hash
++                if shared
++                else other._data._table.hash_of(entry.key)
++            )
++            if not other._data._find_slot(h, entry.key)[0]:
+                 return False
+         return True
+ 
+@@ -397,6 +407,11 @@
+ 
+         The update is order independent, so s1 == s2 -> hash(s1) == hash(s2).
+ 
++        The elements are hashed with the set's own hasher `H`, as a `Dict`
++        hashes its entries: a set whose hasher has a fixed key contributes
++        the same value in every process, a set with the default hasher does
++        not.
++
+         Args:
+             hasher: The hasher instance.
+         """
+@@ -404,7 +419,7 @@
+         # Hash combination needs to be commutative so iteration order
+         # doesn't impact the hash value.
+         for e in self:
+-            hash_value ^= hash(e)
++            hash_value ^= hash[Self.H](e)
+         hash_value.__hash__(hasher)
+ 
+     def _write_self_to[
+diff --git a/Mojo/stdlib/std/hash/_ahash.mojo b/Mojo/stdlib/std/hash/_ahash.mojo
+--- a/Mojo/stdlib/std/hash/_ahash.mojo
++++ b/Mojo/stdlib/std/hash/_ahash.mojo
+@@ -11,6 +11,7 @@
+ # limitations under the License.
+ # ===----------------------------------------------------------------------=== #
+ 
++from std.ffi import external_call
+ from std.sys import size_of
+ from std.bit import rotate_bits_left
+ from std.memory import bitcast
+@@ -234,11 +235,105 @@
+         return (folded << rot) | (folded >> ((UInt64(64) - rot) & UInt64(63)))
+ 
+ 
++@inline(.always)
++def _process_key() -> U256:
++    """The four random words every default hasher of this process starts from.
++
++    The runtime draws them from the system's random source the first time
++    they are asked for, and stops the process if the system gives none. They
++    are the same for every thread, and they stay the same until the process
++    ends. The one exception: while a thread hashes a key for a table that was
++    filled at compile time, the runtime gives it four zeros, which is the
++    key the compiler hashed with.
++
++    Returns:
++        The process's key.
++    """
++    return (
++        external_call[
++            "KGEN_CompilerRT_HashKey", Pointer[UInt64, ImmUntrackedOrigin]
++        ]()
++        .unsafe_load[width=4]()
++    )
++
++
++struct ProcessAHasher(Defaultable, Hasher):
++    """AHash keyed with a key of the process's own: the default hasher.
++
++    Every `Dict`, `Set` and `Counter` that names no hasher uses this one, and
++    so does `hash()`. The key is random and private to the process, so the
++    keys of a table cannot be chosen from outside to share their slots. Its
++    values are not the same from one process to the next: see
++    `default_hasher`.
++
++    It is `AHasher[SIMD[.uint64, 4](0)]` seeded with the process's key. While
++    the compiler evaluates a `comptime` expression it is that hasher with no
++    seed.
++    """
++
++    var _inner: AHasher[U256(0)]
++
++    @inline(.always)
++    def __init__(out self):
++        """Initialize the hasher with the process's key."""
++        if __is_run_in_comptime_interpreter:
++            self._inner = AHasher[U256(0)]()
++        else:
++            self._inner = AHasher[U256(0)](_process_key())
++
++    @inline(.always)
++    def _has_compile_time_key(self) -> Bool:
++        """Whether this fresh hasher got the compiler's key from the runtime.
++
++        Returns:
++            True in the running program if the state is the unkeyed one.
++        """
++        if __is_run_in_comptime_interpreter:
++            return False
++        comptime plain = AHasher[U256(0)]()
++        return (
++            self._inner.buffer == plain.buffer and self._inner.pad == plain.pad
++        )
++
++    @inline(.always)
++    def _use_compile_time_key(mut self):
++        """Go back to the key used while the compiler evaluates."""
++        self._inner = AHasher[U256(0)]()
++
++    @inline(.always)
++    def update(mut self, data: ImmSpan[Byte, _]):
++        """Consume provided data to update the internal buffer.
++
++        Args:
++            data: Span of bytes to hash.
++        """
++        self._inner.update(data)
++
++    @inline(.always)
++    def _update_with_simd(mut self, new_data: SIMD[_, _]):
++        """Update the buffer value with new data.
++
++        Args:
++            new_data: Value used for update.
++        """
++        self._inner._update_with_simd(new_data)
++
++    @inline(.always)
++    def finish(self) -> UInt64:
++        """Computes the hash value based on all the previously provided data.
++
++        Returns:
++            Final hash value.
++        """
++        return self._inner.finish()
++
++
+ def hash_seeded_bytes(data: ImmSpan[Byte, _], seed: U256) -> UInt64:
+     """Hashes a sequence of bytes with a runtime seed mixed into AHash's keyed state.
+ 
+-    Seeded analogue of `hash_bytes()`. An all-zero `seed` reproduces
+-    `hash_bytes(data)` exactly.
++    Seeded analogue of `hash_bytes()` with a key the caller chooses: the same
++    `data` and `seed` give the same value in every process. An all-zero `seed`
++    reproduces `hash_bytes[AHasher[SIMD[.uint64, 4](0)]](data)` exactly.
+ 
+     Args:
+         data: The byte sequence to hash.
+@@ -258,8 +353,9 @@
+ def hash_seeded_bytes(data: ImmPointer[UInt8, _], n: Int, seed: U256) -> UInt64:
+     """Hashes a sequence of bytes with a runtime seed mixed into AHash's keyed state.
+ 
+-    Seeded analogue of `hash_bytes()`. An all-zero `seed` reproduces
+-    `hash_bytes(data)` exactly.
++    Seeded analogue of `hash_bytes()` with a key the caller chooses: the same
++    `data` and `seed` give the same value in every process. An all-zero `seed`
++    reproduces `hash_bytes[AHasher[SIMD[.uint64, 4](0)]](data)` exactly.
+ 
+     Args:
+         data: Pointer to the byte sequence to hash.
+@@ -276,8 +372,9 @@
+ def hash_seeded[T: Hashable](value: T, seed: U256) -> UInt64:
+     """Hashes a `Hashable` value with a runtime seed mixed into AHash's keyed state.
+ 
+-    Seeded analogue of `hash(hashable)`. An all-zero `seed` reproduces
+-    `hash(value)` exactly.
++    Seeded analogue of `hash(hashable)` with a key the caller chooses: the
++    same `value` and `seed` give the same value in every process. An all-zero
++    `seed` reproduces `hash[AHasher[SIMD[.uint64, 4](0)]](value)` exactly.
+ 
+     Parameters:
+         T: Any Hashable type.
+diff --git a/Mojo/stdlib/std/hash/hash.mojo b/Mojo/stdlib/std/hash/hash.mojo
+--- a/Mojo/stdlib/std/hash/hash.mojo
++++ b/Mojo/stdlib/std/hash/hash.mojo
+@@ -113,6 +113,12 @@
+ ](hashable: T) -> UInt64:
+     """Hash a Hashable type using its underlying hash implementation.
+ 
++    With the default hasher the value is keyed with the process's key, as the
++    tables are: it is the same for equal values for the whole life of the
++    process, and different in another process. To get a value that can be
++    stored or compared between processes, name a hasher with a fixed key, for
++    instance `hash[AHasher[SIMD[.uint64, 4](0)]](value)`.
++
+     Parameters:
+         T: Any Hashable type.
+         HasherType: Type of the hasher which should be used for hashing.
+@@ -139,8 +145,12 @@
+     is itself `Hashable`, so `hash(collection)` hashes it element-by-element
+     and produces a different value.
+ 
++    With the default hasher the value is keyed with the process's key: see
++    `hash()`.
++
+     Parameters:
+-        HasherType: Type of the hasher to use for hashing (default: `AHasher`).
++        HasherType: Type of the hasher to use for hashing (default:
++            `default_hasher`).
+ 
+     Args:
+         bytes: The byte sequence to hash.
+@@ -161,7 +171,8 @@
+     """Hash a sequence of bytes using the specified hasher.
+ 
+     Parameters:
+-        HasherType: Type of the hasher to use for hashing (default: `AHasher`).
++        HasherType: Type of the hasher to use for hashing (default:
++            `default_hasher`).
+ 
+     Args:
+         bytes: Pointer to the byte sequence to hash.
+diff --git a/Mojo/stdlib/std/hash/hasher.mojo b/Mojo/stdlib/std/hash/hasher.mojo
+--- a/Mojo/stdlib/std/hash/hasher.mojo
++++ b/Mojo/stdlib/std/hash/hasher.mojo
+@@ -14,15 +14,28 @@
+ 
+ This module provides the `Hasher` trait for implementing hash algorithms and
+ default hasher instances for common use cases. The `default_hasher` uses AHash
+-for runtime hashing, while `default_comp_time_hasher` uses FNV-1a for
+-compile-time hashing.
++for runtime hashing, keyed with a key of the process's own, while
++`default_comp_time_hasher` uses FNV-1a for compile-time hashing.
+ """
+ 
+-from ._ahash import AHasher
++from ._ahash import AHasher, ProcessAHasher
+ from ._fnv1a import Fnv1a
+ 
+-comptime default_hasher = AHasher[SIMD[.uint64, 4](0)]
+-"""The default hasher for runtime hashing."""
++comptime default_hasher = ProcessAHasher
++"""The default hasher for runtime hashing.
++
++It is AHash keyed with random words drawn once in each process, so the hash of
++a value is the same for the whole life of a process and different in the next
++one. Nobody outside the process can choose keys that fall together in a `Dict`
++or a `Set`. Do not store its values or send them to another process: for a
++hash that is the same everywhere, name a hasher with a key of your own, such
++as `AHasher[SIMD[.uint64, 4](0)]`, or use `hash_seeded()`.
++
++While the compiler evaluates a `comptime` expression there is no process key,
++and the hasher uses the fixed key of `AHasher[SIMD[.uint64, 4](0)]`. A hash
++value computed at compile time is therefore not the value the running program
++computes for the same input.
++"""
+ 
+ comptime default_comp_time_hasher = Fnv1a
+ """The default hasher for compile-time hashing."""
+@@ -56,3 +69,38 @@
+             The computed hash value as a 64-bit unsigned integer.
+         """
+         ...
++
++    def _has_compile_time_key(self) -> Bool:
++        """Whether this fresh hasher was made inside the hashing of a key for
++        a table filled at compile time, and so has the compiler's key instead
++        of the running program's.
++
++        Asked of a hasher before any `update()`. Only a hasher that takes its
++        key from the process (`default_hasher`) can say yes; the default is
++        no.
++
++        Returns:
++            True if the hasher has the compiler's key in the running program.
++        """
++        return False
++
++    def _use_compile_time_key(mut self):
++        """Makes a fresh hasher hash as it does while the compiler evaluates.
++
++        A table filled in a `comptime` expression keeps the hash of every key
++        it holds. When the running program probes such a table, it calls this
++        on the new hasher before any `update()`, so that the probe looks where
++        the compiler put the entry.
++
++        A hasher that computes the same value at compile time and at run time
++        has nothing to do, which is the default. A hasher whose value differs
++        between the two must go back to its compile-time state here.
++        `default_hasher` needs no telling: while a key is hashed for such a
++        table, every `default_hasher` the thread makes has the compiler's
++        key, so a key that hashes its parts with hashers of its own (a `Set`
++        or a `Dict` used as a key, a `__hash__` that calls `hash()`) and a
++        hasher that makes a `default_hasher` when it is made are found too. A
++        hasher that keeps a `default_hasher` made earlier, or a key of its
++        own that differs between the two, still has to act here.
++        """
++        pass
+diff --git a/Mojo/stdlib/test/collections/test_dict_compile_time.mojo b/Mojo/stdlib/test/collections/test_dict_compile_time.mojo
+new file mode 100644
+--- /dev/null
++++ b/Mojo/stdlib/test/collections/test_dict_compile_time.mojo
+@@ -0,0 +1,380 @@
++# ===----------------------------------------------------------------------=== #
++# Copyright (c) 2026, Modular Inc. All rights reserved.
++#
++# Licensed under the Apache License v2.0 with LLVM Exceptions:
++# https://llvm.org/LICENSE.txt
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ===----------------------------------------------------------------------=== #
++
++from std.collections import Set
++from std.hash import Hasher, hash, default_hasher
++from std.testing import assert_equal, assert_false, assert_true, TestSuite
++
++
++def _names(count: Int) -> Dict[String, Int]:
++    var d = Dict[String, Int]()
++    for i in range(count):
++        d["name" + String(i)] = i
++    return d^
++
++
++def _numbers(count: Int) -> Set[Int]:
++    var s = Set[Int]()
++    for i in range(count):
++        s.add(i * 7919)
++    return s^
++
++
++def _empty() -> Dict[Int, Int]:
++    return Dict[Int, Int]()
++
++
++def _literal() -> Dict[String, Int]:
++    return {"ES": 34, "FR": 33}
++
++
++def _found(d: Dict[String, Int], count: Int) -> Int:
++    var found = 0
++    for i in range(count):
++        if d.get("name" + String(i)).or_else(-1) == i:
++            found += 1
++    return found
++
++
++def _in_order(d: Dict[String, Int]) -> Bool:
++    var i = 0
++    for key in d.keys():
++        if key != "name" + String(i):
++            return False
++        i += 1
++    return i == len(d)
++
++
++def _grown_while_compiling() -> Int:
++    var d = _names(40)
++    for i in range(40, 400):
++        d["name" + String(i)] = i
++    return _found(d, 400)
++
++
++comptime NAMES = _names(40)
++comptime NUMBERS = _numbers(40)
++comptime EMPTY = _empty()
++comptime LITERAL = _literal()
++comptime FOUND_WHILE_COMPILING = _grown_while_compiling()
++
++
++def test_table_is_found_while_compiling() raises:
++    assert_equal(FOUND_WHILE_COMPILING, 400)
++
++
++def test_compile_time_table_is_found_at_run_time() raises:
++    var d = materialize[NAMES]()
++    assert_true(d._table._compile_time)
++    assert_equal(len(d), 40)
++    assert_equal(_found(d, 40), 40)
++    assert_false("nobody" in d)
++    assert_equal(d["name7"], 7)
++    assert_true(_in_order(d))
++    # Reading does not change how the table is probed.
++    assert_true(d._table._compile_time)
++
++
++def test_run_time_table_is_not_marked() raises:
++    var d = _names(40)
++    assert_false(d._table._compile_time)
++    assert_equal(_found(d, 40), 40)
++
++
++def test_copy_of_compile_time_table() raises:
++    var d = materialize[NAMES]()
++    var c = d.copy()
++    assert_true(c._table._compile_time)
++    assert_equal(_found(c, 40), 40)
++    c["one more"] = 1
++    assert_false(c._table._compile_time)
++    assert_equal(_found(c, 40), 40)
++    # The table it was copied from is as it was.
++    assert_true(d._table._compile_time)
++    assert_equal(_found(d, 40), 40)
++
++
++def test_compile_time_table_equals_its_run_time_twin() raises:
++    var d = materialize[NAMES]()
++    var r = _names(40)
++    assert_true(d == r)
++    assert_true(r == d)
++    r["name0"] = -1
++    assert_false(d == r)
++    assert_false(r == d)
++
++
++def test_update_from_compile_time_table() raises:
++    var d = materialize[NAMES]()
++    var r = Dict[String, Int]()
++    r["first"] = -1
++    r.update(d)
++    assert_equal(len(r), 41)
++    assert_equal(_found(r, 40), 40)
++    assert_equal(r["first"], -1)
++
++
++def test_update_into_compile_time_table() raises:
++    var d = materialize[NAMES]()
++    var r = Dict[String, Int]()
++    for i in range(40, 80):
++        r["name" + String(i)] = i
++    d.update(r)
++    assert_false(d._table._compile_time)
++    assert_equal(_found(d, 80), 80)
++    assert_true(_in_order(d))
++
++
++def test_pop_from_compile_time_table() raises:
++    var d = materialize[NAMES]()
++    assert_equal(d.pop("name3"), 3)
++    assert_equal(d.pop("nobody", -1), -1)
++    assert_equal(len(d), 39)
++    assert_equal(_found(d, 40), 39)
++    d["name3"] = 3
++    assert_equal(_found(d, 40), 40)
++
++
++def test_first_insert_rekeys_and_keeps_everything() raises:
++    var d = materialize[NAMES]()
++    d["name40"] = 40
++    assert_false(d._table._compile_time)
++    assert_equal(_found(d, 41), 41)
++    assert_true(_in_order(d))
++    # Every stored hash is now the running program's.
++    for entry in d.items():
++        assert_equal(entry._hash, hash(entry.key))
++
++
++def test_compile_time_table_grows_at_run_time() raises:
++    var d = materialize[NAMES]()
++    for i in range(40, 4000):
++        d["name" + String(i)] = i
++    assert_equal(len(d), 4000)
++    assert_equal(_found(d, 4000), 4000)
++    assert_true(_in_order(d))
++    assert_true(d == _names(4000))
++
++
++def test_overwrite_in_compile_time_table() raises:
++    var d = materialize[NAMES]()
++    d["name7"] = 700
++    assert_equal(len(d), 40)
++    assert_equal(d["name7"], 700)
++    assert_equal(d["name8"], 8)
++
++
++def test_setdefault_on_compile_time_table() raises:
++    var d = materialize[LITERAL]()
++    _ = d.setdefault("PT", 351)
++    _ = d.setdefault("ES", 0)
++    assert_equal(len(d), 3)
++    assert_equal(d["ES"], 34)
++    assert_equal(d["FR"], 33)
++    assert_equal(d["PT"], 351)
++
++
++def test_empty_compile_time_table() raises:
++    var d = materialize[EMPTY]()
++    assert_false(5 in d)
++    for i in range(100):
++        d[i] = i * i
++    assert_false(d._table._compile_time)
++    for i in range(100):
++        assert_equal(d[i], i * i)
++
++
++def test_compile_time_set() raises:
++    var s = materialize[NUMBERS]()
++    var r = _numbers(40)
++    for i in range(40):
++        assert_true((i * 7919) in s)
++    assert_false(1 in s)
++    assert_true(s == r)
++    assert_true(r == s)
++    assert_equal(hash(s), hash(r))
++    for i in range(40, 400):
++        s.add(i * 7919)
++    for i in range(400):
++        assert_true((i * 7919) in s)
++    assert_equal(len(s), 400)
++
++
++def test_each_use_is_a_fresh_table() raises:
++    var first = materialize[NAMES]()
++    first["more"] = 1
++    var second = materialize[NAMES]()
++    assert_equal(len(second), 40)
++    assert_true(second._table._compile_time)
++    assert_equal(_found(second, 40), 40)
++
++
++def _set_of(i: Int) -> Set[Int]:
++    var s = Set[Int]()
++    s.add(i)
++    s.add(i + 1000)
++    return s^
++
++
++def _keyed_by_sets(n: Int) -> Dict[Set[Int], Int]:
++    var d = Dict[Set[Int], Int]()
++    for i in range(n):
++        d[_set_of(i)] = i
++    return d^
++
++
++def _dict_of(i: Int) -> Dict[String, Int]:
++    var d = Dict[String, Int]()
++    d["name" + String(i)] = i
++    return d^
++
++
++def _keyed_by_dicts(n: Int) -> Dict[Dict[String, Int], Int]:
++    var d = Dict[Dict[String, Int], Int]()
++    for i in range(n):
++        d[_dict_of(i)] = i
++    return d^
++
++
++def _set_of_sets(n: Int) -> Set[Set[Int]]:
++    var s = Set[Set[Int]]()
++    for i in range(n):
++        s.add(_set_of(i))
++    return s^
++
++
++struct _HashesItsName(Copyable, Equatable, Hashable):
++    """A key whose `__hash__` asks `hash()` for a part of itself."""
++
++    var name: String
++
++    def __init__(out self, name: String):
++        self.name = name
++
++    def __eq__(self, other: Self) -> Bool:
++        return self.name == other.name
++
++    def __hash__[H: Hasher](self, mut hasher: H):
++        hash(self.name).__hash__(hasher)
++
++
++def _keyed_by_structs(n: Int) -> Dict[_HashesItsName, Int]:
++    var d = Dict[_HashesItsName, Int]()
++    for i in range(n):
++        d[_HashesItsName("name" + String(i))] = i
++    return d^
++
++
++comptime BY_SETS = _keyed_by_sets(40)
++comptime BY_DICTS = _keyed_by_dicts(40)
++comptime SET_OF_SETS = _set_of_sets(40)
++comptime BY_STRUCTS = _keyed_by_structs(40)
++
++
++def test_key_that_hashes_its_parts_itself_is_found() raises:
++    # A `Set` or a `Dict` that is a key hashes its elements with hashers of
++    # its own, and so does a `__hash__` that calls `hash()`: those must be
++    # on the compiler's key as well while the table is only read.
++    var by_sets = materialize[BY_SETS]()
++    var by_dicts = materialize[BY_DICTS]()
++    var set_of_sets = materialize[SET_OF_SETS]()
++    var by_structs = materialize[BY_STRUCTS]()
++    for i in range(40):
++        assert_equal(by_sets.get(_set_of(i)).or_else(-1), i)
++        assert_equal(by_dicts.get(_dict_of(i)).or_else(-1), i)
++        assert_true(_set_of(i) in set_of_sets)
++        assert_equal(
++            by_structs.get(_HashesItsName("name" + String(i))).or_else(-1), i
++        )
++    assert_false(_set_of(40) in by_sets)
++    assert_false(_dict_of(40) in by_dicts)
++    assert_false(_set_of(40) in set_of_sets)
++    for k in by_sets.keys():
++        assert_true(k in by_sets)
++    # Both ways: each side is probed with the other's keys.
++    assert_true(by_sets == _keyed_by_sets(40))
++    assert_true(_keyed_by_sets(40) == by_sets)
++    assert_true(set_of_sets == _set_of_sets(40))
++    assert_true(_set_of_sets(40) == set_of_sets)
++    # A hash taken outside a probe is the program's own again.
++    assert_equal(hash(_set_of(1)), hash(_set_of(1)))
++    # And after the first insert, through growth.
++    for i in range(40, 400):
++        by_sets[_set_of(i)] = i
++        by_structs[_HashesItsName("name" + String(i))] = i
++    for i in range(400):
++        assert_equal(by_sets.get(_set_of(i)).or_else(-1), i)
++        assert_equal(
++            by_structs.get(_HashesItsName("name" + String(i))).or_else(-1), i
++        )
++    assert_equal(len(by_sets), 400)
++
++
++comptime _DictPointer = Pointer[Dict[String, Int], MutUntrackedOrigin]
++
++
++struct _UsesATableToHash(Copyable, Equatable, Hashable):
++    """A key whose `__hash__` reads and writes a table of the program's own."""
++
++    var value: Int
++    var table: Int
++    """The address of a `Dict[String, Int]`, or 0."""
++
++    def __init__(out self, value: Int, table: Int = 0):
++        self.value = value
++        self.table = table
++
++    def __eq__(self, other: Self) -> Bool:
++        return self.value == other.value
++
++    def __hash__[H: Hasher](self, mut hasher: H):
++        if self.table != 0:
++            var seen = _DictPointer(unsafe_from_address=self.table)
++            seen[]["hashed"] = seen[].get("hashed").or_else(0) + 1
++        self.value.__hash__(hasher)
++
++
++def _keyed_by_table_users(n: Int) -> Dict[_UsesATableToHash, Int]:
++    var d = Dict[_UsesATableToHash, Int]()
++    for i in range(n):
++        d[_UsesATableToHash(i)] = i * 10
++    return d^
++
++
++comptime BY_TABLE_USERS = _keyed_by_table_users(8)
++
++
++def test_a_table_used_while_a_key_is_hashed_keeps_its_own_key() raises:
++    # The key's `__hash__` looks up and writes a table that the running
++    # program filled. While the key is hashed for a table from compile time,
++    # that other table is still probed under the process's key: what is in
++    # it is found, and what is put in it is found afterwards.
++    var from_compile_time = materialize[BY_TABLE_USERS]()
++    var seen = Dict[String, Int]()
++    seen["present"] = 1
++    var key = _UsesATableToHash(3, Int(Pointer(to=seen)))
++    assert_equal(from_compile_time.get(key).or_else(-1), 30)
++    assert_equal(seen.get("present").or_else(-1), 1)
++    assert_equal(seen.get("hashed").or_else(-1), 1)
++    assert_equal(len(seen), 2)
++    for entry in seen.items():
++        assert_true(entry.key in seen)
++    seen["hashed"] = 7
++    assert_equal(len(seen), 2)
++    # Hashed again: the count it keeps is found and added to.
++    assert_equal(from_compile_time.get(key).or_else(-1), 30)
++    assert_equal(seen.get("hashed").or_else(-1), 8)
++
++
++def main() raises:
++    TestSuite.discover_tests[__functions_in_module()]().run()
+diff --git a/Mojo/stdlib/test/hashlib/test_default_hasher.mojo b/Mojo/stdlib/test/hashlib/test_default_hasher.mojo
+new file mode 100644
+--- /dev/null
++++ b/Mojo/stdlib/test/hashlib/test_default_hasher.mojo
+@@ -0,0 +1,75 @@
++# ===----------------------------------------------------------------------=== #
++# Copyright (c) 2026, Modular Inc. All rights reserved.
++#
++# Licensed under the Apache License v2.0 with LLVM Exceptions:
++# https://llvm.org/LICENSE.txt
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ===----------------------------------------------------------------------=== #
++
++from std.hash import hash, default_hasher
++from std.hash._ahash import AHasher, hash_seeded
++from std.testing import assert_equal, assert_not_equal, assert_true, TestSuite
++
++comptime Keyed = default_hasher
++comptime FixedKey = AHasher[SIMD[.uint64, 4](0)]
++
++comptime NAME_AT_COMPILE_TIME = hash("name7")
++comptime NUMBER_AT_COMPILE_TIME = hash(7919)
++
++
++def test_explicit_key_gives_a_fixed_value() raises:
++    # A hasher that names its key is not touched by the process's key: these
++    # are the values of every process.
++    assert_equal(hash[FixedKey]("name7"), 1472959223255425247)
++    assert_equal(hash[FixedKey](7919), 16404225042415502254)
++    assert_equal(
++        hash_seeded("name7", SIMD[.uint64, 4](0)), 1472959223255425247
++    )
++    assert_equal(
++        hash_seeded("name7", SIMD[.uint64, 4](1, 2, 3, 4)), 8356151601627063565
++    )
++
++
++def test_default_is_not_the_fixed_key() raises:
++    # With a key drawn for this process, agreeing with the fixed key on
++    # three inputs would be a chance of 1 in 2**192.
++    var same = 0
++    if hash("name7") == hash[FixedKey]("name7"):
++        same += 1
++    if hash(7919) == hash[FixedKey](7919):
++        same += 1
++    if hash("") == hash[FixedKey](""):
++        same += 1
++    assert_true(same < 3, "the default hasher uses the fixed key")
++
++
++def test_default_is_one_value_in_a_process() raises:
++    assert_equal(hash("name7"), hash(String("name") + "7"))
++    assert_equal(hash("name7"), hash[Keyed]("name7"))
++    assert_equal(hash(7919), hash[default_hasher](7919))
++
++
++def test_compile_time_value_is_the_fixed_key_value() raises:
++    # The compiler has no process key: what it computes is the fixed-key
++    # value, the same in every build.
++    assert_equal(NAME_AT_COMPILE_TIME, 1472959223255425247)
++    assert_equal(NUMBER_AT_COMPILE_TIME, 16404225042415502254)
++
++
++def test_default_hasher_names_the_type_of_a_plain_dict() raises:
++    var d = Dict[String, Int, default_hasher]()
++    d["a"] = 1
++
++    def takes_plain(x: Dict[String, Int]) -> Int:
++        return len(x)
++
++    assert_equal(takes_plain(d), 1)
++
++
++def main() raises:
++    TestSuite.discover_tests[__functions_in_module()]().run()
+diff --git a/Mojo/stdlib/test/hashlib/test_hash.mojo b/Mojo/stdlib/test/hashlib/test_hash.mojo
+--- a/Mojo/stdlib/test/hashlib/test_hash.mojo
++++ b/Mojo/stdlib/test/hashlib/test_hash.mojo
+@@ -17,6 +17,7 @@
+ # specific. But for now they test behavior and reproducibility.
+ 
+ from std.hash import default_comp_time_hasher
++from std.hash._ahash import AHasher
+ 
+ from std.testing import assert_equal, assert_not_equal, assert_true
+ from std.testing import TestSuite
+@@ -81,14 +82,17 @@
+     assert_equal(hash(c), hash(c))
+     assert_equal(hash(d), hash(d))
+ 
+-    # Test that low bits are different
++    # Test that low bits are different. Four values give six pairs, too few
++    # to say anything about a key drawn anew in every process, so this looks
++    # at the algorithm under a key that is always the same.
++    comptime fixed = AHasher[SIMD[.uint64, 4](0)]
+     var num_same: UInt8 = 0
+-    num_same += same_low_bits(hash(a), hash(b), bits)
+-    num_same += same_low_bits(hash(a), hash(c), bits)
+-    num_same += same_low_bits(hash(a), hash(d), bits)
+-    num_same += same_low_bits(hash(b), hash(c), bits)
+-    num_same += same_low_bits(hash(b), hash(d), bits)
+-    num_same += same_low_bits(hash(c), hash(d), bits)
++    num_same += same_low_bits(hash[fixed](a), hash[fixed](b), bits)
++    num_same += same_low_bits(hash[fixed](a), hash[fixed](c), bits)
++    num_same += same_low_bits(hash[fixed](a), hash[fixed](d), bits)
++    num_same += same_low_bits(hash[fixed](b), hash[fixed](c), bits)
++    num_same += same_low_bits(hash[fixed](b), hash[fixed](d), bits)
++    num_same += same_low_bits(hash[fixed](c), hash[fixed](d), bits)
+ 
+     assert_true(
+         num_same < UInt8(max_num_same),

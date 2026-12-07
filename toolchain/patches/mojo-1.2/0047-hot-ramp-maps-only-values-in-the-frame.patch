@@ -1,0 +1,90 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -386,13 +386,23 @@
+       conventions,
+       fromFuncOp.getFuncTypeGenerator().getBody().getArgConventions());
+ 
++  // A value has a frame slot only if frame evaluation gave it one. Looking
++  // the original up with operator[] would insert slot 0 for every value that
++  // has none, in the clone's map and in the original's: the ramp and the hot
++  // resume would then store each such block argument over whatever lives in
++  // the first frame slot.
++  auto copyFrameSlot = [&](Value original, Value image) {
++    auto slot = originalFrameData->valueToIndexInFrame.find(original);
++    if (slot != originalFrameData->valueToIndexInFrame.end())
++      frameData.valueToIndexInFrame[image] = slot->second;
++  };
++
+   IRMapping mapping;
+   Block &block = hotRamp.getBodyRegion().emplaceBlock();
+   for (BlockArgument oldArg : fromFuncOp.getArguments()) {
+     Value newArg = block.addArgument(oldArg.getType(), oldArg.getLoc());
+     mapping.map(oldArg, newArg);
+-    frameData.valueToIndexInFrame[newArg] =
+-        originalFrameData->valueToIndexInFrame[oldArg];
++    copyFrameSlot(oldArg, newArg);
+   }
+ 
+   FuncType signature = FuncType::get(
+@@ -423,8 +433,7 @@
+           for (Value arg : sourceBlock.getArguments()) {
+             Value newArg = block.addArgument(arg.getType(), arg.getLoc());
+             mapping.map(arg, newArg);
+-            frameData.valueToIndexInFrame[newArg] =
+-                originalFrameData->valueToIndexInFrame[arg];
++            copyFrameSlot(arg, newArg);
+           }
+         }
+         paths.push_back({&*sourceBlock.begin(), &cloneRegion->front()});
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1876,3 +1876,47 @@
+     hlcf.return
+   }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @make(%value: index) -> index { hlcf.return %value : index }
++
++  // A loop's variable that never leaves the first state has no frame slot.
++  // The hot ramp must not store it into the frame: the first slot is %kept's,
++  // which is read after the suspension.
++  // CHECK-LABEL: kgen.func @loop_before_suspend_hot_ramp(
++  // CHECK: [[KEPT:%.*]] = kgen.call @make
++  // CHECK-NEXT: [[SLOT:%.*]] = kgen.struct.gep
++  // CHECK-NEXT: pop.store [[KEPT]], [[SLOT]] : !kgen.pointer<index>
++  // CHECK-NEXT: hlcf.loop ([[I:%.*]] =
++  // CHECK-NOT: pop.store [[I]],
++  // CHECK: hlcf.continue
++  // CHECK-LABEL: kgen.func @loop_before_suspend_resume(
++  kgen.func @loop_before_suspend(%count: index) async -> index {
++    %zero = kgen.param.constant: index = <0>
++    %one = kgen.param.constant: index = <1>
++    %kept = kgen.call @make(%count) : (index) -> index
++    hlcf.loop (%i = %zero : index) {
++      %next = index.add %i, %one
++      %done = index.cmp sge(%next, %count)
++      %bool = pop.cast_from_builtin %done : i1 to !kgen.scalar<bool>
++      hlcf.if %bool {
++        hlcf.break
++      } else {
++        hlcf.yield
++      }
++      hlcf.continue %next : index
++    }
++    co.suspend (%hdl) { co.suspend.end }
++    hlcf.return %kept : index
++  }
++  kgen.func @outer(%count: index) async -> index {
++    %result = co.hot_invoke[(index) async -> index: @loop_before_suspend](%count)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%count: index) {
++    %root = co.invoke[(index) async -> index: @outer](%count)
++    hlcf.return
++  }
++}

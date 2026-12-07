@@ -1,0 +1,24 @@
+diff --git a/Mojo/lib/LowerLIT/CheckLifetimes.cpp b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -5171,11 +5171,15 @@
+       loopBodySets.consumedValues[0] = true;
+     }
+ 
+-    // Extra 1s in continueSet are leftover from an unreachable break meet.
+-    // Allow that only while break is unreachable; once it is reachable,
+-    // require equality.
+-    if (breakSet[0] ? loopBodySets.consumedValues == continueSet
+-                    : loopBodySets.consumedValues.subsetOf(continueSet))
++    // The search ends when the body demands on entry just what was assumed
++    // at its continue point.  A continue set that demands more than that is
++    // not an end: what it demands and the body's entry does not is kept
++    // alive at the continue point and done with at the entry, and nothing
++    // between the two destroys it.  (That was allowed while the break is
++    // unreachable, a loop with no way out, since the search had no way to
++    // take a demand back; such a loop then lost one value a pass for a
++    // field its body stores.  The search now steps down, below.)
++    if (loopBodySets.consumedValues == continueSet)
+       break;
+ 
+     // Otherwise the continue set takes in what the body demands on entry.

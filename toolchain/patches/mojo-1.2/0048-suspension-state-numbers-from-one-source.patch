@@ -1,0 +1,230 @@
+diff --git a/Mojo/include/Mojo/CODialect/COOps.td b/Mojo/include/Mojo/CODialect/COOps.td
+--- a/Mojo/include/Mojo/CODialect/COOps.td
++++ b/Mojo/include/Mojo/CODialect/COOps.td
+@@ -70,10 +70,31 @@
+       co.suspend.end
+     }
+     ```
++
++    Once its function has been lowered to a resume function, the operation
++    carries the number stored in the frame's state field before it:
++
++    ```mlir
++    co.suspend {
++      co.suspend.end
++    } state 2
++    ```
+   }];
+ 
++  // The value LowerAsyncFunctions stores in the frame's state field before
++  // this suspension point. LowerSuspensionPoints dispatches on it. Absent
++  // until the enclosing function has been lowered to a resume function.
++  let arguments = (ins OptionalAttr<I32Attr>:$stateId);
++
++  let builders = [
++    // A suspension point of a function that has not been lowered yet: it has
++    // no state number.
++    OpBuilder<(ins), [{ $_state.addRegion(); }]>
++  ];
++
+   let regions = (region AnyRegion:$body);
+-  let assemblyFormat = "custom<SuspendBody>($body) attr-dict";
++  let assemblyFormat =
++      "custom<SuspendBody>($body) (`state` $stateId^)? attr-dict";
+   let hasVerifier = 1;
+ }
+ 
+diff --git a/Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp b/Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp
+--- a/Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp
++++ b/Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp
+@@ -135,7 +135,6 @@
+ 
+ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
+                                            StringAttr coroAttrName) {
+-  int32_t suspensionPointID = 0;
+   if (!funcOp->hasAttr(coroAttrName))
+     return success();
+ 
+@@ -166,7 +165,15 @@
+       if (auto suspend = dyn_cast<SuspendOp>(current)) {
+         current = suspend->getNextNode();
+         Block *b = continueInResume ? buildContext.blockList.back() : block;
+-        addSuspensionPoint(suspend, b, ++suspensionPointID, buildContext);
++        // The number stored in the frame before this suspension point. It
++        // is not this op's position among those that are left: suspension
++        // points in blocks no path reaches were erased with them
++        // (LowerControlFlow), and the ones after them keep their numbers.
++        std::optional<int32_t> id = suspend.getStateId();
++        if (!id)
++          return suspend.emitOpError(
++              "has no state number: it was not lowered by lower-async-functions");
++        addSuspensionPoint(suspend, b, *id, buildContext);
+         suspend->erase();
+         continueInResume = true;
+         continue;
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -534,15 +534,20 @@
+                          Temp::Cold,
+                          /*loadFromFrame=*/true);
+ 
+-  // Insert state updates.
+-  int susId = 0;
++  // Insert state updates. A suspension point's number is the one frame
++  // evaluation gave it: the hot ramp stores that number, and
++  // LowerSuspensionPoints builds the dispatch from the number written on the
++  // operation here. Nothing counts the suspension points a second time, so
++  // one that is erased later takes no other's number.
++  const auto &suspensionIds = coTypes.getFrameData()->suspensionIds;
+   Value continuation = resumeFunction.getBodyRegion().getArgument(0);
+   resumeFunction.walk([&](SuspendOp suspendOp) {
+     builder.setInsertionPoint(suspendOp);
+-    Value newState =
+-        ParamConstantOp::create(builder, builder.getI32IntegerAttr(++susId));
++    IntegerAttr id = builder.getI32IntegerAttr(suspensionIds.at(suspendOp));
++    Value newState = ParamConstantOp::create(builder, id);
+     Value stateSlot = StructGEPOp::create(builder, continuation, State);
+     StoreOp::create(builder, newState, stateSlot);
++    suspendOp.setStateIdAttr(id);
+   });
+   return resumeFunction;
+ }
+@@ -645,16 +650,19 @@
+                     resumeFunction.getResultTypes())));
+ 
+   // Each hot resume may reach another suspension point. Save that point's
+-  // state, just as createColdResume and createHotRamp do. The first-state
+-  // pruning above preserves SuspendOp boundaries and their traversal order.
+-  int susId = 0;
++  // state, just as createColdResume and createHotRamp do, with the number
++  // frame evaluation gave it (the one the hot ramp stores for its first
++  // suspension points), and write it on the operation for
++  // LowerSuspensionPoints.
++  const auto &suspensionIds = coTypes.getFrameData()->suspensionIds;
+   Value continuation = resumeFunction.getBodyRegion().getArgument(0);
+   resumeFunction.walk([&](SuspendOp suspendOp) {
+     builder.setInsertionPoint(suspendOp);
+-    Value newState =
+-        ParamConstantOp::create(builder, builder.getI32IntegerAttr(++susId));
++    IntegerAttr id = builder.getI32IntegerAttr(suspensionIds.at(suspendOp));
++    Value newState = ParamConstantOp::create(builder, id);
+     Value stateSlot = StructGEPOp::create(builder, continuation, State);
+     StoreOp::create(builder, newState, stateSlot);
++    suspendOp.setStateIdAttr(id);
+   });
+ }
+ 
+diff --git a/Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir b/Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir
+--- a/Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir
++++ b/Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir
+@@ -55,7 +55,7 @@
+       %cond1 = llvm.call @getElementFromContext(%someContinuation) : (!llvm.ptr) -> i1
+       llvm.call @print(%cond1) : (i1) -> ()
+ 	    co.suspend.end
+-    }
++    } state 1
+     %cond1 = llvm.call @getElementFromContext(%continuation) : (!llvm.ptr) -> i1
+     llvm.call @print(%cond1) : (i1) -> ()
+     llvm.br ^bb3
+@@ -109,11 +109,11 @@
+       %cond1 = llvm.call @getElementFromContext(%someContinuation) : (!llvm.ptr) -> i1
+       llvm.call @print(%cond1) : (i1) -> ()
+ 	    co.suspend.end
+-    }
++    } state 1
+     %someContinuation2 = llvm.call @anotherTask() : () -> !llvm.ptr
+     co.suspend {
+       co.suspend.end
+-    }
++    } state 2
+     %cond1 = llvm.call @getElementFromContext(%continuation) : (!llvm.ptr) -> i1
+     llvm.call @print(%cond1) : (i1) -> ()
+     llvm.br ^bb3
+@@ -123,6 +123,32 @@
+   ^bb3:
+     llvm.return
+  }
++
++// A suspension point's case is the number stored in the frame before it, not
++// its place among those that are left: the second of three was in a block
++// that was erased, and the third keeps number 3.
++// CHECK-LABEL:  llvm.func @coro_gap
++// CHECK-NEXT:    [[STATE_SLOT:%.*]] = llvm.getelementptr %arg0[0, 0]
++// CHECK-NEXT:    [[STATE:%.*]] = llvm.load [[STATE_SLOT]]
++// CHECK-NEXT:    llvm.switch [[STATE]] : i32, ^bb1 [
++// CHECK-NEXT:      1: ^bb2,
++// CHECK-NEXT:      3: ^bb3,
++// CHECK-NEXT:      0: ^bb1
++// CHECK-NEXT:    ]
++  llvm.func @coro_gap(%continuation: !llvm.ptr) attributes { coroutineType = !llvm.struct<(i32, ptr, ptr, ptr, ptr)> } {
++    %someContinuation = llvm.call @anotherTask() : () -> !llvm.ptr
++    co.suspend {
++      co.suspend.end
++    } state 1
++    %cond1 = llvm.call @getElementFromContext(%continuation) : (!llvm.ptr) -> i1
++    llvm.call @print(%cond1) : (i1) -> ()
++    co.suspend {
++      co.suspend.end
++    } state 3
++    %cond2 = llvm.call @getElementFromContext(%continuation) : (!llvm.ptr) -> i1
++    llvm.call @print(%cond2) : (i1) -> ()
++    llvm.return
++  }
+ }
+ 
+ // -----
+@@ -232,7 +258,7 @@
+     %someContinuation2 = llvm.call @anotherTask() : () -> !llvm.ptr
+     co.suspend {
+       co.suspend.end
+-    }
++    } state 1
+     %cond1 = llvm.call @getElementFromContext(%continuation) : (!llvm.ptr) -> i1
+     llvm.call @print(%cond1) : (i1) -> ()
+     llvm.cond_br %cond1, ^bb3, ^bb5
+@@ -305,7 +331,7 @@
+     llvm.br ^bb3
+   ^bb3:  // 2 preds: ^bb1, ^bb2
+     co.suspend.end
+-  }
++  } state 1
+   llvm.return
+ }
+ 
+@@ -356,7 +382,7 @@
+       llvm.br ^bb1(%5 : i64)
+     ^bb5:  // pred: ^bb3
+       co.suspend.end
+-    }
++    } state 1
+     llvm.return
+   }
+ }
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1750,10 +1750,15 @@
+   // CHECK: kgen.param.constant: i32 = <1>
+   // CHECK: } else {
+   // CHECK: kgen.param.constant: i32 = <3>
++  // Each suspension point left in the resume function carries the number
++  // stored before it: the dispatch is built from that.
+   // CHECK-LABEL: kgen.func @branch_gap_resume
+   // CHECK: kgen.param.constant: i32 = <1>
++  // CHECK: } state 1
+   // CHECK: kgen.param.constant: i32 = <2>
++  // CHECK: } state 2
+   // CHECK: kgen.param.constant: i32 = <3>
++  // CHECK: } state 3
+   kgen.func @branch_gap(%selected: !kgen.scalar<bool>, %value: index) async -> index {
+     hlcf.if %selected {
+       co.suspend (%hdl) { co.suspend.end }
+@@ -1859,6 +1864,7 @@
+   // CHECK: hlcf.return
+   // CHECK-LABEL: kgen.func @delayed_resume(
+   // CHECK: co.suspend {
++  // CHECK: } state 1
+   kgen.func @delayed(%value: index) async -> index {
+     co.suspend (%hdl) { co.suspend.end }
+     hlcf.return %value : index

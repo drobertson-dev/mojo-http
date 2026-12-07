@@ -1,0 +1,19 @@
+diff --git a/Mojo/stdlib/std/collections/list.mojo b/Mojo/stdlib/std/collections/list.mojo
+--- a/Mojo/stdlib/std/collections/list.mojo
++++ b/Mojo/stdlib/std/collections/list.mojo
+@@ -1069,7 +1069,14 @@
+                        #  SIMD[DType.int64, 1](3), SIMD[DType.int64, 1](4)]
+         ```
+         """
+-        assert count <= value.length, "count must be <= value.length"
++        # A count below zero would take the length below zero, and one past
++        # the vector's width would copy from past its end. (A plain `assert`
++        # is not kept by a default build.)
++        if count < 0 or count > value.length:
++            abort("List.extend: count must be within [0, value.length]")
++        if count == 0:
++            # (a full list has no next element to point at)
++            return
+         self._grow_amortized(self._len + count)
+         self._annotate_increase(count)
+         var v_ptr = Pointer(to=value).unsafe_bitcast[Scalar[dtype]]()

@@ -1,0 +1,151 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1345,6 +1345,91 @@
+   }
+ }
+ 
++/// Take out what no path from the function's entry reaches.
++///
++/// Frame evaluation numbers the operations its walk of the paths visits. One
++/// it does not visit has no state, and every later lookup that
++/// default-constructs a map entry (the frame calculation, cloneFrameArgs)
++/// counts it into state 0, the first state. It may then use a first-state
++/// value directly, with no clone and no frame slot, and populateHotResumeFrom
++/// erases that value with the first state while the user stays. Unreached
++/// code has no behaviour: erase it before the frame is evaluated. A region no
++/// path enters keeps its block and its arguments and ends with unreachable.
++static void eraseUnreachedOperations(FuncOp function,
++                                     ImplicitLocOpBuilder &builder,
++                                     mlir::DominanceInfo &domInfo) {
++  if (function.getBodyRegion().empty())
++    return;
++  DenseSet<Operation *> reached;
++  SmallVector<Operation *> pending;
++  pending.push_back(&function.getBodyRegion().front().front());
++  auto addTargets = [&](ArrayRef<HLCF::ControlFlowTarget> targets,
++                        Operation *parent) {
++    for (auto target : targets) {
++      if (target.index.has_value())
++        pending.push_back(&parent->getRegion(*target.index).front().front());
++      else if (Operation *next = parent->getNextNode())
++        pending.push_back(next);
++    }
++  };
++  while (!pending.empty()) {
++    Operation *current = pending.pop_back_val();
++    while (current && reached.insert(current).second) {
++      if (isa<ReturnOp, UnreachableOp, SuspendEndOp>(current))
++        break;
++      SmallVector<HLCF::ControlFlowTarget> targets;
++      SmallVector<Attribute> operands(current->getNumOperands(), Attribute());
++      if (auto node = dyn_cast<HLCF::ControlFlowNode>(current)) {
++        node.getEntryTargets(operands, targets);
++        addTargets(targets, node);
++        break;
++      }
++      if (auto end = dyn_cast<HLCF::ControlFlowTerminator>(current)) {
++        end.getBranchTargets(operands, targets);
++        addTargets(targets, HLCF::getParentNode(end));
++        break;
++      }
++      if (auto suspend = dyn_cast<SuspendOp>(current)) {
++        // The body runs, then the operation after the suspension.
++        pending.push_back(&suspend.getBody().front().front());
++      } else {
++        // Any other operation with regions is reached whole.
++        for (Region &region : current->getRegions())
++          region.walk([&](Operation *nested) { reached.insert(nested); });
++      }
++      current = current->getNextNode();
++    }
++  }
++
++  // Erase from the end of each block, innermost regions first: a later
++  // operation may use an earlier unreached one, and an unreached operation
++  // takes the regions under it along.
++  SmallVector<Block *> blocks;
++  function.walk([&](Operation *op) {
++    for (Region &region : op->getRegions())
++      for (Block &block : region)
++        blocks.push_back(&block);
++  });
++  for (Block *block : blocks) {
++    bool erased = false;
++    for (Operation &op : llvm::make_early_inc_range(llvm::reverse(*block))) {
++      if (reached.contains(&op))
++        continue;
++      // What the pass knows about the dominance of a region is kept by the
++      // region's address, which the next region made may be given.
++      for (Region &region : op.getRegions())
++        domInfo.invalidate(&region);
++      op.erase();
++      erased = true;
++    }
++    // Only a block something was taken from can have lost its end.
++    if (erased && (block->empty() || !block->mightHaveTerminator())) {
++      builder.setInsertionPointToEnd(block);
++      UnreachableOp::create(builder);
++    }
++  }
++}
++
+ /// Conservatively identify a return reachable before a direct suspension.
+ /// Calls are not barriers here: an awaited callee may complete immediately.
+ static bool canReturnBeforeSuspending(FuncOp function) {
+@@ -1505,6 +1590,7 @@
+ 
+       continue;
+     }
++    eraseUnreachedOperations(funcOp, b, domInfo);
+     // calculate the frame of the original, unmodified resume.
+     buildContext.preprocessAsyncFunction(funcOp, domInfo, temperatures);
+     replacer.recursivelyReplaceElementsIn(funcOp, /*replaceAttrs=*/true,
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -2052,3 +2052,44 @@
+     hlcf.return
+   }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // The `try` always raises, so no path reaches its else region or what
++  // follows it. Code that nothing reaches is in no state; it is taken out
++  // before the frame is evaluated, and each region it was in keeps a block
++  // that ends there. (Left in, it used a value of the first state that the
++  // resume function no longer holds.)
++  // CHECK-LABEL: kgen.func @unreached_else_resume(
++  // CHECK: lit.try "try0" {
++  // CHECK: lit.try.raise "try0"
++  // CHECK-NEXT: } except ({{%.*}}: index) {
++  // CHECK: hlcf.return
++  // CHECK-NEXT: } else {
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  kgen.func @unreached_else(%value: index) async -> index {
++    lit.try "try0" {
++      co.suspend (%hdl) { co.suspend.end }
++      lit.try.raise "try0" %value : index
++    } except (%e: index) {
++      hlcf.return %e : index
++    } else {
++      %twice = index.add %value, %value
++      hlcf.return %twice : index
++    }
++    %idx0 = index.constant 0
++    hlcf.return %idx0 : index
++  }
++  kgen.func @outer(%value: index) async -> index {
++    %result = co.hot_invoke[(index) async -> index: @unreached_else](%value)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%value: index) {
++    %root = co.invoke[(index) async -> index: @outer](%value)
++    hlcf.return
++  }
++}

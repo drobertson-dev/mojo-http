@@ -7,7 +7,9 @@ repository's.
 The changes repair raising-await representation, hot-resume state, child-frame
 ownership, result spills, owned inputs and captures, projected stack lifetimes,
 pointer aliases, indirect async calls, unsafe tail annotations and partial
-aggregate/initializer storage lifetimes. They include Mojo standard-library
+aggregate/initializer storage lifetimes, the shapes of
+coroutines whose children start in a hot ramp, suspension-point numbering,
+and jumps out of a loop's `else` clause. They include Mojo standard-library
 changes as well as C++ compiler changes.
 
 Patch 24 also repairs Python module definitions, wrapped Mojo values and type
@@ -350,6 +352,425 @@ pipelines with mem-2-reg, sccp, sroa, cse and simplify-cf), and
 test suites against the build (`toolchain/checks/upstream-tests.py`:
 the IR tests of every pass, the integration programs, the parser's and the
 documentation generator's, 903 tests).
+
+Patches 47 to 52 are in the coroutine lowering (`lower-async-functions`,
+`lower-suspension-points`). The code they repair is upstream's, and most of
+it is reached from Mojo source only since this project's earlier patches
+let such programs build: a child that is awaited by name, is not inlined
+and always suspends before it returns starts in a "hot ramp", a copy of
+what it does before its first suspension, and Modular's 1.2.0 refuses most
+such children earlier. Two of the six built wrong programs without a word.
+
+Patch 47: the ramp's copy took each value's frame slot from the original's
+table with `DenseMap::operator[]`, which makes an entry, slot 0, for a
+value that has none. Every variable of a loop before the first suspension
+was thereby given the frame's first slot and stored there on each pass,
+over what the frame keeps in it: a local read after the suspension came
+back as the loop's last sum (`probes/p32`), or the build was refused where
+the types differ (`crashers/c23`). A slot is now copied only where there is
+one.
+
+Patch 48: a suspension point's number says where a resume goes on. It was
+counted three times: when the frame was evaluated, again in each resume
+function, and a third time, several passes later, over the suspension
+points still there, to build the switch at the resume function's start. A
+suspension point in code no path reaches is erased between the second
+count and the third, and every one after it then stored a number one
+higher than its case: a resume began the coroutine again from its first
+line, or went on one await too far, past lines that had never run
+(`probes/p33`). The number is now decided once, by frame evaluation; the
+resume functions read it there and write it on the operation
+(`co.suspend {...} state N`), and the switch is built from what is
+written. An operation that reaches that pass without a number is an
+error, not a reason to count.
+
+Patch 49: a coroutine that is awaited in one place and called in another
+gets its ramp by slicing the first state out of a copy. The slice made a
+`return` for each suspension it came to and kept them all, the one of a
+second suspension too, which is not part of the ramp: two terminators in a
+row, refused when LLVM IR is made (`crashers/c19`). A return now stays only
+with its suspension.
+
+Patch 50: the ramp holds the first state only, so a region no path enters
+before the first suspension (the `except` clause of a `try` that awaits
+before anything in it can raise) was left with no block, and a block whose
+end no such path reaches (a loop's body, when an `if` in it suspends in
+both arms) with no terminator. Upstream repaired the one block it expected
+to lose its end, the function's own. Now every such region has its block
+and every such block ends in `hlcf.unreachable`, before the frame's loads
+and stores are placed (`crashers/c17`, `c18`).
+
+Patch 51: code that nothing reaches was still in a coroutine when its
+frame was evaluated. It belongs to no state, was counted into the first,
+and went on using first-state values with no place in the frame, which the
+resume function no longer holds (`crashers/c20`, `c21`: "operation
+destroyed but still has uses"). It has no behaviour to keep, so it is
+erased first; a region it was in keeps a block that ends there, and what
+the pass knows of the dominance of an erased region is dropped with it.
+With patch 48 this is also what such code did to the numbering.
+
+Patch 52: `__await child(k)` by name is a tail transfer into the child and
+back. `__await h(k)` through a value of an async function type (patch 19)
+was left a plain call: a child that finished at once then resumed its
+awaiter on top of that call, one native frame for every such await until
+the awaiter next really suspended, and a handler dispatching through a
+table over operations that finish at once ran out of stack (`probes/p34`:
+two million awaits). Every function that holds such an await is created
+cold only, which is the condition the direct form states for its own tail
+transfer, so the same mark is put on the call, where it has exactly the
+shape the await was written in and nowhere else.
+
+Patch 53: `simplify-cf` removes a loop that every pass leaves by
+returning, and the rest of its block with it. A `lit.try` in that rest
+stayed on the list of those to elide afterwards, and the pass then worked
+on the operation it had erased: a crash at `-O1` and above
+(`crashers/c22`). Unlike the six before it this one is reached on
+Modular's own 1.2.0.
+
+Patches 54, 55 and 57 to 59 change the standard library, and 56 (with 61,
+below) the lifetime check. `toolchain/checks/library-regressions.py` builds
+and runs the source tree's test files for what they change. The tests
+written for patches 56 to 59 and 69 to 73, and two of patch 75's, are not
+in the patch files yet: they come when Modular has looked at what those
+patches repair.
+
+Patch 54: `atof` looked at the first two bytes of what was left of a text
+before it looked at its length, so a text that is only a sign, white space
+or one letter was read one byte past its end. The length is now looked at
+first.
+
+Patch 55: `os.listdir` copied a whole `dirent` (280 bytes on Linux, 1048 on
+macOS) out of each record `readdir` returned. A record is only as long as
+its name needs, so one at the end of readdir's buffer was read past the
+buffer (upstream report 07; under the sanitizer a directory of 1,200
+entries shows it on Linux too). Each name is now read where it is and no
+further than its record goes. The macOS half is written from the layout of
+its `dirent` and has not been run.
+
+Patch 56: a `break` or a `continue` in a loop's `else` clause belongs to
+the loop around it, and is lowered into the inner loop's body carrying the
+outer loop's label. Both lifetime scans gave any jump the sets of the
+innermost loop being scanned, so what was alive after the inner loop
+decided which destructors ran at a jump out of the outer one: a value
+destroyed twice, or never, at every level, in plain synchronous code. A
+jump now takes the sets of the loop it goes to.
+
+Patch 57: `std.tempfile` named its files from `std.random`, whose seed is
+the same in every process, tested a name with `exists` and then opened it
+with neither `O_EXCL` nor a mode of its own; `gettempdir` runs that probe
+on every call. Names now come from the system (`getentropy`), a file is
+made new or not at all, readable by its owner only, and a
+`NamedTemporaryFile` is opened once, as it is created, never again by its
+name.
+
+Patch 58: `Span.reverse` left the middle of most lengths in the wrong
+order and, for one element, exchanged that element's two neighbours.
+`Span.swap_elements` took an index equal to the length and any negative
+one; `List.swap_elements` and `Span.copy_from` checked with a plain
+`assert`, which a build without `-D ASSERT=all` does not hold. The reverse
+handles what its vector loops leave a pair at a time, and the three checks
+are of the kind indexing has.
+
+Patch 59: a `List` resized or shrunk to a negative length kept that length,
+after which every index passed the bounds check (it compares as unsigned
+numbers). A capacity whose bytes pass the largest `Int` wrapped to a small
+allocation that claimed the whole capacity. `chr` of a negative number
+gave a byte that is no character by itself. Each now ends the program with
+a message, as the checks beside them do.
+
+Patch 60: a child that starts in a hot ramp is resumed in a function made
+from its body with the first state taken out. Control flow of the first
+state that holds no suspension was taken out whole, and a jump inside it
+went with it: the `if` on a call's error flag and its raise, the `if`
+around a `break` of an outer loop. Where that jump was the only way into
+code the child is resumed in (an `except` clause that awaits; the await
+after a `try` that only its handler reaches), nothing led there any more,
+the lowering to a control-flow graph erased the code as unreached, its
+suspension points with it, and a resume at one of them found no case and
+began the function again (`probes/p35`). The fault is upstream's and as old
+as the hot ramp; patches 47 and 50 are what let such children build, and
+until then they were refused. Now the nodes between such a jump and the
+node it goes to stay in the resume function, emptied like the ones on a
+suspension's own path.
+
+Patch 62: a coroutine that is awaited in one place and called in another
+gets its ramp by slicing (patch 49). The slice follows the paths up to each
+first suspension and keeps what they reach, but it does not go into a
+suspension's body, and it marked only the operations directly in it. What
+an `if` in the body held was dropped, each arm ended in a trap (patch 50
+ends an emptied block), and the first await that took the ramp stopped the
+program (`probes/p36`: an awaitable that parks its handle under an `if`).
+The whole body is now kept.
+
+Patch 61 goes with patch 56. Each pass of a `comptime for` becomes a loop
+of its own, and a `continue` of the comptime loop a break of that loop;
+but the loop had no label, so the break left the innermost loop, and for a
+`continue` written in the `else` clause of a run-time loop of the body that
+is the run-time loop: the rest of the pass ran. With patch 56 the lifetime
+check rightly took the jump for one that ends the pass, destroyed the
+pass's values at it, and the rest of the pass then used and destroyed them
+again. Each pass's loop now has a label, and the break names it.
+
+Patch 63: the lifetime check finds what a loop's body needs on entry by
+scanning the body until that is what was assumed at its `continue`, and it
+only ever added to the assumption. The meet of two demands is not a plain
+union: where one side needs part of a value and the other none of it, the
+whole value is asked for. The first scan runs before the continue point is
+known, and a loop nested in the body then reports that nothing is needed
+at its own entry; met with the loop's exit, which needs the rest of a value
+whose field is stored again after the loop, that asks for the whole value,
+and every later scan finds the field's demand taken out again by the body's
+own store. The assumption then covers what the body needs and is never
+equal to it: the search did not end (an assertion here, "Loop should
+converge in a couple iterations"; a compile that never finishes on
+Modular's 1.2.0 and on its nightly of 2026-11-30). When the assumption
+already covers the body's demand the search now steps down to that demand,
+and ends at a set the body gives back unchanged. That step is taken only
+where the search could not end before, so no program that built is changed
+(`probes/p37`; the two generated programs that showed it now give their
+models' answers).
+
+The same patch has only the scan that inserts the destructors report a
+value "consumed" while it "is used later". The scans before it measure:
+they run with sets that are not the loop's own yet (and, since the search
+steps down, may ask for more than the loop's own do), and what such a scan
+took for a use after a move need not be one. Two things followed from
+their reporting it. A loop of the shape above that also moves the stored
+field out in its body was refused with that error once the search ended.
+And a loop with no nested loop at all, which stores one field, moves it
+out and then stores another, was refused by this project's toolchain as
+released with 0.0.5, though Modular's 1.2.0 builds it (`probes/p37`, shape
+J). A use after a move that is one is still reported, by the same words at
+the same place: the last scan sees it with the loop's own sets.
+
+Patch 64: `os.path.splitroot` looked at a path's first one, two and three
+bytes by slicing them as text, and a slice of text must end between
+characters: a path that begins with a character longer than one byte
+(`éa/b`, `/éa`) ended the process. It now looks at those bytes as bytes.
+(A path whose bytes are not UTF-8 at all is another matter: `String` is
+UTF-8 by its own contract, and a file name that is not is outside what the
+standard library's path functions take. That wants a path type upstream,
+not a repair here; `mojo_http` reads such names itself.)
+
+Patches 65 and 66 are in the walk that numbers a coroutine's states (frame
+evaluation). The walk follows every path and goes over a block again when
+a path reaches it having passed more suspensions. Patch 65: it gave up
+after 20,000 turns, whatever the function, and called that an endless
+walk; a coroutine with about ninety awaits, each under its own `if`, needs
+more. The limit is now what a walk that ends cannot pass: a block is walked
+at most once for each state, and each walk adds at most one path for each
+block (`probes/p38`). Patch 66: a path is dropped when it reaches a block
+in no later a state than one already walked from there, and the state kept
+for a block is that of its first operation; the operation that ends a
+suspension is in the state after it. Where that operation begins a block
+(the closure given to `_suspend_async` ends in an `if`, a loop or a
+`match`, or is empty), a path that had passed one suspension more was
+dropped, the code after the await kept the earlier state, and what was
+computed before the await was used without being read back from the frame:
+the compiler crashed further on (`probes/p39`). The comparison is now made
+with the state before the suspension.
+
+Patch 67 is the cause behind patch 63. A loop that is scanned while the
+loop around it is scanned for the first time has nowhere known to leave
+for: the outer loop's continue point is not known yet, and so neither is
+the code after the inner loop from which only that point is reached. The
+inner loop's entry then came out unreachable, and the check took an
+unreachable entry for the mark of a loop with no way out, and called it
+reached: reached, with nothing demanded. That is a claim that every value
+is done with there, made on the word of a scan that knew nothing, and the
+meet of it with a loop exit that needs part of a value asked for the whole
+value. Where the body's own store took a field back out, the search could
+not end (patch 63). Where nothing did, the search ended on a set that
+asked for too much: a value was kept through a loop and destroyed at the
+loop's exit, where its last use was before the loop; and a field moved out
+in the body, before a loop nested in a loop, was reported as used later,
+in a valid program (Modular's 1.2.0 says so of a loop left by `break`, and
+never finishes compiling one left by its condition; `probes/p37`, shapes K
+and L). Now a scan notes each jump that leaves a loop for somewhere
+unreachable (the loop's own `break`, a jump of a loop further out, a raise
+to a handler outside it), and a loop whose entry is unreachable and which
+has such a way out says nothing of its entry yet; the loop around scans it
+again once it has a continue point. A loop with no way out is called
+reached, as before. This is the one patch of these that changes programs
+which built: a value, or a field, that the old sets kept alive through a
+loop for no use may now end after its last use, as the language says it
+does. Of 16,558 generated functions with nested loops that can end, each
+built before and after, 346 destroy a value earlier than before and none
+before a later read, twice, or never.
+
+Patch 69: for a loop with no way out (no `break`, no `return`: a server's
+loop), the search of patch 63 ended sooner than for other loops, on any
+assumption that covered what the body needs on entry, since it had no way
+to take a demand back. A field which that assumption kept at the continue
+point, and which the body's entry had done with (the body stores it), was
+then destroyed by neither: the value a store replaced was lost, one a
+pass. This toolchain did that, as released with 0.0.5, where the store
+is followed by a read or comes after a nested loop; with patch 67 and
+without this one, wherever a nested loop stood in the body.
+The search now ends, for every loop, only on a set the body gives back
+unchanged; the step down of patch 63 is what lets it get there. Of 5,352
+generated functions with a loop that has no way out, the 4,419 that build
+keep the same few values alive however many passes they make, and read
+none after it is destroyed.
+
+Patch 68: a `break` or `continue` written in the `else` clause of a
+`comptime for` belongs to the loop around it, as it does for any loop.
+Where that loop is a `comptime for` too, the jump is one of the two
+operations that name no loop and belong to the nearest `comptime for`
+around them; and the `else` clause is moved into the inner loop's body
+before the loops are expanded, where the nearest one is the inner loop.
+The jump was then taken for the inner loop's: a break of its last pass,
+which is where control already was, so it did nothing. `comptime for ...:
+... else: continue` went on with the rest of the outer pass, without a
+word, on Modular's 1.2.0 and its nightly of 2026-11-30 (`probes/p40`). The
+two operations now carry a count, `outward`: how many `comptime for`
+loops around the nearest one the jump passes over. The move of the `else`
+clause adds one to each jump that leaves the clause; the lookup of a
+jump's loop, which the lifetime check, the control-flow graph and the
+`finally` routing all use, honours it; the expansion takes the jumps that
+are its own, leaves the others one loop fewer to pass, and names its loops
+apart from those of a `comptime for` around it, since the break a jump
+becomes names the outer loop's from inside the inner loop's; and the
+compile-time interpreter leaves each loop passed over for good.
+
+Two things went with it, both on Modular's 1.2.0 as well. A `finally`
+clause is copied to every jump that leaves its `try`, and a `break` or
+`continue` written in the clause named no loop either: where the copy
+stood inside a `comptime for` that the `try` holds (at a `return` in such a
+loop; at a jump in such a loop's `else` clause, now that it is seen to
+leave the `try`), it went to that inner loop. The copy's jumps now pass
+over the loops between the copy and the `try`. And the code after a
+`comptime for` that nothing falls through, one with no `break` whose `else`
+clause always leaves, was kept though no path led to it, and the lifetime
+check then refused it as using values nothing had set. It is cut off, with
+the warning an `if` that does not fall through gets.
+
+And one crash, which that cut would have let more programs reach. When a
+`comptime if` arm ends in a jump, the code after the `comptime if` is not
+reached. The expansion kept it, in a block of its own, until the function
+was finished, without the values the `comptime if` gave it; but what the
+block held was still on the list of operations to expand. A jump of the
+`comptime for` around it, a `comptime for` or a `comptime if` in it under
+a run-time statement, was then worked on with a value that was no longer
+there: a segmentation fault at `-O1` and above, where loops carry values
+(`comptime if ...: continue` inside a run-time `if`, with more code after
+it: `probes/crashers/c24` and `c25`; Modular's 1.2.0 and its nightly crash
+on both). Where the code cut off stood in a method of a parametric struct,
+the same fault was a build error at `-O0` that came in some builds and not
+in others ("'kgen.param.apply' op cannot reference generator with input
+parameters from within a concrete 'kgen.func'"): about one build in three
+of `docs/upstream-reports/repros/comptime_if_jump_build_error.mojo` on
+Modular's 1.2.0 and its nightly, each started with an empty cache, and none
+in twelve here. The code now goes when it is cut off: from the lists of
+operations still to do, from the parameter graph, and from the block.
+
+Patch 70: `std.tempfile` again, in two places patch 57 did not reach. The
+removal of a temporary directory's tree (what leaving a
+`TemporaryDirectory` runs) asked of each name whether it was a file or a
+directory, following links, and then removed it by its whole path. A
+subdirectory exchanged for a symbolic link while the walk went on had the
+files of the directory the link leads to removed in its place; a link to
+a directory inside the tree stopped the cleanup; and a link named with a
+slash after it was walked through. The tree is now walked through
+descriptors: a directory is opened below its parent's descriptor without
+following a link, and what it holds is removed relative to that
+descriptor, a link as the link it is. The walk takes a call and a
+descriptor for each level, and a tree more than 256 directories deep is
+refused with an error (before, with the descriptor limit high, the stack
+ended first). And `NamedTemporaryFile(name=...)`
+opened the name it was given as any file is opened, through a link and
+over what was there, with the mode the umask leaves, and `close()` removed
+the name every time it was called. A given name is now made as a made
+name is, new or not at all and its owner's alone (a name in use is
+refused, and a directory that is not there is no longer made for it), and
+the name is removed once.
+
+Patch 71: `List.extend` by a vector and a `count` held the count with a
+plain `assert`, which a build without `-D ASSERT=all` does not keep, and
+only from above. A count past the vector's width copied what lay after
+the vector into the list, and a count below zero took the list's length
+down, for some counts below zero, after which every index passes the
+bounds check. The count is checked in every build. A count of nothing on
+a full list, which is a count like any other, ended the program where
+every assertion is on (`-D ASSERT=all`): it asked for the address of a
+next element the list has no room for. It returns at once.
+
+Patch 72: `String * n` and `StringSlice * n` did not check the product of
+the count and the length. One that wraps below zero made a string whose
+inline form kept the low five bits of that number as its length, up to 31
+bytes where 23 are, and the copies were written past it before a slice
+check ended the program. The product is checked, and
+`String(unsafe_uninit_length=)` refuses a length below zero.
+
+Patch 73: the check patch 59 gave `unsafe_alloc` let a count below zero
+through, and the byte count of some wraps to a small one that was then
+allocated. Those are refused too.
+
+Patch 74: a `finally` clause is copied to every jump that leaves its
+`try`, and a clause that always ends in a jump of its own (`continue`,
+`break`, `return`) takes the place of each of them: a raise in the body
+never leaves the `try`, and a `break` there never breaks. By then the
+lowering had told the code around the `try` what its body, its `except`
+clause and its `else` clause do. A `try` around that one kept its
+`except` clause, or the error path of its own `finally`, for a raise that
+could not come; the clause had no way in, and the lifetime check refused
+each value used there as one nothing had set ("use of uninitialized
+value", on Modular's 1.2.0 and its nightly of 2026-11-30 as well;
+`probes/p42`). What the body and the two clauses do now reaches the code
+around the `try` only where the `finally` clause falls through, and the
+outer `try` is told, as is true, that its `except` clause cannot be
+reached.
+
+Patch 75: a `Dict`, a `Set` or a `Counter` that names no hasher hashed
+with one fixed key, the same in every process of every program, and the
+table probes forward from the low bits of the hash. Keys chosen beforehand
+to start in one small window of the table made n inserts cost n squared:
+80,000 such names took 404 ms to insert, and 5 ms once the key is the
+process's own. The default hasher is now AHash seeded with four random
+words that the runtime draws once in each process
+(`KGEN_CompilerRT_HashKey`, from `getentropy`; a process the system gives
+none to stops, it does not go on with a key anybody could know). `hash()`
+and `hash_bytes()` follow, since their default is the same name: a value
+is the same for the life of a process and different in the next, and a
+hasher that names its key, `hash_seeded()` and `hash_seeded_bytes()` give
+the values they gave. The compiler has no process key, so in a `comptime`
+expression the default hasher keeps the fixed key. A table filled there
+comes into the program with the hashes it was filled with: it carries a
+mark, is probed under the fixed key while the program only reads it, and
+is given the program's hashes at its first insert (without the mark such
+a table lost every entry, without an error). Two tables exchange stored
+hashes only where both carry the mark or neither does. A key may make
+hashers of its own for its parts: a `Set` or a `Dict` used as a key does,
+and so does a `__hash__` that calls `hash()`. So while a thread hashes a
+key for a table that carries the mark, the runtime gives every default
+hasher that thread makes the compiler's key
+(`KGEN_CompilerRT_HashKeyCompileTime`, a count kept for each thread);
+with the fixed key given to the one hasher of the probe alone, such a key
+was in the table and was not found. A `__hash__` may also use a table
+that the running program filled (a memo, a count), and that table holds
+the process's hashes: whatever hashes a key for such a table looks whether
+the hasher it has just made got the compiler's key, and if so leaves the
+count for the time of that one hash and takes it up again after
+(`hash_now`; `KGEN_CompilerRT_HashKeySuspendCompileTime` and
+`...ResumeCompileTime`). A lookup costs about forty instructions more
+than with the fixed key (206 against 167 for a `String` key, 106 against
+60 for an `Int`). What is left: a `__hash__` that calls `hash()` itself
+and compares the value with one it kept from earlier sees the compiler's
+value while its key is hashed for a compile-time table; and a hasher of
+one's own that keeps a default hasher made earlier has to go back to the
+compile-time key itself (`_use_compile_time_key`).
+
+Patch 76: a `String` that shares its buffer with a copy gets a buffer of
+its own at its first change, and got one of twice the capacity whatever
+its length: a copy of a copy of a copy, each changed, held 2^n times the
+first one's bytes (twenty generations of a path with a name added: 71
+bytes in a buffer of 64 MiB; about forty end the process). A walk that
+copies its path and adds a name at each level does exactly that. The
+capacity now doubles only when the string has to grow.
+
+Patch 62 keeps a suspension's body whole but does not follow a jump that
+leaves the body; a closure given to `_suspend_async` cannot raise, so Mojo
+source has no such jump.
 
 The pin is Mojo 1.2.0, upstream commit
 `527d069ee11a41ac5320af1f9402db0a66b2b868`. Setup does not fall back to the

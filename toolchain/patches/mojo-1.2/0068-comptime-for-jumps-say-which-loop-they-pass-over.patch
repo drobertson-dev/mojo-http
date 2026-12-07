@@ -1,0 +1,830 @@
+diff --git a/Mojo/include/Mojo/HLCFDialect/HLCFOps.td b/Mojo/include/Mojo/HLCFDialect/HLCFOps.td
+--- a/Mojo/include/Mojo/HLCFDialect/HLCFOps.td
++++ b/Mojo/include/Mojo/HLCFDialect/HLCFOps.td
+@@ -860,12 +860,21 @@
+   let description = [{
+     The `hlcf.comptime.for.break` operation represents an exit from a
+     `hlcf.comptime.for`, branching to the end of all generated iterations.
++
++    The loop is the nearest `hlcf.comptime.for` around the operation, unless
++    `outward` says how many of those to pass over first. A `break` written in
++    the `else` clause of a `hlcf.comptime.for` belongs to the loop around
++    that one; once the clause is moved into the inner loop's body, `outward`
++    is what still says so.
+   }];
+ 
+-  let arguments = (ins Variadic<AnyType>:$operands);
++  let arguments = (ins Variadic<AnyType>:$operands,
++                       OptionalAttr<I64Attr>:$outward);
+ 
+   let builders = [
+-    OpBuilder<(ins), [{ build($_builder, $_state, ValueRange()); }]>,
++    OpBuilder<(ins), [{
++      build($_builder, $_state, ValueRange(), IntegerAttr());
++    }]>,
+   ];
+ }
+ 
+@@ -879,12 +888,19 @@
+   let description = [{
+     The `hlcf.comptime.for.continue` operation branches to the next generated
+     iteration of the loop.
++
++    The loop is the nearest `hlcf.comptime.for` around the operation, unless
++    `outward` says how many of those to pass over first (see
++    `hlcf.comptime.for.break`).
+   }];
+ 
+-  let arguments = (ins Variadic<AnyType>:$operands);
++  let arguments = (ins Variadic<AnyType>:$operands,
++                       OptionalAttr<I64Attr>:$outward);
+ 
+   let builders = [
+-    OpBuilder<(ins), [{ build($_builder, $_state, ValueRange()); }]>,
++    OpBuilder<(ins), [{
++      build($_builder, $_state, ValueRange(), IntegerAttr());
++    }]>,
+   ];
+ }
+ 
+diff --git a/Mojo/include/Mojo/HLCFDialect/HLCFUtils.h b/Mojo/include/Mojo/HLCFDialect/HLCFUtils.h
+--- a/Mojo/include/Mojo/HLCFDialect/HLCFUtils.h
++++ b/Mojo/include/Mojo/HLCFDialect/HLCFUtils.h
+@@ -31,6 +31,19 @@
+ /// Get the parent operation of a terminator.
+ Operation *getParentNode(HLCF::ControlFlowTerminator term);
+ 
++/// How many `hlcf.comptime.for` operations around the nearest one a
++/// `hlcf.comptime.for.break` or `hlcf.comptime.for.continue` passes over
++/// before the loop it belongs to (its `outward` attribute; 0 without one).
++uint64_t getComptimeForJumpOutward(Operation *jump);
++
++/// Set that count on a `hlcf.comptime.for.break` or `.continue`.
++void setComptimeForJumpOutward(Operation *jump, uint64_t outward);
++
++/// How many `hlcf.comptime.for` operations stand between `op` and its
++/// ancestor `ancestor`, not counting `ancestor` itself (pass nullptr to
++/// count all of them).
++uint64_t countComptimeForsBetween(Operation *op, Operation *ancestor);
++
+ ParseResult parseLoop(OpAsmParser &p,
+                       SmallVectorImpl<OpAsmParser::UnresolvedOperand> &operands,
+                       SmallVectorImpl<Type> &operandTypes,
+diff --git a/Mojo/lib/Elaborator/Elaborator.cpp b/Mojo/lib/Elaborator/Elaborator.cpp
+--- a/Mojo/lib/Elaborator/Elaborator.cpp
++++ b/Mojo/lib/Elaborator/Elaborator.cpp
+@@ -25,6 +25,7 @@
+ #include "AsyncRT/Runtime/ForkJoin.h"
+ #include "Mojo/HLCFDialect/HLCFDialect.h"
+ #include "Mojo/HLCFDialect/HLCFOps.h"
++#include "Mojo/HLCFDialect/HLCFUtils.h"
+ #include "Mojo/KGENDialect/KGENUtils.h"
+ #include "Mojo/LITDialect/LITUtils.h"
+ #include "Mojo/POPDialect/POPOps.h"
+@@ -1038,6 +1039,37 @@
+   }
+ }
+ 
++/// Take out the code after `op` in its block.  `op` is a comptime-if whose
++/// arm has just been spliced in ahead of it, and the arm ends in a jump:
++/// nothing reaches what follows.  That code used to be kept, in a block split
++/// off for it, until the instance was finished, with the uses of the
++/// comptime-if's results dropped; but what it holds was still on the list of
++/// operations to elaborate, and a comptime-for or a comptime-if in it (under
++/// a run-time statement), or a jump of the comptime-for around it, was then
++/// worked on with values that were no longer there.  So it goes now: off
++/// every list of operations still to do, out of the parameter graph, and out
++/// of the block, whose last operation is then the arm's jump.
++static void eraseCodeAfterComptimeIf(ImplNode *node, Operation *op) {
++  SmallVector<Operation *> unreached;
++  for (Operation *next = op->getNextNode(); next; next = next->getNextNode())
++    unreached.push_back(next);
++  if (unreached.empty())
++    return;
++
++  llvm::SmallPtrSet<Operation *, 32> gone;
++  for (Operation *top : unreached)
++    top->walk([&](Operation *nested) { gone.insert(nested); });
++  for (auto &item : node->stack)
++    llvm::erase_if(item.ops,
++                   [&](Operation *todo) { return gone.contains(todo); });
++
++  // Last first, so that each value goes after what used it.
++  for (Operation *top : llvm::reverse(unreached)) {
++    recursivelyEraseFromNestedScopes(node, top);
++    top->erase();
++  }
++}
++
+ ElaborationState Elaborator::processComptimeIfOp(ImplNode *parent,
+                                                  HLCF::ComptimeIfOp op) {
+   // Select the live arm: first true condition's then, else the final else.
+@@ -1091,13 +1123,11 @@
+ 
+       // Erase the terminator.
+       terminator->erase();
+-    } else if (auto hlcfTerm =
+-                   dyn_cast<HLCF::ControlFlowTerminator>(terminator)) {
+-      // If it's an hlcf.return op, we have to split the block after the return.
+-      hlcfTerm->getBlock()->splitBlock(++hlcfTerm->getIterator());
+-      // Drop all uses of the if op because any of its uses will be null and
+-      // void at this point.
+-      op->dropAllDefinedValueUses();
++    } else if (isa<HLCF::ControlFlowTerminator>(terminator)) {
++      // The arm ends in a jump, so the code after the comptime-if is not
++      // reached: it goes, and with it the last uses of the comptime-if's
++      // results.
++      eraseCodeAfterComptimeIf(node, op);
+     } else {
+       node->setToError(ErrorTree(terminator->getLoc(),
+                                  "unknown terminator kind for comptime if "
+@@ -1330,12 +1360,28 @@
+   // wrapper loop to model exiting a single iteration and lower `break` to a
+   // break to the outer loop to model exiting the whole loop.
+   IRRewriter b{OpBuilder(op)};
+-  StringAttr outerLabel = b.getStringAttr("param_for_outer");
++  // The loops of a comptime-for that stands inside another one's are named
++  // apart from that one's: a jump in the inner loop's `else` clause belongs
++  // to the outer loop, and the break it becomes names the outer loop's from
++  // inside the inner loop's.
++  std::string nesting;
++  unsigned numParamForsAround = 0;
++  for (Operation *around = op->getParentOp(); around;
++       around = around->getParentOp()) {
++    auto loopAround = dyn_cast<HLCF::LoopOp>(around);
++    if (loopAround && loopAround.getLabelAttr() &&
++        loopAround.getLabelAttr().getValue().starts_with("param_for_outer"))
++      ++numParamForsAround;
++  }
++  if (numParamForsAround != 0)
++    nesting = "." + std::to_string(numParamForsAround);
++  StringAttr outerLabel = b.getStringAttr("param_for_outer" + nesting);
+   // Each iteration's loop has a label of its own. A `continue` of the
+   // comptime-for leaves that loop, and may stand inside a run-time loop of
+   // the body (in that loop's `else` clause): unlabelled, the break it
+   // becomes would leave the run-time loop instead.
+-  StringAttr iterationLabel = b.getStringAttr("param_for_iteration");
++  StringAttr iterationLabel =
++      b.getStringAttr("param_for_iteration" + nesting);
+   auto outerLoop =
+       HLCF::LoopOp::create(b, op.getLoc(), resultTypes, outerLabel);
+   b.createBlock(&outerLoop.getBody());
+@@ -1385,21 +1431,32 @@
+       auto thisLoop = cast<HLCF::LoopOp>(region.getParentOp());
+ 
+       // Replace the `hlcf.comptime.for` terminators with runtime variants.
++      // A jump belongs to this loop when it passes over just the
++      // comptime-fors that still stand between it and here (none, for one
++      // written in the body; those not expanded yet, for one written in the
++      // `else` clause of a loop in the body).  One that passes over fewer
++      // belongs to a loop in the body and is left for it.  One that passes
++      // over more belongs to a loop around this one: this loop is no longer a
++      // comptime-for for it to pass over, so it passes over one fewer.
+       region.walk([&](Operation *op) {
+-        if (isa<HLCF::ComptimeForOp>(op))
+-          return WalkResult::skip();
+-        if (isa<HLCF::ComptimeForBreakOp>(op)) {
+-          IRRewriter b{OpBuilder(op)};
+-          b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
+-                                              outerLabel);
++        if (!isa<HLCF::ComptimeForBreakOp, HLCF::ComptimeForContinueOp>(op))
++          return WalkResult::advance();
++        uint64_t outward = HLCF::getComptimeForJumpOutward(op);
++        uint64_t between =
++            HLCF::countComptimeForsBetween(op, thisLoop.getOperation());
++        if (outward < between)
++          return WalkResult::advance();
++        if (outward > between) {
++          HLCF::setComptimeForJumpOutward(op, outward - 1);
+           return WalkResult::advance();
+         }
+-        if (isa<HLCF::ComptimeForContinueOp>(op)) {
+-          IRRewriter b{OpBuilder(op)};
++        IRRewriter b{OpBuilder(op)};
++        if (isa<HLCF::ComptimeForBreakOp>(op))
++          b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
++                                              outerLabel);
++        else
+           b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
+                                               thisLoop.getLabelAttr());
+-          return WalkResult::advance();
+-        }
+         return WalkResult::advance();
+       });
+ 
+diff --git a/Mojo/lib/Elaborator/ParametricElaborator.cpp b/Mojo/lib/Elaborator/ParametricElaborator.cpp
+--- a/Mojo/lib/Elaborator/ParametricElaborator.cpp
++++ b/Mojo/lib/Elaborator/ParametricElaborator.cpp
+@@ -24,6 +24,7 @@
+ #include "AsyncRT/Runtime/ForkJoin.h"
+ #include "Mojo/HLCFDialect/HLCFDialect.h"
+ #include "Mojo/HLCFDialect/HLCFOps.h"
++#include "Mojo/HLCFDialect/HLCFUtils.h"
+ #include "Mojo/KGENDialect/KGENUtils.h"
+ #include "Mojo/LITDialect/LITUtils.h"
+ #include "Mojo/POPDialect/POPOps.h"
+@@ -919,6 +920,37 @@
+     eraseScopes(graph);
+ }
+ 
++/// Take out the code after `op` in its block.  `op` is a comptime-if whose
++/// arm has just been spliced in ahead of it, and the arm ends in a jump:
++/// nothing reaches what follows.  That code used to be kept, in a block split
++/// off for it, until the instance was finished, with the uses of the
++/// comptime-if's results dropped; but what it holds was still on the list of
++/// operations to elaborate, and a comptime-for or a comptime-if in it (under
++/// a run-time statement), or a jump of the comptime-for around it, was then
++/// worked on with values that were no longer there.  So it goes now: off
++/// every list of operations still to do, out of the parameter graph, and out
++/// of the block, whose last operation is then the arm's jump.
++static void eraseCodeAfterComptimeIf(PImplNode *node, Operation *op) {
++  SmallVector<Operation *> unreached;
++  for (Operation *next = op->getNextNode(); next; next = next->getNextNode())
++    unreached.push_back(next);
++  if (unreached.empty())
++    return;
++
++  llvm::SmallPtrSet<Operation *, 32> gone;
++  for (Operation *top : unreached)
++    top->walk([&](Operation *nested) { gone.insert(nested); });
++  for (auto &item : node->stack)
++    llvm::erase_if(item.ops,
++                   [&](Operation *todo) { return gone.contains(todo); });
++
++  // Last first, so that each value goes after what used it.
++  for (Operation *top : llvm::reverse(unreached)) {
++    recursivelyEraseFromNestedScopes(node, top);
++    top->erase();
++  }
++}
++
+ ElaborationState
+ ParametricElaborator::processComptimeIfOp(PImplNode *parent,
+                                           HLCF::ComptimeIfOp op) {
+@@ -973,13 +1005,11 @@
+ 
+       // Erase the terminator.
+       terminator->erase();
+-    } else if (auto hlcfTerm =
+-                   dyn_cast<HLCF::ControlFlowTerminator>(terminator)) {
+-      // If it's an hlcf.return op, we have to split the block after the return.
+-      hlcfTerm->getBlock()->splitBlock(++hlcfTerm->getIterator());
+-      // Drop all uses of the if op because any of its uses will be null and
+-      // void at this point.
+-      op->dropAllDefinedValueUses();
++    } else if (isa<HLCF::ControlFlowTerminator>(terminator)) {
++      // The arm ends in a jump, so the code after the comptime-if is not
++      // reached: it goes, and with it the last uses of the comptime-if's
++      // results.
++      eraseCodeAfterComptimeIf(node, op);
+     } else {
+       node->setToError(ErrorTree(terminator->getLoc(),
+                                  "unknown terminator kind for comptime if "
+@@ -1267,12 +1297,28 @@
+   // wrapper loop to model exiting a single iteration and lower `break` to a
+   // break to the outer loop to model exiting the whole loop.
+   IRRewriter b{OpBuilder(op)};
+-  StringAttr outerLabel = b.getStringAttr("param_for_outer");
++  // The loops of a comptime-for that stands inside another one's are named
++  // apart from that one's: a jump in the inner loop's `else` clause belongs
++  // to the outer loop, and the break it becomes names the outer loop's from
++  // inside the inner loop's.
++  std::string nesting;
++  unsigned numParamForsAround = 0;
++  for (Operation *around = op->getParentOp(); around;
++       around = around->getParentOp()) {
++    auto loopAround = dyn_cast<HLCF::LoopOp>(around);
++    if (loopAround && loopAround.getLabelAttr() &&
++        loopAround.getLabelAttr().getValue().starts_with("param_for_outer"))
++      ++numParamForsAround;
++  }
++  if (numParamForsAround != 0)
++    nesting = "." + std::to_string(numParamForsAround);
++  StringAttr outerLabel = b.getStringAttr("param_for_outer" + nesting);
+   // Each iteration's loop has a label of its own. A `continue` of the
+   // comptime-for leaves that loop, and may stand inside a run-time loop of
+   // the body (in that loop's `else` clause): unlabelled, the break it
+   // becomes would leave the run-time loop instead.
+-  StringAttr iterationLabel = b.getStringAttr("param_for_iteration");
++  StringAttr iterationLabel =
++      b.getStringAttr("param_for_iteration" + nesting);
+   auto outerLoop =
+       HLCF::LoopOp::create(b, op.getLoc(), resultTypes, outerLabel);
+   b.createBlock(&outerLoop.getBody());
+@@ -1322,21 +1368,32 @@
+       auto thisLoop = cast<HLCF::LoopOp>(region.getParentOp());
+ 
+       // Replace the `hlcf.comptime.for` terminators with the HLCF equivalent.
++      // A jump belongs to this loop when it passes over just the
++      // comptime-fors that still stand between it and here (none, for one
++      // written in the body; those not expanded yet, for one written in the
++      // `else` clause of a loop in the body).  One that passes over fewer
++      // belongs to a loop in the body and is left for it.  One that passes
++      // over more belongs to a loop around this one: this loop is no longer a
++      // comptime-for for it to pass over, so it passes over one fewer.
+       region.walk([&](Operation *op) {
+-        if (isa<HLCF::ComptimeForOp>(op))
+-          return WalkResult::skip();
+-        if (isa<HLCF::ComptimeForBreakOp>(op)) {
+-          IRRewriter b{OpBuilder(op)};
+-          b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
+-                                              outerLabel);
++        if (!isa<HLCF::ComptimeForBreakOp, HLCF::ComptimeForContinueOp>(op))
++          return WalkResult::advance();
++        uint64_t outward = HLCF::getComptimeForJumpOutward(op);
++        uint64_t between =
++            HLCF::countComptimeForsBetween(op, thisLoop.getOperation());
++        if (outward < between)
++          return WalkResult::advance();
++        if (outward > between) {
++          HLCF::setComptimeForJumpOutward(op, outward - 1);
+           return WalkResult::advance();
+         }
+-        if (isa<HLCF::ComptimeForContinueOp>(op)) {
+-          IRRewriter b{OpBuilder(op)};
++        IRRewriter b{OpBuilder(op)};
++        if (isa<HLCF::ComptimeForBreakOp>(op))
++          b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
++                                              outerLabel);
++        else
+           b.replaceOpWithNewOp<HLCF::BreakOp>(op, op->getOperands(),
+                                               thisLoop.getLabelAttr());
+-          return WalkResult::advance();
+-        }
+         return WalkResult::advance();
+       });
+ 
+diff --git a/Mojo/lib/HLCFDialect/HLCFOps.cpp b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFOps.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFOps.cpp
+@@ -1097,8 +1097,16 @@
+   return setElseIsolated(true);
+ }
+ 
++/// A jump of a `hlcf.comptime.for` belongs to the nearest such loop around
++/// it, once the ones its `outward` attribute counts are passed over.
++static bool isComptimeForOfJump(Operation *jump, Operation *op) {
++  return isa<ComptimeForOp>(op) &&
++         HLCF::countComptimeForsBetween(jump, op) ==
++             HLCF::getComptimeForJumpOutward(jump);
++}
++
+ bool ComptimeForBreakOp::isParentNode(Operation *op) {
+-  return isa<ComptimeForOp>(op);
++  return isComptimeForOfJump(getOperation(), op);
+ }
+ 
+ void ComptimeForBreakOp::getBranchTargets(
+@@ -1110,7 +1118,7 @@
+ }
+ 
+ bool ComptimeForContinueOp::isParentNode(Operation *op) {
+-  return isa<ComptimeForOp>(op);
++  return isComptimeForOfJump(getOperation(), op);
+ }
+ 
+ void ComptimeForContinueOp::getBranchTargets(
+@@ -1420,10 +1428,29 @@
+   llvm_unreachable("hlcf.comptime.for.break interpret undefined");
+ }
+ 
++/// The loop a `hlcf.comptime.for` jump belongs to, for the interpreter.  Each
++/// loop the jump passes over on the way is left for good: what the
++/// interpreter kept of its iteration goes, so that the loop starts afresh
++/// when it is next entered.
++static ComptimeForOp leaveComptimeForsOfJump(Operation *jump,
++                                             ParametricInterpreterState &state) {
++  uint64_t outward = HLCF::getComptimeForJumpOutward(jump);
++  auto parent = jump->getParentOfType<ComptimeForOp>();
++  for (; parent && outward != 0; --outward) {
++    state.currOpSideEffectState().erase(parent.getOperation());
++    state.popEvalFrame();
++    parent = parent->getParentOfType<ComptimeForOp>();
++  }
++  return parent;
++}
++
+ ErrorTreeOrSuccess
+ ComptimeForBreakOp::parametric_interpret(ArrayRef<Attribute> operands,
+                                          ParametricInterpreterState &state) {
+-  auto parent = this->getOperation()->getParentOfType<ComptimeForOp>();
++  auto parent = leaveComptimeForsOfJump(this->getOperation(), state);
++  if (!parent)
++    return ErrorTree(getLoc(),
++                     "INTERNAL ERROR: cannot find parent ComptimeForOp");
+   state.popEvalFrame();
+   state.popParamValues(false, this->getOperation(), parent);
+   return state.transferControlFlowTo(parent, operands);
+@@ -1442,8 +1469,7 @@
+ ErrorTreeOrSuccess
+ ComptimeForContinueOp::parametric_interpret(ArrayRef<Attribute> operands,
+                                             ParametricInterpreterState &state) {
+-  if (auto parent =
+-          this->getOperation()->getParentOfType<HLCF::ComptimeForOp>()) {
++  if (auto parent = leaveComptimeForsOfJump(this->getOperation(), state)) {
+     state.popEvalFrame();
+     state.popParamValues(false, this->getOperation(), parent);
+     (void)state.transferControlFlowToParent(parent, operands);
+diff --git a/Mojo/lib/HLCFDialect/HLCFUtils.cpp b/Mojo/lib/HLCFDialect/HLCFUtils.cpp
+--- a/Mojo/lib/HLCFDialect/HLCFUtils.cpp
++++ b/Mojo/lib/HLCFDialect/HLCFUtils.cpp
+@@ -50,3 +50,32 @@
+     op = op->getParentOp();
+   return op;
+ }
++
++uint64_t HLCF::getComptimeForJumpOutward(Operation *jump) {
++  std::optional<uint64_t> outward;
++  if (auto breakOp = dyn_cast<ComptimeForBreakOp>(jump))
++    outward = breakOp.getOutward();
++  else
++    outward = cast<ComptimeForContinueOp>(jump).getOutward();
++  return outward.value_or(0);
++}
++
++void HLCF::setComptimeForJumpOutward(Operation *jump, uint64_t outward) {
++  IntegerAttr attr;
++  if (outward != 0)
++    attr = mlir::Builder(jump->getContext()).getI64IntegerAttr(outward);
++  if (auto breakOp = dyn_cast<ComptimeForBreakOp>(jump))
++    breakOp.setOutwardAttr(attr);
++  else
++    cast<ComptimeForContinueOp>(jump).setOutwardAttr(attr);
++}
++
++uint64_t HLCF::countComptimeForsBetween(Operation *op, Operation *ancestor) {
++  uint64_t count = 0;
++  for (Operation *parent = op->getParentOp(); parent && parent != ancestor;
++       parent = parent->getParentOp()) {
++    if (isa<ComptimeForOp>(parent))
++      ++count;
++  }
++  return count;
++}
+diff --git a/Mojo/lib/LowerLIT/LowerSemanticCF.cpp b/Mojo/lib/LowerLIT/LowerSemanticCF.cpp
+--- a/Mojo/lib/LowerLIT/LowerSemanticCF.cpp
++++ b/Mojo/lib/LowerLIT/LowerSemanticCF.cpp
+@@ -108,7 +108,9 @@
+ 
+   void lowerBlock(Block &block, CodeEffects &effects);
+   bool lowerLITLoop(LIT::LoopOp loopOp, CodeEffects &effects);
+-  void lowerParamFor(HLCF::ComptimeForOp paramFor, CodeEffects &effects);
++  /// Lower a comptime-for.  Returns true when nothing falls through to the
++  /// code after it (caller should stop).
++  bool lowerParamFor(HLCF::ComptimeForOp paramFor, CodeEffects &effects);
+   /// Lower an `HLCF::IfOp`, including constant-condition dead-arm cleanup.
+   /// Returns true when the elif does not fall through (caller should stop).
+   bool lowerIfOp(HLCF::IfOp ifOp, CodeEffects &effects);
+@@ -183,8 +185,32 @@
+       return mangle(ref, finallyCount, needToMangle, manglingCache);
+     });
+ 
++    // A break or a continue of a comptime-for in the finally block names no
++    // loop: it belongs to the nearest comptime-for around the `try`, counted
++    // from where the block stands.  The copy stands where a jump leaves the
++    // `try`, and that may be inside comptime-fors which the `try` holds (a
++    // `return` in such a loop, a jump in such a loop's `else` clause).  The
++    // copy's jumps pass over those loops as well.
++    uint64_t numForsInTry = HLCF::countComptimeForsBetween(term, tryOp);
++    auto passOverForsInTry = [&](Operation *cloned) {
++      if (numForsInTry == 0)
++        return;
++      cloned->walk<mlir::WalkOrder::PreOrder>([&](Operation *jump) {
++        if (isa<LIT::FnOp>(jump))
++          return WalkResult::skip();
++        if (!isa<HLCF::ComptimeForBreakOp, HLCF::ComptimeForContinueOp>(jump))
++          return WalkResult::advance();
++        uint64_t outward = HLCF::getComptimeForJumpOutward(jump);
++        if (outward >=
++            HLCF::countComptimeForsBetween(jump, cloned->getParentOp()))
++          HLCF::setComptimeForJumpOutward(jump, outward + numForsInTry);
++        return WalkResult::advance();
++      });
++    };
++
+     for (Operation &op : finallyBlock.without_terminator()) {
+       Operation *cloned = b.clone(op, map);
++      passOverForsInTry(cloned);
+ 
+       // We mangle the parameter names in the op. This must happen recursively
+       // for all ops, since references can be deeply nested.
+@@ -195,7 +221,7 @@
+     // If the finally block terminator exits, then the current terminator is
+     // dead code.
+     if (!isa<LIT::TryYieldOp>(finallyBlock.getTerminator())) {
+-      b.clone(*finallyBlock.getTerminator(), map);
++      passOverForsInTry(b.clone(*finallyBlock.getTerminator(), map));
+       term->erase();
+     }
+     ++finallyCount;
+@@ -516,7 +542,7 @@
+   return !bodyBreaks;
+ }
+ 
+-void LowerSemanticCF::lowerParamFor(HLCF::ComptimeForOp paramFor,
++bool LowerSemanticCF::lowerParamFor(HLCF::ComptimeForOp paramFor,
+                                     CodeEffects &effects) {
+   // The 'else' region is not inside the loop. It is transparent to raises
+   // and breaks.
+@@ -529,8 +555,25 @@
+   llvm::SaveAndRestore<Operation *> currentLoopSaver(currentLoop, paramFor);
+   lowerBlock(paramFor.getBody().front(), loopEffects);
+ 
+-  // The break effect is handled locally.
+-  // TODO: Is this handling lack of breaks correctly?
++  // The break effect is handled locally.  The code after the loop is reached
++  // by a break of the loop, or from the end of its 'else' block, which runs
++  // when the loop's values are used up; a loop with no break whose 'else'
++  // block always leaves (a `return`, a jump of the loop around) is not
++  // followed by anything.  (`doesBreak` cannot say which: the jump to the
++  // 'else' block counts as a break in it, for the block's end becomes one.)
++  bool bodyBreaks = false;
++  paramFor.getBody().walk([&](Operation *op) {
++    if (isa<LIT::FnOp>(op))
++      return WalkResult::skip();
++    if (isa<HLCF::ComptimeForBreakOp>(op) &&
++        HLCF::getParentNode(cast<HLCF::ControlFlowTerminator>(op)) ==
++            paramFor.getOperation()) {
++      bodyBreaks = true;
++      return WalkResult::interrupt();
++    }
++    return WalkResult::advance();
++  });
++  bool fallsThrough = bodyBreaks || elseEffects.doesFallThrough;
+   loopEffects.doesBreak = false;
+   effects.mergeControlEffects(loopEffects);
+ 
+@@ -570,6 +613,26 @@
+         Block &elseBlock = paramFor.getElseRegion().front();
+         Block &gotoElseBlock = *op->getBlock();
+ 
++        // A break or a continue in the 'else' block belongs to the loop
++        // around this one: the block was lowered with that loop as the
++        // current one.  Where that loop is a comptime-for too, the jump names
++        // no loop.  It belongs to the nearest comptime-for around it, and
++        // once the block is in this loop's body that is this loop.  So each
++        // such jump is told to pass over one comptime-for more.  (The jumps of
++        // a comptime-for that stands inside the 'else' block stay as they
++        // are: they do not reach out of the block.)
++        elseBlock.walk<mlir::WalkOrder::PreOrder>([&](Operation *jump) {
++          if (isa<LIT::FnOp>(jump))
++            return WalkResult::skip();
++          if (!isa<HLCF::ComptimeForBreakOp, HLCF::ComptimeForContinueOp>(
++                  jump))
++            return WalkResult::advance();
++          uint64_t outward = HLCF::getComptimeForJumpOutward(jump);
++          if (outward >= HLCF::countComptimeForsBetween(jump, paramFor))
++            HLCF::setComptimeForJumpOutward(jump, outward + 1);
++          return WalkResult::advance();
++        });
++
+         // If the else block ended in a yield, then it should become a 'break',
+         // otherwise it is a return or something else that we leave alone.
+         if (auto elseTerm =
+@@ -590,6 +653,7 @@
+         op->erase();
+         return WalkResult::skip();
+       });
++  return !fallsThrough;
+ }
+ 
+ /// Emit the semantic control-flow IR corresponding to a raise statement.
+@@ -903,7 +967,15 @@
+ 
+     // Process a HLCF::ComptimeForOp
+     if (auto paramFor = dyn_cast<HLCF::ComptimeForOp>(op)) {
+-      lowerParamFor(paramFor, effects);
++      // If nothing falls through the loop, cut off the code after it: left
++      // in place it has no way in, and is taken for code that uses values
++      // nothing has set.
++      if (lowerParamFor(paramFor, effects)) {
++        auto b = handleSemanticTerminatorOp(
++            op, "comptime for whose else clause does not fall through");
++        UnreachableOp::create(b, op.getLoc());
++        return;
++      }
+       continue;
+     }
+ 
+diff --git a/Mojo/test/mojo-integration/comptime_for_else_jumps.mojo b/Mojo/test/mojo-integration/comptime_for_else_jumps.mojo
+--- a/Mojo/test/mojo-integration/comptime_for_else_jumps.mojo
++++ b/Mojo/test/mojo-integration/comptime_for_else_jumps.mojo
+@@ -17,6 +17,10 @@
+ # Each pass of the comptime loop becomes a loop of its own, and the jump
+ # stands inside the run-time loop: it must leave the pass, not just that
+ # loop, and every value made in the pass is destroyed once.
++#
++# The same in the `else` clause of another `comptime for`: that clause is
++# moved into the inner loop's body before the loops are expanded, and the
++# jump, which names no loop, says how many comptime loops it passes over.
+ 
+ struct Counts:
+     var made: Int
+@@ -79,6 +83,170 @@
+     return r
+ 
+ 
++@no_inline
++def continue_outer(p: CountsPtr, m: Int) -> Int:
++    var r = 0
++    comptime for i in range(3):
++        var t = Counted(p)
++        comptime for j in range(2):
++            var s = Counted(p)
++            r += s.one()
++        else:
++            if m == i:
++                continue
++        r += 100 * t.one()
++    return r
++
++
++@no_inline
++def break_outer(p: CountsPtr, m: Int) -> Int:
++    var r = 0
++    comptime for i in range(3):
++        var t = Counted(p)
++        comptime for j in range(2):
++            var s = Counted(p)
++            r += s.one()
++        else:
++            if m == i:
++                break
++        r += 100 * t.one()
++    return r
++
++
++@no_inline
++def break_inner_then_else_skipped(p: CountsPtr, m: Int) -> Int:
++    # A break of the inner loop skips its else clause: the outer loop goes on.
++    var r = 0
++    comptime for i in range(3):
++        var t = Counted(p)
++        comptime for j in range(2):
++            if m == i:
++                break
++            r += 1
++        else:
++            continue
++        r += 100 * t.one()
++    return r
++
++
++@no_inline
++def three_levels(p: CountsPtr, m: Int) -> Int:
++    # The innermost loop's else clause is in the middle loop's body; the
++    # middle loop's else clause is in the outer loop's body.
++    var r = 0
++    comptime for i in range(2):
++        var a = Counted(p)
++        comptime for j in range(2):
++            var b = Counted(p)
++            comptime for k in range(2):
++                r += 1
++            else:
++                if m == j:
++                    continue  # the next j
++            r += 10 * b.one()
++        else:
++            if m == 5 + i:
++                break  # leaves the i loop
++        r += 100 * a.one()
++    return r
++
++
++@no_inline
++def else_in_else(p: CountsPtr, m: Int) -> Int:
++    # A loop in the else clause of a loop: its else clause is in the outer
++    # loop's body too, and its break leaves the outer loop.
++    var r = 0
++    comptime for i in range(3):
++        var a = Counted(p)
++        comptime for j in range(2):
++            r += 1
++        else:
++            comptime for k in range(2):
++                r += 10
++            else:
++                if m == i:
++                    break
++        r += 100 * a.one()
++    return r
++
++
++@no_inline
++def runtime_loop_between(p: CountsPtr, m: Int) -> Int:
++    # A run-time loop stands between the two comptime loops.
++    var r = 0
++    comptime for i in range(2):
++        var a = Counted(p)
++        var u = 0
++        while u < 2:
++            comptime for j in range(2):
++                r += 1
++            else:
++                if m == u:
++                    break  # the while loop
++            u += 1
++        r += 100 * a.one()
++    return r
++
++
++@no_inline
++def finally_breaks(m: Int) -> Int:
++    # The `continue` in the inner loop's else clause leaves the `try`, so the
++    # `finally` clause runs on the way, and its `break` leaves the i loop.
++    var h = 0
++    var n = 0
++    comptime for i in range(3):
++        try:
++            comptime for k in range(2):
++                h += 1
++            else:
++                if m == i:
++                    continue
++        finally:
++            n += 1
++            if n == 2:
++                break
++        h += 10
++    return h + 100 * n
++
++
++@no_inline
++def finally_at_a_return(m: Int) -> Int:
++    # The `finally` clause runs at a `return` inside the inner loop.
++    var h = 0
++    var n = 0
++    comptime for i in range(2):
++        try:
++            comptime for k in range(2):
++                h += 1
++                if m == 1:
++                    return h + 1000 + 100 * n
++        finally:
++            n += 1
++            if n == 1:
++                break
++        h += 10
++    return h + 100 * n
++
++
++@no_inline
++def finally_continues(m: Int) -> Int:
++    var h = 0
++    var n = 0
++    comptime for i in range(3):
++        try:
++            comptime for k in range(2):
++                h += 1
++            else:
++                if m == i:
++                    break
++        finally:
++            n += 1
++            if n == 1:
++                continue
++        h += 10
++    return h + 100 * n
++
++
+ def main():
+     var counts = Counts()
+     var p = Pointer(to=counts).unsafe_origin_cast[MutUntrackedOrigin]()
+@@ -102,4 +270,36 @@
+         p[] = Counts()
+         var r = break_from_else(p, m)
+         print("break on pass", String(m, ":"), r, "made", p[].made, "drops", p[].drops)
++
++    # The inner loop is a comptime loop too. Each line is the function's
++    # answer for four arguments, then the values made and destroyed in all.
++    # CHECK: continue outer: 206 206 206 306 made 36 drops 36
++    p[] = Counts()
++    print("continue outer:", continue_outer(p, 0), continue_outer(p, 1), continue_outer(p, 2), continue_outer(p, 3), "made", p[].made, "drops", p[].drops)
++    # CHECK: break outer: 2 104 206 306 made 27 drops 27
++    p[] = Counts()
++    print("break outer:", break_outer(p, 0), break_outer(p, 1), break_outer(p, 2), break_outer(p, 3), "made", p[].made, "drops", p[].drops)
++    # CHECK: inner break: 104 104 104 6 made 12 drops 12
++    p[] = Counts()
++    print("inner break:", break_inner_then_else_skipped(p, 0), break_inner_then_else_skipped(p, 1), break_inner_then_else_skipped(p, 2), break_inner_then_else_skipped(p, 3), "made", p[].made, "drops", p[].drops)
++    # CHECK: three levels: 228 228 24 148 made 21 drops 21
++    p[] = Counts()
++    print("three levels:", three_levels(p, 0), three_levels(p, 1), three_levels(p, 5), three_levels(p, 6), "made", p[].made, "drops", p[].drops)
++    # CHECK: else in else: 22 144 266 366 made 9 drops 9
++    p[] = Counts()
++    print("else in else:", else_in_else(p, 0), else_in_else(p, 1), else_in_else(p, 2), else_in_else(p, 3), "made", p[].made, "drops", p[].drops)
++    # CHECK: run-time between: 204 208 208 208 made 8 drops 8
++    p[] = Counts()
++    print("run-time between:", runtime_loop_between(p, 0), runtime_loop_between(p, 1), runtime_loop_between(p, 2), runtime_loop_between(p, 3), "made", p[].made, "drops", p[].drops)
++
++    # A `finally` clause runs where a jump leaves its `try`, and a jump
++    # written in the clause belongs to the loop around the `try` wherever
++    # the clause runs: at a jump in an inner loop's `else` clause, at a
++    # `return` in an inner loop.
++    # CHECK: finally breaks: 204 214 214 214
++    # CHECK: finally at a return: 102 101
++    # CHECK: finally continues: 326 204 316 326
++    print("finally breaks:", finally_breaks(0), finally_breaks(1), finally_breaks(2), finally_breaks(3))
++    print("finally at a return:", finally_at_a_return(0), finally_at_a_return(1))
++    print("finally continues:", finally_continues(0), finally_continues(1), finally_continues(2), finally_continues(3))
+     _ = counts^

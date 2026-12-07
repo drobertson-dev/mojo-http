@@ -1,0 +1,140 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1472,6 +1472,60 @@
+   return false;
+ }
+ 
++/// Make the transfers of ordinary awaits tail transfers.
++///
++/// An await whose child was created elsewhere (a stored coroutine value, or a
++/// call through a runtime async callable) is expanded by lowerAwait in
++/// LowerClosures, before it is known whether the enclosing coroutine is
++/// cold-only, so its transfer is a plain call of the child's resume entry.
++/// A child that completes without suspending then runs its completion
++/// callback, which resumes the parent, on top of that call: one native frame
++/// of the parent's resume function for every such await, until the parent
++/// next suspends for real. Every function that holds such an await is
++/// cold-only (lowerPossiblyImmediateInvokes), so the suspension is lowered
++/// only into a void resume entry, and the transfer may be marked as the ones
++/// lowerPossiblyImmediateInvokes creates itself are.
++///
++/// Only lowerAwait's own shape is marked: the last operation before the end
++/// of the suspension is a result-less call of what `co.resume` gave for a
++/// coroutine, with that coroutine as its only argument. A suspension written
++/// some other way keeps the call it has.
++static void
++markOrdinaryAwaitTransfers(ModuleOp module,
++                           const DenseSet<SymbolConstantAttr> &coldOnly) {
++  for (FuncOp function : module.getOps<FuncOp>()) {
++    if (!function.isAsync() ||
++        !coldOnly.contains(SymbolConstantAttr::get(function)))
++      continue;
++    function.walk([&](SuspendOp suspend) {
++      Region &body = suspend.getBody();
++      if (body.empty() || body.front().empty())
++        return;
++      Block &block = body.front();
++      if (!isa<SuspendEndOp>(block.back()))
++        return;
++      auto transfer =
++          dyn_cast_or_null<CallIndirectOp>(block.back().getPrevNode());
++      if (!transfer || transfer->getNumResults() != 0 ||
++          transfer.getArguments().size() != 1 ||
++          transfer.getTailKind() != TailKind::None)
++        return;
++      auto resume = transfer.getCallee().getDefiningOp<ResumeOp>();
++      if (!resume)
++        return;
++      Value child = resume.getCoroutine();
++      if (child != transfer.getArguments().front())
++        return;
++      // Not a coroutine that names itself: the suspension's own argument is
++      // the coroutine being suspended, not a child.
++      if (auto argument = dyn_cast<BlockArgument>(child))
++        if (argument.getOwner() == &block)
++          return;
++      transfer.setTailKind(TailKind::MustTail);
++    });
++  }
++}
++
+ /// A hot ramp returns its handle only after executing the first state. That
+ /// protocol cannot publish a possibly-immediate child's handle before its
+ /// completion callback resumes the parent. Use the existing create-then-resume
+@@ -1508,6 +1562,9 @@
+     }
+   } while (changed);
+ 
++  // Before the rewrite below adds its own (already tail) transfers.
++  markOrdinaryAwaitTransfers(module, coldOnly);
++
+   SmallVector<HotInvokeOp> calls;
+   module.walk([&](HotInvokeOp op) {
+     if (coldOnly.contains(cast<SymbolConstantAttr>(op.getCallee())))
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1056,7 +1056,7 @@
+   // CHECK-NEXT:   [[RESUME_SLOT:%.*]] = kgen.struct.gep [[CORO]][[[#FRAME1:]]]
+   // CHECK-NEXT:   [[TYPED_RESUME:%.*]] = pop.pointer.bitcast [[RESUME_SLOT]] : !kgen.pointer<pointer<none>> to !kgen.pointer<(!kgen.pointer<struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>)>>) -> ()>
+   // CHECK-NEXT:   [[RESUME:%.*]] = pop.load [[TYPED_RESUME]]
+-  // CHECK-NEXT:   kgen.call_indirect [[RESUME]]([[CORO]])
++  // CHECK-NEXT:   kgen.call_indirect musttail [[RESUME]]([[CORO]])
+   // CHECK-NEXT:   co.suspend.end
+   // CHECK-NEXT: }
+   co.suspend (%hdl) {
+@@ -2093,3 +2093,53 @@
+     hlcf.return
+   }
+ }
++
++// -----
++
++// COM: An ordinary await's transfer is a tail transfer.
++
++!handler = !kgen.generator<(index, !kgen.pointer<index> byref_result) async -> ()>
++!waker = !kgen.generator<(!co.routine) -> ()>
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @leaf(%x: index, %result: !kgen.pointer<index> byref_result) async {
++    pop.store %x, %result : !kgen.pointer<index>
++    hlcf.return
++  }
++  kgen.func @get_handler() -> !handler {
++    %f = kgen.param.constant : (index, !kgen.pointer<index> byref_result) async -> () = <@leaf>
++    hlcf.return %f : !handler
++  }
++  // The child is made through a value, so its await was not folded into a
++  // hot invoke: the suspension is what lowerAwait wrote in LowerClosures,
++  // with a plain call. The child may complete at once and resume this
++  // coroutine from inside that call, so it has to be a tail transfer.
++  // CHECK-LABEL: kgen.func @await_value_ramp(
++  // CHECK-NOT: kgen.call_indirect
++  // CHECK: hlcf.return
++  // CHECK-LABEL: kgen.func @await_value_resume(
++  // CHECK: co.suspend {
++  // CHECK: kgen.call_indirect musttail
++  // CHECK-NEXT: co.suspend.end
++  // CHECK-NEXT: }
++  // A suspension that ends with some other call is left as it was written.
++  // CHECK: co.suspend {
++  // CHECK-NOT: musttail
++  // CHECK: co.suspend.end
++  kgen.func @await_value(%f: !handler, %wake: !waker, %x: index) async {
++    %child = co.invoke_indirect %f(%x) : (!handler, index) -> !co.routine
++    co.suspend (%hdl) {
++      %fn = co.resume %child : <(!co.routine) -> ()>
++      kgen.call_indirect %fn(%child) : (!co.routine) -> ()
++      co.suspend.end
++    }
++    co.suspend (%hdl) {
++      kgen.call_indirect %wake(%hdl) : (!co.routine) -> ()
++      co.suspend.end
++    }
++    hlcf.return
++  }
++  kgen.func @start(%f: !handler, %wake: !waker, %x: index) -> !co.routine {
++    %co = co.invoke[(!handler, !waker, index) async -> (): @await_value](%f, %wake, %x)
++    hlcf.return %co : !co.routine
++  }
++}

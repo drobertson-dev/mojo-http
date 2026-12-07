@@ -1,0 +1,165 @@
+diff --git a/Mojo/stdlib/std/tempfile/tempfile.mojo b/Mojo/stdlib/std/tempfile/tempfile.mojo
+--- a/Mojo/stdlib/std/tempfile/tempfile.mojo
++++ b/Mojo/stdlib/std/tempfile/tempfile.mojo
+@@ -27,9 +27,19 @@
+ """
+ 
+ import std.os
++from std.ffi import c_int, external_call
+ from std.format._utils import _FlushingWriteBuffer
++from std.io.file import (
++    O_APPEND,
++    O_CLOEXEC,
++    O_CREAT,
++    O_RDONLY,
++    O_RDWR,
++    O_WRONLY,
++)
+ from std.pathlib import Path
+-from std.random import random_ui64
++from std.sys._libc_errno import ErrNo, get_errno
++from std.sys.info import platform_map
+ 
+ from std.collections import Span
+ 
+@@ -37,17 +47,52 @@
+ """Maximum number of attempts when generating unique temporary file names."""
+ 
+ 
+-def _get_random_name(size: Int = 8) -> String:
++def _random_bytes(count: Int) raises -> List[UInt8]:
++    """Bytes from the system's random source."""
++    var bytes = List[UInt8](length=count, fill=0)
++    if external_call["getentropy", c_int](bytes.unsafe_ptr(), count) != 0:
++        raise Error("the system gave no random bytes: ", get_errno())
++    return bytes^
++
++
++def _get_random_name(size: Int = 8) raises -> String:
++    # A name must be one nobody can know beforehand. The global generator of
++    # `std.random` starts from the same seed in every process, so the names
++    # it gives repeat: these come from the system.
+     comptime characters = StaticString("abcdefghijklmnopqrstuvwxyz0123456789_")
++    comptime count = characters.byte_length()
++    # A byte below the largest multiple of `count` picks a character with
++    # every character as likely as another; a byte above it is drawn again.
++    comptime limit = 256 - 256 % count
+     var name = String(capacity_bytes=size)
+-    for _ in range(size):
+-        var rand_index = Int(
+-            random_ui64(0, UInt64(characters.byte_length() - 1))
+-        )
+-        name += characters[byte=rand_index]
++    while name.byte_length() < size:
++        for byte in _random_bytes(size):
++            if Int(byte) < limit and name.byte_length() < size:
++                name += characters[byte=Int(byte) % count]
+     return name^
+ 
+ 
++comptime _O_EXCL = platform_map[T=Int, "O_EXCL", linux=0x0080, macos=0x0800]()
++
++
++def _open_new(path: StringSlice, access: Int) -> Int:
++    """Opens `path` as a new file that only its owner may read and write.
++
++    Returns its descriptor, or -1 (and `errno`) when it could not be made.
++    `EEXIST` says something is at that name already: a file, a directory, or
++    a symbolic link whether or not it leads anywhere, since `O_EXCL` with
++    `O_CREAT` follows none.
++    """
++    var name = String(path)
++    return Int(
++        external_call["open", c_int, num_fixed_args=2](
++            name.as_c_string_span(),
++            c_int(access | O_CREAT | _O_EXCL | O_CLOEXEC),
++            c_int(0o600),
++        )
++    )
++
++
+ def _candidate_tempdir_list() -> List[String]:
+     """Generate a list of candidate temporary directories which
+     _get_default_tempdir will try."""
+@@ -94,27 +139,22 @@
+ 
+ 
+ def _try_to_create_file(dir: StringSlice) -> Bool:
++    # Verify that we have writing access in the target directory, with a file
++    # of our own: made new (never through a link, never over a file that was
++    # there), and removed only because this call made it.
+     for _ in range(TMP_MAX):
+-        var name = _get_random_name()
+-        # TODO use os.join when it exists
+-        var filename = Path(dir) / name
+-
+-        # prevent overwriting existing file
+-        if std.os.path.exists(filename):
+-            continue
+-
+-        # verify that we have writing access in the target directory
+         try:
+-            with FileHandle(String(filename), "w"):
+-                pass
++            # TODO use os.join when it exists
++            var filename = String(Path(dir) / _get_random_name())
++            var fd = _open_new(filename, O_WRONLY)
++            if fd < 0:
++                if get_errno() == ErrNo.EEXIST:
++                    continue
++                return False
++            _ = external_call["close", c_int](c_int(fd))
+             std.os.remove(filename)
+             return True
+         except:
+-            if std.os.path.exists(filename):
+-                try:
+-                    std.os.remove(filename)
+-                except:
+-                    pass
+             return False
+ 
+     return False
+@@ -391,6 +431,25 @@
+         if case .Some(name) = name:
+             self.name = name
+         else:
++            var access: Int
++            match mode:
++                case "r":
++                    access = O_RDONLY
++                case "w":
++                    access = O_WRONLY
++                case "rw":
++                    access = O_RDWR
++                case "a":
++                    access = O_WRONLY | O_APPEND
++                case _:
++                    raise Error(
++                        'invalid mode: "',
++                        mode,
++                        '". Can only be one of: {"r", "w", "rw", "a"}',
++                    )
++            # The file is made here or not at all, for its owner only, under
++            # a name nobody could know: it is opened once, as it is created,
++            # and never again by its name.
+             for _ in range(TMP_MAX):
+                 var potential_name = (
+                     final_dir
+@@ -399,9 +458,15 @@
+                     + _get_random_name()
+                     + suffix
+                 )
+-                if not std.os.path.exists(potential_name):
++                var fd = _open_new(potential_name, access)
++                if fd >= 0:
+                     self.name = potential_name
++                    self._file_handle = FileHandle()
++                    self._file_handle.handle = fd
++                    return
++                if get_errno() != ErrNo.EEXIST:
+                     break
++            raise Error("Failed to create temporary file")
+         try:
+             # TODO for now this name could be relative,
+             # python implementation expands the path,

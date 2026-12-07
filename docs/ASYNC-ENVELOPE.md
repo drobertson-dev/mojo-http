@@ -429,6 +429,27 @@ beside them that only hand-written IR reaches. Upstream's own test suites
 `raises` has its reduction now (c15) and builds there; the patches before
 0035 already fixed it.
 
+Patches 0047 to 0069 are about what rule 3 opened up. With the earlier patches an
+awaited child that is not inlined builds; such a child starts in a copy of
+its first state, and that copy, and the function the child is resumed in,
+had faults of their own which no program reached while the child did not
+build: a loop before the first await whose variables overwrote a local
+(p32), a resume that went to the wrong place after code nothing reaches
+(p33), a child parked in an `except` clause that never finished (p35), an
+awaitable that branches while it suspends (p36), and four shapes that did
+not build (c17 to c21, c23). An await through a value of an async function
+type no longer grows the native stack (p34). They were found by generating
+coroutine programs and comparing each with a model: of 600, the toolchain
+before these patches got 49 wrong, 5 of them without a word; with them all
+600 are right at `-O0`, `-O1` and `-O3`. The walk that numbers a
+coroutine's states no longer gives up on a long chain of awaits each under
+its own `if` (p38), nor loses a path at a suspension that ends in a branch
+(p39), and a field stored in a loop after a nested `for` and again after
+the loop no longer stops the lifetime check (p37). A jump of an outer
+`comptime for` written in an inner one's `else` clause goes to the outer
+loop (p40), and a loop with no way out destroys what its stores replace.
+`toolchain/NOTES.md` has each patch.
+
 **How the runtime is built (what followed from the rules, and still holds as design):**
 - Tasks are always root coroutines owned by an executor.
 - On Modular's 1.2.0, raising async code that a task must wait for (rule 2)

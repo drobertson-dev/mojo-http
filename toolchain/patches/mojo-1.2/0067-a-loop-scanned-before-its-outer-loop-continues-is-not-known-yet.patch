@@ -1,0 +1,232 @@
+diff --git a/Mojo/lib/LowerLIT/CheckLifetimes.cpp b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -4388,6 +4388,12 @@
+     BitVector *breakSet;
+     BitVector *continueSet;
+     const LoopFrame *outer;
++    /// The innermost 'try' around the loop: a raise that goes to it, or to
++    /// one around it, leaves the loop.
++    RaiseSetEntry<BitVector> *raiseOutside;
++    /// Set by a scan of the loop's body when a jump that leaves the loop
++    /// found the place it goes to unreachable.
++    mutable bool leftForNowhereKnown = false;
+   };
+   const LoopFrame *loopFrame = nullptr;
+ 
+@@ -4403,6 +4409,42 @@
+     return nullptr;
+   }
+ 
++  /// A break or a continue has just taken the set of the loop it goes to,
++  /// `target`.  If that set is unreachable, tell every loop the jump leaves:
++  /// those inside `target`, and `target` itself for a break.
++  void noteJumpOutOfLoops(const LoopFrame *target, bool leavesTarget) const {
++    if (consumedValues[0])
++      return;
++    for (const LoopFrame *frame = loopFrame; frame; frame = frame->outer) {
++      if (frame == target && !leavesTarget)
++        break;
++      frame->leftForNowhereKnown = true;
++      if (frame == target)
++        break;
++    }
++  }
++
++  /// A raise has just taken the set of its handler.  If that set is
++  /// unreachable, tell every loop the raise leaves: those the handler was
++  /// already around when they were entered.
++  void noteRaiseOutOfLoops(const RaiseSetEntry<BitVector> *handler) const {
++    if (consumedValues[0])
++      return;
++    for (const LoopFrame *frame = loopFrame; frame; frame = frame->outer) {
++      bool handlerIsOutside = false;
++      for (const RaiseSetEntry<BitVector> *entry = frame->raiseOutside; entry;
++           entry = entry->prev) {
++        if (entry == handler) {
++          handlerIsOutside = true;
++          break;
++        }
++      }
++      if (!handlerIsOutside)
++        break;
++      frame->leftForNowhereKnown = true;
++    }
++  }
++
+   /// When analyzing cases of a match, this stack indicates what
+   /// `match.next` / `match.complete` should produce.
+   MatchSetEntry<BitVector> *matchEntryInfo = nullptr;
+@@ -4728,12 +4770,14 @@
+     assert(breakSet && "Not in a loop?");
+     const LoopFrame *frame = frameOfTargetLoop(op);
+     consumedValues = frame ? *frame->breakSet : *breakSet;
++    noteJumpOutOfLoops(frame ? frame : loopFrame, /*leavesTarget=*/true);
+     return;
+   }
+   if (isa<HLCF::ContinueOp, HLCF::ComptimeForContinueOp>(op)) {
+     assert(continueSet && "Not in a loop?");
+     const LoopFrame *frame = frameOfTargetLoop(op);
+     consumedValues = frame ? *frame->continueSet : *continueSet;
++    noteJumpOutOfLoops(frame ? frame : loopFrame, /*leavesTarget=*/false);
+     return;
+   }
+   if (isa<HLCF::MatchNextOp, HLCF::MatchCompleteOp>(op)) {
+@@ -4759,6 +4803,7 @@
+   //  lower-semantic-cf should guarantee there is a matching set.
+   assert(matchingSet && "No matching 'try'?");
+   consumedValues = *matchingSet->raiseSet;
++  noteRaiseOutOfLoops(matchingSet);
+ }
+ 
+ /// 'if' operations propagate the consume sets into each branch, and use the
+@@ -5085,7 +5130,7 @@
+   loopBodySets.continueSet = &continueSet;
+ 
+   // A jump inside the body may go to a loop around this one.
+-  LoopFrame frame{&loopOp, &breakSet, &continueSet, loopFrame};
++  LoopFrame frame{&loopOp, &breakSet, &continueSet, loopFrame, raiseEntryInfo};
+   loopBodySets.loopFrame = &frame;
+ 
+   // We need to dry run the body evaluation until we get to a stable
+@@ -5098,13 +5143,33 @@
+     // Scan the body: any breaks will intersect their live-out set with
+     // 'breakSet', and any continues will intersect their live-out set with
+     // 'continueSet'.
++    frame.leftForNowhereKnown = false;
+     loopBodySets.scanBlock(loopOp.getRegion(0).front());
+ 
+-    // If we scanned the body and didn't find any live code, then we know
+-    // there must not be any break statements in it.  Just consider the
+-    // continue point reachable for the next iteration.
+-    if (!loopBodySets.consumedValues[0])
++    // If we scanned the body and didn't find any live code, then either the
++    // loop has no way out, or every way out of it goes somewhere that is
++    // itself unreachable.
++    if (!loopBodySets.consumedValues[0]) {
++      // The second happens while a loop around this one is being scanned
++      // for the first time: that loop's continue point is not known yet, so
++      // neither is anything in its body from which only the continue point
++      // is reached, this loop's own exit among it.  Nothing is known of this
++      // loop's entry then, and it says so by staying unreachable, which a
++      // meet passes over.  Called reachable, it would say that it is reached
++      // and that nothing is demanded there: a claim that every value is done
++      // with, which the meet with an exit that demands part of a value turns
++      // into a demand for the whole of it, on the word of a scan that knew
++      // nothing.  The loop around scans this one again once it has a
++      // continue point.  (Code that is unreachable for good gives the same
++      // answer, rightly: a loop that leaves only for such code is not
++      // reached either.)
++      if (frame.leftForNowhereKnown)
++        break;
++
++      // A loop with no way out is reached, and runs: consider the continue
++      // point reachable for the next iteration.
+       loopBodySets.consumedValues[0] = true;
++    }
+ 
+     // Extra 1s in continueSet are leftover from an unreachable break meet.
+     // Allow that only while break is unreachable; once it is reachable,
+diff --git a/Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo b/Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo
+--- a/Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo
++++ b/Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo
+@@ -25,6 +25,11 @@
+ # on every way back (shapes I and J): only the scan that inserts the
+ # destructors reports that now.
+ #
++# And a loop that is scanned before the loop around it has a continue point
++# says nothing of its own entry yet, where it used to say that nothing is
++# demanded there: a loop nested in a loop, after the field is moved out, had
++# the whole value demanded at the move on that word (shapes K and L).
++#
+ # Every K made is destroyed once, and none is read after it is destroyed.
+ 
+ from std.memory import OwnedPointer
+@@ -239,6 +244,44 @@
+     s.a = K(500, c)
+     return acc + peek(s.b) + peek(s.a)
+ 
++# K: the field is moved out, and a loop nested in a loop follows.
++@no_inline
++def shape_k(m: Int, c: CountPtr) -> Int:
++    var s = S(c)
++    var acc = 0
++    var u = 0
++    while u < m:
++        for x in range(2):
++            use(x)
++        s.a = K(u, c)
++        var t = s.a^
++        acc += peek(t)
++        for v in range(2):
++            for y in range(2):
++                use(v + y)
++        u += 1
++    s.a = K(500, c)
++    return acc + peek(s.b) + peek(s.a)
++
++# L: the same, in a loop that is left by `break`.
++@no_inline
++def shape_l(m: Int, c: CountPtr) -> Int:
++    var s = S(c)
++    var acc = 0
++    var u = -1
++    while True:
++        u += 1
++        s.a = K(u, c)
++        var t = s.a^
++        acc += peek(t)
++        for v in range(2):
++            for y in range(2):
++                use(v + y)
++        if u + 1 >= m:
++            break
++    s.a = K(500, c)
++    return acc + peek(s.b) + peek(s.a)
++
+ def report(name: StaticString, m: Int, got: Int, want: Int, p: CountPtr):
+     var ok = got == want and p[].made == p[].drops and p[].live_sum == 0 and p[].bad == 0
+     print(name, m, "got", got, "made", p[].made, "drops", p[].drops, "bad", p[].bad, "->", "OK" if ok else "BROKEN")
+@@ -264,6 +307,9 @@
+         report("H", m, shape_h(m, p), 2500, p)
+         report("I", m, shape_i(m, p), 2500 + (m * (m - 1)) // 2, p)
+         report("J", m, shape_j(m, p), 2500 + (m * (m - 1)) // 2, p)
++        report("K", m, shape_k(m, p), 2500 + (m * (m - 1)) // 2, p)
++        var passes = m if m > 0 else 1
++        report("L", m, shape_l(m, p), 2500 + (passes * (passes - 1)) // 2, p)
+     _ = owner^
+ 
+ # CHECK: A 0 got 2500 made 3 drops 3 bad 0 -> OK
+@@ -276,6 +322,8 @@
+ # CHECK-NEXT: H 0 got 2500 made 3 drops 3 bad 0 -> OK
+ # CHECK-NEXT: I 0 got 2500 made 3 drops 3 bad 0 -> OK
+ # CHECK-NEXT: J 0 got 2500 made 3 drops 3 bad 0 -> OK
++# CHECK-NEXT: K 0 got 2500 made 3 drops 3 bad 0 -> OK
++# CHECK-NEXT: L 0 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: A 1 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: B 1 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: C 1 got 2500 made 4 drops 4 bad 0 -> OK
+@@ -286,6 +334,8 @@
+ # CHECK-NEXT: H 1 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: I 1 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: J 1 got 2500 made 5 drops 5 bad 0 -> OK
++# CHECK-NEXT: K 1 got 2500 made 4 drops 4 bad 0 -> OK
++# CHECK-NEXT: L 1 got 2500 made 4 drops 4 bad 0 -> OK
+ # CHECK-NEXT: A 2 got 2500 made 5 drops 5 bad 0 -> OK
+ # CHECK-NEXT: B 2 got 2500 made 5 drops 5 bad 0 -> OK
+ # CHECK-NEXT: C 2 got 2500 made 5 drops 5 bad 0 -> OK
+@@ -296,6 +346,8 @@
+ # CHECK-NEXT: H 2 got 2500 made 5 drops 5 bad 0 -> OK
+ # CHECK-NEXT: I 2 got 2501 made 5 drops 5 bad 0 -> OK
+ # CHECK-NEXT: J 2 got 2501 made 7 drops 7 bad 0 -> OK
++# CHECK-NEXT: K 2 got 2501 made 5 drops 5 bad 0 -> OK
++# CHECK-NEXT: L 2 got 2501 made 5 drops 5 bad 0 -> OK
+ # CHECK-NEXT: A 3 got 2500 made 6 drops 6 bad 0 -> OK
+ # CHECK-NEXT: B 3 got 2500 made 6 drops 6 bad 0 -> OK
+ # CHECK-NEXT: C 3 got 2500 made 6 drops 6 bad 0 -> OK
+@@ -306,3 +358,5 @@
+ # CHECK-NEXT: H 3 got 2500 made 6 drops 6 bad 0 -> OK
+ # CHECK-NEXT: I 3 got 2503 made 6 drops 6 bad 0 -> OK
+ # CHECK-NEXT: J 3 got 2503 made 9 drops 9 bad 0 -> OK
++# CHECK-NEXT: K 3 got 2503 made 6 drops 6 bad 0 -> OK
++# CHECK-NEXT: L 3 got 2503 made 6 drops 6 bad 0 -> OK

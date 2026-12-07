@@ -1,0 +1,75 @@
+diff --git a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+--- a/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/LegacyFrameEvaluation.cpp
+@@ -304,10 +304,23 @@
+       bool hitSus = paths.back().hitSus;
+       paths.pop_back();
+ 
++      // A path that reaches a block in no later a state than one already
++      // walked from there adds nothing.  The state recorded for a block is
++      // the one its first operation is in, and a `co.suspend.end` is in the
++      // state after its suspension: where one begins a block (a suspension
++      // with an empty body, or whose body ends in control flow), a path
++      // reaches it in the state before, so that is compared with the state
++      // before.  Compared with the state after, a second path that had passed
++      // one suspension more was dropped, and the code after the suspension
++      // kept the earlier state.
+       auto recordedStatePtr = opToState.find(virtualBlock);
+-      if (recordedStatePtr != opToState.end() &&
+-          state <= recordedStatePtr->getSecond())
+-        continue;
++      if (recordedStatePtr != opToState.end()) {
++        int recordedArrival = recordedStatePtr->getSecond();
++        if (isa<SuspendEndOp>(virtualBlock))
++          --recordedArrival;
++        if (state <= recordedArrival)
++          continue;
++      }
+ 
+       for (auto pred : predecessors[virtualBlock]) {
+         if (domInfo.dominates(virtualBlock, pred))
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -2281,3 +2281,41 @@
+     hlcf.return %co : !co.routine
+   }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // The second suspension has an empty body, so its `co.suspend.end` begins a
++  // block of the state walk, and it is reached on two paths: one has passed
++  // the first suspension, the other has not. Both leave it in state 2, and
++  // what is computed before it and used after it is read back from the frame.
++  // (The path that had passed the first suspension was dropped at that block:
++  // the code after the second suspension kept state 1, and used the values
++  // of before it as they were.)
++  // CHECK-LABEL: kgen.func @second_suspension_on_two_paths_resume(
++  // CHECK: } state 1
++  // CHECK: } state 2
++  // CHECK-NEXT: %[[XP:.*]] = kgen.struct.gep %arg0[7]
++  // CHECK-NEXT: %[[X:.*]] = pop.load %[[XP]]
++  // CHECK-NEXT: %[[YP:.*]] = kgen.struct.gep %arg0[8]
++  // CHECK-NEXT: %[[Y:.*]] = pop.load %[[YP]]
++  // CHECK-NEXT: index.add %[[X]], %[[Y]]
++  kgen.func @second_suspension_on_two_paths(%value: index, %which: !kgen.scalar<bool>) async -> index {
++    %one = kgen.param.constant: index = <1>
++    %x = index.add %value, %one
++    hlcf.if %which {
++      co.suspend (%hdl) { co.suspend.end }
++      hlcf.yield
++    } else {
++      hlcf.yield
++    }
++    %y = index.add %x, %one
++    co.suspend (%hdl) { co.suspend.end }
++    %r = index.add %x, %y
++    hlcf.return %r : index
++  }
++  kgen.func @entry(%value: index, %which: !kgen.scalar<bool>) {
++    %cold = co.invoke[(index, !kgen.scalar<bool>) async -> index: @second_suspension_on_two_paths](%value, %which)
++    hlcf.return
++  }
++}

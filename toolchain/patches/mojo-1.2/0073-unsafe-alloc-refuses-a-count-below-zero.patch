@@ -1,0 +1,16 @@
+diff --git a/Mojo/stdlib/std/memory/alloc.mojo b/Mojo/stdlib/std/memory/alloc.mojo
+--- a/Mojo/stdlib/std/memory/alloc.mojo
++++ b/Mojo/stdlib/std/memory/alloc.mojo
+@@ -839,8 +839,11 @@
+     )
+     # The byte count is a product. One that passes the largest `Int` wraps,
+     # and the storage would be smaller than `count` elements.
++    # (A count below zero is refused here too, not only by the
++    # `debug_assert` above, which a default build does not keep: its
++    # product can wrap to a small positive byte count.)
+     comptime if size_of_t > 1:
+-        if unlikely(count > Int.MAX // size_of_t):
++        if unlikely(count < 0 or count > Int.MAX // size_of_t):
+             abort("alloc: the elements are more bytes than can be allocated")
+     var pointer = _malloc[type](size_of_t * count, alignment=alignment)
+     if unlikely(not pointer):

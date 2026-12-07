@@ -2,6 +2,134 @@
 
 ## Unreleased
 
+- **The toolchain: seven more repairs to the standard library and the
+  compiler (patches 0070 to 0076).** `toolchain/NOTES.md` has each.
+  - *`Dict`, `Set`, `Counter` and `hash()`.* The default hasher has a key
+    of the process's own, drawn once from the system (0075). With the one
+    fixed key it had, keys chosen beforehand to fall together made n
+    inserts cost n squared; a JSON object decoded into a `Map` was where a
+    client could reach that (80,000 chosen names: about 400 ms of a
+    worker; now what any names cost). **`hash()` of a value is now the
+    same for the life of a process and different in the next:** do not
+    store its values or send them to another process. A hasher that names
+    its key (`AHasher[...]`), `hash_seeded()` and `hash_seeded_bytes()`
+    give the values they gave. A table made in a `comptime` expression
+    works as before, whatever its keys are. A lookup costs about
+    forty instructions more.
+  - *`std.tempfile`.* Leaving a `TemporaryDirectory` removes its tree
+    through descriptors: a link in the tree is removed as a link, and a
+    name exchanged for a link while the removal goes on leads nowhere
+    else. **`NamedTemporaryFile(name=...)` makes the file new or not at
+    all**, its owner's alone, as it does for a name of its own making: a
+    name in use is refused, and a missing directory is no longer made for
+    it. `close()` removes the name once. A tree more than 256
+    directories deep is refused with an error (0070).
+  - *Counts.* `List.extend` by a vector checks its `count` in every build
+    (0071); `String * n` refuses a product of more bytes than can be, and
+    `String(unsafe_uninit_length=)` a length below zero (0072);
+    `unsafe_alloc` a count below zero (0073).
+  - *`String`.* A string that shares its buffer keeps its capacity when
+    its first change gives it a buffer of its own: it got twice the
+    capacity each time, so a path copied and added to down twenty levels
+    of a recursion held 64 MiB for 71 bytes (0076).
+  - *The compiler.* A `try` whose `finally` clause always ends in
+    `continue`, `break` or `return`, inside another `try`, builds: it was
+    refused as using a value nothing had set (0074, `probes/p42`;
+    Modular's 1.2.0 and its nightly refuse it too).
+
+- **The toolchain: twenty-three more repairs to the compiler and the
+  standard library (patches 0047 to 0069).** Found by generating programs and
+  comparing each with a model at every optimisation level; none of the
+  faults was in the servers as built, and `toolchain/NOTES.md` describes
+  them one by one.
+  - *Coroutines.* A child that is awaited by name, is not inlined and
+    always suspends before it returns starts in a copy of its first state,
+    and that copy had four faults: the variables of a loop before the
+    first await were stored over the frame's first slot, so a local read
+    after the await came back wrong, without a word (0047, `probes/p32`);
+    a `try` that awaits before anything in it can raise, and a loop whose
+    `if` awaits in both arms, did not build (0050); nor did a coroutine
+    with two awaits that is awaited in one place and called in another
+    (0049), and one whose awaitable branches while it suspends stopped on
+    an illegal instruction (0062, `probes/p36`). A suspension point in code nothing reaches was numbered and
+    then erased, after which a resume began the coroutine again or went on
+    one await too far (0048, `probes/p33`: the number is now decided in
+    one place); such code is taken out before the frame is laid out
+    (0051). A jump before such a child's first await that is the only way
+    to a later one (the raise into an `except` clause that awaits) stays in
+    the function the child is resumed in: without it the child, parked in
+    the handler, never finished (0060, `probes/p35`). An `__await` through
+    a value of an async function type is a
+    tail transfer like one by name: two million of them, each done at
+    once, no longer run out of stack (0052, `probes/p34`). A coroutine
+    with some ninety awaits, each under its own `if`, builds: the walk
+    that numbers its states gave up after 20,000 turns whatever the
+    function (0065, `probes/p38`). So does one that awaits, where two
+    paths meet that have suspended a different number of times, an
+    awaitable whose suspension ends in a branch or is empty: the compiler
+    crashed (0066, `probes/p39`). Of 600 generated coroutine programs, 49
+    failed on the previous toolchain (44 did not build, 5 gave a wrong
+    answer); all 600 are right now, at `-O0`, `-O1` and `-O3`.
+  - *The optimizer.* `simplify-cf` no longer elides a `try` it erased with
+    the rest of a loop's block (0053: a compiler crash at `-O1` and above,
+    on Modular's 1.2.0 too).
+  - *The lifetime check.* A `break` or `continue` in a loop's `else`
+    clause is checked against the loop it leaves, not the inner one it
+    stands in: a value alive across such a jump was destroyed twice, or
+    never (0056). The same jump out of a `comptime for` leaves its own
+    pass (0061). A loop whose body stores a field of a value after a
+    nested `for`, with the field stored again after the loop, builds: the
+    check's search for what the body needs on entry could only add, went
+    past the answer and never ended (0063, `probes/p37`; Modular's 1.2.0
+    and its nightly of 2026-11-30 never finish compiling it). And a loop
+    that stores one field of a value, moves it out and stores another
+    builds again: this toolchain, as released with 0.0.5, refused it with
+    "cannot be consumed, because it is used later", which a scan made only
+    to measure the loop reported; Modular's 1.2.0 builds it. Behind both
+    was one cause, repaired in 0067: a loop scanned before the loop around
+    it has a continue point was taken for a loop with no way out, and said
+    that nothing was needed at its entry. A loop that moves a field out
+    before a loop nested in a loop builds now too (Modular's 1.2.0 refuses
+    it, or never finishes), and a value that those sets kept through a
+    loop for no use ends after its last use, as the language says: the one
+    change here to programs that already built. And a loop with no way out
+    (no `break`, no `return`) that stores a field of a value on every pass
+    destroys the value each store replaces: the search stopped early for
+    such loops, and this toolchain, as released with 0.0.5, lost a value a
+    pass where the store is followed by a read or comes after a nested
+    loop (0069).
+  - *`comptime for`.* A `break` or `continue` written in the `else` clause
+    of a `comptime for` inside another belongs to the outer loop, and now
+    goes there: it did nothing, so `comptime for ...: ... else: continue`
+    went on with the rest of the outer pass, without a word (0068,
+    `probes/p40`; the same on Modular's 1.2.0 and its nightly of
+    2026-11-30). A `break` or `continue` written in a `finally` clause
+    goes to the loop around the `try` wherever the clause runs: at a
+    `return` inside a `comptime for` that the `try` holds it went to that
+    loop. Code after a `comptime for` that nothing falls through is cut
+    off with a warning; it was refused ("use of uninitialized value").
+    And a `comptime if` arm that ends in `continue`, inside a run-time
+    `if` of a `comptime for`'s body with another such arm after it, no
+    longer crashes the compiler at `-O1` and above, nor does a
+    `comptime for` in the code such an arm cuts off (`probes/crashers/c24`
+    and `c25`; Modular's 1.2.0 crashes on both). In a method of a
+    parametric struct the same fault failed about one build in three at
+    `-O0` and let the others through; every build succeeds now. Nothing in
+    this repository is written in any of these ways.
+  - *The standard library.* `atof` reads no byte past a text of one
+    character (0054). `os.listdir` reads each name within its record, not
+    a whole `dirent` past the end of readdir's buffer (0055). `std.tempfile`
+    takes its names from the system and makes each file new, for its
+    owner only, opened once (0057). `Span.reverse` is right for every
+    length, and `swap_elements` and `copy_from` hold their checks in an
+    ordinary build (0058). A `List` takes no negative length, a capacity
+    no count whose bytes overflow, and `chr` no number that is no code
+    point (0059). `os.path.splitroot` takes a path that begins with a
+    character longer than one byte (`éa/b`): it ended the process (0064).
+  - `probes/run.sh` builds a probe at each level its `# LEVELS:` line
+    names: several of these faults showed at some levels only. Eighteen new
+    files: `p32` to `p40`, crashers `c17` to `c25`.
+
 - **Three tests no longer depend on the machine keeping up.** The rate
   limiter's refill test slept and expected exact answers; it now keeps,
   from its own clock, the bounds of what the allowance can be, and

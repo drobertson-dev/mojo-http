@@ -1,0 +1,72 @@
+diff --git a/Mojo/stdlib/std/collections/string/string.mojo b/Mojo/stdlib/std/collections/string/string.mojo
+--- a/Mojo/stdlib/std/collections/string/string.mojo
++++ b/Mojo/stdlib/std/collections/string/string.mojo
+@@ -2328,7 +2328,15 @@
+         # Get these fields before we change _capacity_or_data
+         var byte_len = self.byte_length()
+         var old_ptr = self.unsafe_ptr()
+-        var new_capacity = (max(capacity, self.capacity_bytes() * 2) + 7) >> 3
++        # The capacity doubles only when the string has to grow. This is
++        # also the way a string that shares its buffer gets one of its own
++        # (`unsafe_ptr_mut` of a copy): doubling there made every copy of a
++        # copy twice the size, 2^n bytes after n of them.
++        var old_capacity = self.capacity_bytes()
++        var wanted = max(capacity, byte_len)
++        if wanted > old_capacity:
++            wanted = max(wanted, old_capacity * 2)
++        var new_capacity = (wanted + 7) >> 3
+         var new_ptr = self._alloc(new_capacity << 3)
+         unsafe_memcpy(dest=new_ptr, src=old_ptr, count=byte_len)
+         # If mutable buffer drop the ref count
+diff --git a/Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo b/Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo
+new file mode 100644
+--- /dev/null
++++ b/Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo
+@@ -0,0 +1,47 @@
++# ===----------------------------------------------------------------------=== #
++# Copyright (c) 2026, Modular Inc. All rights reserved.
++#
++# Licensed under the Apache License v2.0 with LLVM Exceptions:
++# https://llvm.org/LICENSE.txt
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ===----------------------------------------------------------------------=== #
++
++from std.testing import assert_equal, assert_true, TestSuite
++
++
++def test_a_copy_that_is_changed_keeps_its_capacity() raises:
++    """A string that shares its buffer gets one of its own at its first
++    change, with the capacity it had: a copy of a copy of a copy is no
++    larger than the first."""
++    var s = String("/a/path/of/more/than/23/bytes")
++    for _ in range(20):
++        var c = s  # shares the buffer of `s`
++        c += "/d"  # the first change gives `c` a buffer of its own
++        assert_equal(c.byte_length(), s.byte_length() + 2)  # (`s` is alive)
++        assert_true(c.capacity_bytes() < 2 * c.byte_length() + 32)
++        s = c^
++
++
++def test_a_string_that_grows_still_doubles() raises:
++    """Appending a byte at a time takes a number of buffers that grows as
++    the logarithm of the length, shared or not at the start."""
++    var first = String("/a/path/of/more/than/23/bytes")
++    var s = first  # shares the buffer of `first`
++    var buffers = 0
++    var capacity = s.capacity_bytes()
++    for _ in range(4000):
++        s += "x"
++        if s.capacity_bytes() != capacity:
++            buffers += 1
++            capacity = s.capacity_bytes()
++    assert_equal(s.byte_length(), first.byte_length() + 4000)
++    assert_true(buffers <= 10)
++
++
++def main() raises:
++    TestSuite.discover_tests[__functions_in_module()]().run()

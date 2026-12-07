@@ -1,0 +1,77 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -281,9 +281,12 @@
+         Operation *end = suspendOp;
+         if (wasVisited) {
+           builder.setInsertionPointAfter(suspendOp);
+-          // keep suspension points around for now.
+-          for (auto &op : suspendOp.getBody().front().getOperations())
+-            reachable.insert(&op);
++          // keep suspension points around for now: the whole of each one's
++          // body, what is nested in control flow there as well. (The walk
++          // of the paths does not go into a suspension's body, so nothing
++          // else marks it.)
++          suspendOp.getBody().walk(
++              [&](Operation *nested) { reachable.insert(nested); });
+           end = HLCF::ReturnOp::create(builder);
+           reachable.insert(end);
+           returnsAfterSuspensions.push_back({suspendOp, end});
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -2186,6 +2186,54 @@
+ 
+ // -----
+ 
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @make(%value: index) -> index { hlcf.return %value : index }
++  kgen.func @check(%value: index) -> !kgen.scalar<bool> {
++    %zero = index.constant 0
++    %bit = index.cmp eq(%value, %zero)
++    %bool = pop.cast_from_builtin %bit : i1 to !kgen.scalar<bool>
++    hlcf.return %bool : !kgen.scalar<bool>
++  }
++
++  // The body of the first suspension holds control flow (an awaitable that
++  // parks its handle under an `if`), in a coroutine that is awaited and
++  // also called: its hot ramp is a slice, and the slice keeps the whole of
++  // the suspension's body, what is nested there too.
++  // CHECK-LABEL: kgen.func @suspend_body_branches_hot_ramp(
++  // CHECK: hlcf.if
++  // CHECK-NEXT: kgen.call @make
++  // CHECK: } else {
++  // CHECK-NEXT: kgen.call @make
++  // CHECK: hlcf.return
++  // CHECK-NEXT: }
++  kgen.func @suspend_body_branches(%count: index) async -> index {
++    %kept = kgen.call @make(%count) : (index) -> index
++    co.suspend (%hdl) {
++      %which = kgen.call @check(%kept) : (index) -> !kgen.scalar<bool>
++      hlcf.if %which {
++        %one = kgen.call @make(%kept) : (index) -> index
++        hlcf.yield
++      } else {
++        %other = kgen.call @make(%count) : (index) -> index
++        hlcf.yield
++      }
++      co.suspend.end
++    }
++    hlcf.return %kept : index
++  }
++  kgen.func @outer(%count: index) async -> index {
++    %result = co.hot_invoke[(index) async -> index: @suspend_body_branches](%count)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%count: index) {
++    %root = co.invoke[(index) async -> index: @outer](%count)
++    %cold = co.invoke[(index) async -> index: @suspend_body_branches](%count)
++    hlcf.return
++  }
++}
++
++// -----
++
+ // COM: An ordinary await's transfer is a tail transfer.
+ 
+ !handler = !kgen.generator<(index, !kgen.pointer<index> byref_result) async -> ()>

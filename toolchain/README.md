@@ -60,7 +60,7 @@ worked around in the server's code.
 | | |
 |---|---|
 | Upstream | `https://github.com/modular/modular.git`, tag `mojo/v1.2.0`, revision `527d069ee11a41ac5320af1f9402db0a66b2b868` (Apache-2.0 WITH LLVM-exception) |
-| `patches/mojo-1.2/` | 46 patches to the compiler and the standard library, applied in `series` order |
+| `patches/mojo-1.2/` | 76 patches to the compiler and the standard library, applied in `series` order |
 | `patches/linux/` | one patch to the Linux driver (an external ASAN runtime is linked first) |
 | `toolchain.lock.json` | the pin: the revision, each patch's hash, and the hash every patched source file must have afterwards, per platform |
 | `sanitizer.toml`, `sanitizer.lock` | the compiler-rt the ASAN checks link (a pixi environment of its own) |
@@ -222,6 +222,8 @@ In order (`setup.py`), each writing its record under
 | `server-ir` | this project's servers (`examples/`, the WebSocket server, the BoGo shim) at `-O0` and `-O3`: no tail call receives a stack address, no stack slot is used after its lifetime ends |
 | `owned-debug`, `capture`, `float-format`, `associated-field`, `global-drop`, `global-key`, `global-indexed`, `target-os`, `contextual-conditional` regressions | one compiler or standard-library fix each, at `-O0`, `-O3` and under ASAN |
 | `loop-exit-regressions` | the loop passes (patches 0035 to 0046): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
+| `coroutine-shape-regressions` | the coroutine lowering, `simplify-cf`, the lifetime check's loops, the jumps of `comptime for` and a `finally` clause that always jumps (patches 0047 to 0053, 0060, 0062, 0063, 0065 to 0069 and 0074): probes p32 to p42 and crashers c17 to c25, each at the levels it names and under ASAN |
+| `library-regressions` | the standard library, the lifetime check and the expansion of `comptime for` (patches 0054 to 0059, 0061, 0063, 0064 and 0067 to 0076): the source tree's test files that those patches add or that test what they change, at `-O1` and under ASAN (`os.listdir`'s read past its buffer shows there only) |
 | `upstream-tests` | Linux: upstream's own lit suites from the source tree (903 tests). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
 | `validate-application` | this project on the frozen build: every test, every probe and crasher (`scripts/candidate.sh`); every test under ASAN |
 

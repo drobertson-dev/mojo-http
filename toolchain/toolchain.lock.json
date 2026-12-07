@@ -196,6 +196,126 @@
       {
         "path": "toolchain/patches/mojo-1.2/0046-tests-follow-front-end-tail-markers.patch",
         "sha256": "514a1087df88dc723bd6494fa71d1157586fde77e8052adadb932940630af74c"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0047-hot-ramp-maps-only-values-in-the-frame.patch",
+        "sha256": "051109736fab65ed8e86cd39e76001dbb5b4fbd5d4fcf447629daff96ca86c2f"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0048-suspension-state-numbers-from-one-source.patch",
+        "sha256": "da3e71ccb6a66244fccc2494f2343e181ac536384fff029642dbfaf3a7f836d2"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0049-sliced-ramp-drops-the-return-of-an-erased-suspension.patch",
+        "sha256": "073a8725b425216b05bb80c7a559d48e6058b18f20103e14a2175ef1bf4b4b9c"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0050-hot-ramp-ends-the-blocks-no-first-state-path-ends.patch",
+        "sha256": "6a6515b0a9f9aaa251674645efdbe528b0d4d635cb5d51fa82cca9b974d5d670"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0051-async-lowering-erases-unreached-code-first.patch",
+        "sha256": "457fefe8715646ec5443fb5942b942b270cd56c5a56258e7da16922eadaeaf53"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0052-tail-transfer-for-ordinary-awaits.patch",
+        "sha256": "2383376542b8deb091bb54514ac4a29f4abd53387fabd6ee7f8c0aac331ef89b"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0053-simplify-cf-forgets-a-try-it-erased.patch",
+        "sha256": "b58227dfb6e7774a674489da2fd5c7377d275502b18a8c851021b294503be046"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0054-atof-reads-a-text-no-shorter-than-inf.patch",
+        "sha256": "adceffced69550aeee24141a89b6d5bae879d5c973c81aa2d71ff091a2a563fb"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0055-listdir-reads-a-name-within-its-record.patch",
+        "sha256": "f3b4aa7d2a14f4cf0e2bc9e5622bbe1bb31e9f2476be59af999a7b7d72acd9bd"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0056-lifetime-check-break-finds-its-loop.patch",
+        "sha256": "f88c5b7a46be302a44de07f35b0fcafa3b09a34d6b24d825bb85dd7bbf01d172"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0057-tempfile-new-private-files-under-names-from-the-system.patch",
+        "sha256": "675ab51f8ef044e8f93e11100335bb9f7494f28178c8532f646e195a9b388023"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0058-span-reverse-every-length-and-swaps-checked.patch",
+        "sha256": "53878abd23106fc77f8130400def1c25233be5131f8aff391b5aafe6dceecd61"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0059-list-lengths-and-capacities-checked-chr-in-range.patch",
+        "sha256": "28a74c690acd5be2d6442b1112556416a9a2aada0023373bcf8b2bc2f903e62b"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0060-hot-resume-keeps-the-jumps-into-what-it-holds.patch",
+        "sha256": "8886f315a4e318b594cee6ab39e6a7e7f2b8684e9f16ca5148472aef511be3a1"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0061-comptime-for-continue-leaves-its-own-pass.patch",
+        "sha256": "514cf50ca8bd928d6e0a7e5ba556fc5a3c019f3cda629104f135fbabedd1ef9f"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0062-sliced-ramp-keeps-the-whole-of-a-suspensions-body.patch",
+        "sha256": "3c7dbaa352e96244f2e3a8acaa041bc4bec60a35f353b068133ff08cb02120e1"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0063-lifetime-check-loop-steps-down-to-its-fixed-point.patch",
+        "sha256": "08aa6dcdb84a3c84883447a026fd6b393e5888fdd99721cef05b4000b300835e"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0064-splitroot-looks-at-the-first-bytes-as-bytes.patch",
+        "sha256": "d7a499c844d3584b0fc81bc3aca4ad93e644ed1ce9e7518cfc543734a283aea1"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0065-frame-walk-limit-follows-the-function.patch",
+        "sha256": "3c1e022f129bf6bd29fc694847d99c0e18df503654dbd8598458bec9886094d0"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0066-frame-walk-reaches-a-suspensions-end-in-the-state-before.patch",
+        "sha256": "1969fc29c224a6c378b3830b1bd575eab4a142acf807a9094e925dbadd3b26f8"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0067-a-loop-scanned-before-its-outer-loop-continues-is-not-known-yet.patch",
+        "sha256": "3386b8e395ea030a9947e4f4aad743262ce3a2669c6a6dbd874fee5399c0655a"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0068-comptime-for-jumps-say-which-loop-they-pass-over.patch",
+        "sha256": "c99fc5d774de8925497cdc6efddcf7264065931efe00026259925b00a25128c4"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0069-a-loops-search-ends-only-on-what-its-body-gives-back.patch",
+        "sha256": "2ca2affbc58b27e4658ff9afb4a7f9a097efb118714325a24cc0cc55385d6f9f"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch",
+        "sha256": "1c19d0aca07d8a36dec273070dca49ca26ce53506647b983591a297a4dc1fcef"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0071-list-extend-by-a-vector-checks-its-count.patch",
+        "sha256": "4084f531cde60cb201d67ebb78f1f90d6359353e13256681c608d90c785d7c6c"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0072-string-repeat-checks-its-byte-count.patch",
+        "sha256": "f5180bac9e428f003b21328ae61ac3cbdc61cc8ac35e4cb319be95508f6abb99"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0073-unsafe-alloc-refuses-a-count-below-zero.patch",
+        "sha256": "1eaa327382c4b00dedfefd88b0a5a47ea95506e1287246c2b712d4c8cbc3fe0e"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0074-a-finally-that-always-jumps-ends-what-leaves-its-try.patch",
+        "sha256": "8602caacb0c96769db8270ca7bd8b98536b71a60b6a17153dbead587ba08fe2e"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0075-the-default-hasher-has-a-key-of-the-processs-own.patch",
+        "sha256": "82d54b6e4ee31448c848d22b441410c0693b18f5896e42a1cd39718443d3f9c9"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0076-a-string-given-its-own-buffer-keeps-its-capacity.patch",
+        "sha256": "91182921de7450ad9ef032694ce120568b2dee7d540d67c33dd607d839958c02"
       }
     ],
     "linux-aarch64": [
@@ -215,11 +335,18 @@
     "Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo",
     "Mojo/stdlib/test/ffi/test_global_drop.mojo",
     "Mojo/stdlib/test/ffi/test_global_key.mojo",
-    "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo"
+    "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo",
+    "Mojo/test/mojo-integration/comptime_for_else_jumps.mojo",
+    "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo",
+    "Mojo/test/mojo-integration/finally_that_always_jumps.mojo",
+    "Mojo/stdlib/test/collections/test_dict_compile_time.mojo",
+    "Mojo/stdlib/test/hashlib/test_default_hasher.mojo",
+    "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo",
+    "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo"
   ],
   "patched_files": {
     "osx-arm64": {
-      "Mojo/include/Mojo/CODialect/COOps.td": "0d14172a5e6ee08f1c9010a6befd2ca2ead0ab7cf190a7524ca0011cfcdd462d",
+      "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
       "Mojo/include/Mojo/LITDialect/LITOps.td": "19e3d56aab09214046b1ff657291ee4cbf0490139ff0c966db214495c27dbc59",
       "Mojo/include/Mojo/TransformUtils/AsyncUtils.h": "e647e5a98c3b87779efc34f814f87db35fba8b7345579cfe787ef995dadc8c7a",
       "Mojo/lib/CODialect/COOps.cpp": "93ade719bd35f28a629aa9baab64b599d42a7e4b8b02b7c8915812121ea42801",
@@ -227,21 +354,21 @@
       "Mojo/lib/LITDialect/LITOps.cpp": "7475e581227ae9e1be0d1a23d1bf2aad31f8bc8500f76a4dae9582c05788e90e",
       "Mojo/lib/LITDialect/LITTypes.cpp": "c686e7dccfa6f11d246d0e7ddbb191259ee51bb7cfaa0f122dd7d7fabf9286e7",
       "Mojo/lib/LITDialect/OriginTrackable.cpp": "aea4f476135af2e80b622cd674c02a7a78fb849a45a4f8cf6d8f225f298a0881",
-      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "367edbbeeefa7d81e4faab7a3076e92c8cc5237d2e49b4d4bc547f08c2ccb8e5",
+      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "43294215dd01e87fc57b6441f5659a4a653951933fde29e1fc5c53602e853b79",
       "Mojo/lib/LowerLIT/LowerLIT.cpp": "1f6c09ba9dbe604347bb6191839b6ab6aeb8fbc567d01f41f26a53a2cbfc9c4e",
       "Mojo/lib/MojoParser/MojoUtils.cpp": "ecd11b3eecd9e15807e076571d5b0def91542668c2b34b5c264dee4288fb899a",
       "Mojo/lib/MojoParser/MojoUtils.h": "5feefdd641f7e8e1c05729cd50403e7e0a148e92ace8abf07f4b43dec7505b3a",
       "Mojo/lib/MojoParser/UncheckedCallEmission.cpp": "fa7feaba5e2e4abdb13480b7c1e0baecf8eda9ff4d3ffd2921a4ab8cd112c3b2",
       "Mojo/lib/Transforms/FrameData.cpp": "e422b417fe7a6a5bca3312b405be5c624ed909fb7039ab395cfd883daf8311aa",
       "Mojo/lib/Transforms/FrameData.h": "a926785b5df129c5fe8efa2eb82ff5ef2cfcf32cabccd4b035bdfa61d71c77dd",
-      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "f8733b3e84bbc912920dd93cf7937e840777662b51aa8400b515130e27bae985",
+      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "050bbe0d8285c5088db89a05986c1fdbcef4555e7c628f713381c38b14fd3f7b",
       "Mojo/lib/Transforms/LowerArgConventions.cpp": "cb9a4976dcf4d19ebc76242fd20f980d9de201d6a1f730d4359876b5895008b6",
-      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "325a3cf215b578c863e702e36ac855a543ff3a15665ba166a9d6c207409a9d5d",
+      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "fc45473e8f230a7226da6fcfbbb8d6891584c94db80fb8b993bb5e87850cc31f",
       "Mojo/lib/Transforms/LowerCallingConventions.cpp": "7097c2cbec82a0dd1820dff3c2af053f1b9453cc02f4d3bb1a994ad91290c616",
       "Mojo/lib/Transforms/LowerClosures.cpp": "2abdfd9ea1b4da22268d44cb2b7c0ef1377a9e4e018a171ce931d1d4a0153f1b",
       "Mojo/stdlib/std/builtin/_coroutine.mojo": "211dc76968cf9ff45254f26f11a3e6f35f0515652bac792599f4cd02a2744793",
       "Mojo/test/kgen/transforms/lower-async-functions-loops.mlir": "4f2152d2450acb205530e2935f7f658815c4b9dc78c14476c7c97492c889acfd",
-      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "f2b500d1c4f16093d4d11496e6551ec3e1159c2dee47e82e40689bc9e45d882d",
+      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "42ffd6dcc51f8dd43c19119e893526b2a49f16abf9aaee5f0ee3deb924cd61a0",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "f91c5c08035a32d6598069bc4405a484c203254a5eca5829c882c7e787bf8afc",
       "Mojo/test/mojo-parser/closures/unified_closure.mojo": "a1eaf57f9de570674980361fd662ccce82d482d287d7abd84a366d3e1ba69b8e",
       "Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo": "6fcdd742a6a90da6485cbe342b8451bfc4394a95cb291e0f65392e3af3b1adc9",
@@ -289,7 +416,7 @@
       "Mojo/stdlib/std/ffi/__init__.mojo": "04f17f3e9750b1bdc9cded41c0819030d9ba8a89ee939da3bf56025f5ef25b3c",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
-      "Mojo/lib/CompilerRT/Globals.cpp": "da441baaa009e151244edafa66569cce458d7fccc36d896130ae9531a635b207",
+      "Mojo/lib/CompilerRT/Globals.cpp": "3b864093371f960876b8e129ecbf0cf60ea35f97ac9a28af712cb3e27db137a8",
       "Mojo/unittests/CompilerRT/GlobalsTest.cpp": "95c402cf986c1a0d1942d7765ee7d07ac130c40240200512fcadb825f00bc04d",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
       "Mojo/stdlib/std/sys/info.mojo": "e3f3de439c0a21c873e224e7bc2765272abc4f6e674223729f7a5bcd03012fad",
@@ -301,7 +428,7 @@
       "Mojo/stdlib/std/sys/intrinsics.mojo": "f94fa8203036944ff377ee1dfd6c2c49e89588935dcbd885710d2019f1b2d8ee",
       "Mojo/lib/Transforms/RaiseForLoops.cpp": "b9b1701e4869d6f408c473ee4c96ed4ffde983640c9cdd62c6e090485c31acb1",
       "Mojo/test/kgen/transforms/raise-for-loops.mlir": "251587393be1d7f04480b417354f03943538e491d88dbfe75af532ddeee97194",
-      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "c4f402112b931a6a1e9775007a6441312492242be78f4d783238375edae3128b",
+      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "cbc6e9125884129d09922b0d5fc08defc8982ff0469ede3d37bda64f312c1bbf",
       "Mojo/test/kgen/transforms/loop-unrolling.mlir": "5ff6f945aeb9cf03b9c70e5b4e9bdb1100977e9a5fe2f13f96ddf9e0d2c35d28",
       "Mojo/lib/Transforms/LoopUnrolling.cpp": "251f7feb30636a7c20e62f1648b151bb30b679737aa5ce08110de7bdb46461d4",
       "Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp": "23f4cc6b4bb39b23fd6ec4f6e45945432e9948ff237800e7a023e781cce18b06",
@@ -310,16 +437,52 @@
       "Mojo/test/kgen/transforms/lower-loops.mlir": "8d3b3aa49bba409e65e360994b18d4fc21ef41c94c704e6a80489c5c81c395b2",
       "Mojo/lib/Transforms/Mem2Reg.cpp": "e56f49f4854500866981cdecaf634517e6cb7f17ffb2d85b0a1dfb3317f963d7",
       "Mojo/lib/Transforms/SCCP.cpp": "5d7acc80e4f3396ea5f0ae64dfbc1a350e8459d7b5cdad044ab60f8691335e2e",
-      "Mojo/lib/Transforms/SimplifyCF.cpp": "e51c783b015ab922c037a8cdebdfe73d9e2264311476f0cef47a9d47d124ce01",
-      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "7424e2cd5bb316a6e2e840f20984709322b54da2fd588dfb62e27a792cef690a",
+      "Mojo/lib/Transforms/SimplifyCF.cpp": "7cc3097181545eb69f9e8efbb6fc5dc3f4003a62d4bf5a97ecaa46470cc1f93c",
+      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "53710998a1a5e1c8ae0f36227ca4cc68d7f31975c818e85c3c0cf6ab4193f975",
       "Mojo/test/kgen/transforms/mem-2-reg.mlir": "1aa8ab3fd45c5c9c85b7df69c85cfebbf17e2e2fc03c2c20dbad86290a59f510",
       "Mojo/test/kgen/transforms/sccp.mlir": "daa96bf2404b309943a2adb8dc4d1f792480fab3e3ce758c9192224f60131f06",
       "Mojo/test/mojo-integration/extension_composite.mojo": "2a50aadfd0a58788ddc00949169ac4c060f4314d6e6a71664b2be50124e0cf40",
       "Mojo/test/mojo-integration/generic_traits.mojo": "b30c84089e47ea62d3b1ffce89aa314315d94e7b7994d43184681177cd9e5dca",
-      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7"
+      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7",
+      "Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp": "f16281e79b09dc4dffc5aa5b5b5c25dfd8b64394cdcb6399e1c859d2110b45c1",
+      "Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir": "184c810dfc8306241c501366d173ae0dc4b1aba57dc12b073fab0dc0aef42efe",
+      "Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo": "1d0e5488ec177af4ea881028e06948cac4ba02df4555712e4827a3911782de2c",
+      "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/std/os/os.mojo": "ef0299921e2f549054303c493931313e40e2c6981dc40c0df4d753c74c054c18",
+      "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/std/tempfile/tempfile.mojo": "52334eeb1ef143cdbfb70b02f4a72a26e28ed3f970306a4324bc3a41009d2835",
+      "Mojo/stdlib/std/collections/list.mojo": "17a118a0256bf13fe9c27059a1d3086c425520989c90f93fcae8eb11a4b86eeb",
+      "Mojo/stdlib/std/collections/span.mojo": "31d242a9dd31cfdc12a0e5835ee8eaad6d44a3cec427aec328052a270ff4ca25",
+      "Mojo/stdlib/test/collections/test_span.mojo": "9fb296b4041e865f3f9a20c66da1f32b70d457ecb5a7c63c9f6d212a56019170",
+      "Mojo/stdlib/std/collections/string/string.mojo": "7a610f9ed3ad5c2ca489a04dd9fd05efed6a0f14c787e8617be4242a8faccafe",
+      "Mojo/stdlib/std/memory/alloc.mojo": "373dde40672cea63e23416f288411a113655590578ee3dc8408d63ee622ec4c3",
+      "Mojo/lib/Elaborator/Elaborator.cpp": "2a9578b1fe0209f8e1ffc354ec8b9f1196239f19adc600c53fde0c797919a58d",
+      "Mojo/lib/Elaborator/ParametricElaborator.cpp": "acae1a4ed45189271fdb0645cfed56f9e53dac50ee1c0aa41c93d4740148badb",
+      "Mojo/test/mojo-integration/comptime_for_else_jumps.mojo": "26a21f53196f76a105b4cb186ecaccf2c2f310adae5b9279efadead38657ead3",
+      "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/stdlib/std/os/path/path.mojo": "115f8329ffc375ae1e6ef0155f8c5317b8dcfa4fbe77c70227d6d6751a752f45",
+      "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
+      "Mojo/include/Mojo/HLCFDialect/HLCFOps.td": "13b2c62cb0f59b6d2c7ab1a72cb3953313111a5957317a525dc3bb04aa5e6fe4",
+      "Mojo/include/Mojo/HLCFDialect/HLCFUtils.h": "6bc6141ed8cfd29029c1a779d96257829d3ce0a97a39efc4e060e3b6b5990246",
+      "Mojo/lib/HLCFDialect/HLCFUtils.cpp": "c5cf9a752c24d9038448079340c527c16dc3dac077d5b9773fbe85edf5762b95",
+      "Mojo/lib/LowerLIT/LowerSemanticCF.cpp": "2f56937f2976c6ed2c9d978f03aa1bfd7aa83d4f753566f1abd4d65a253491c9",
+      "Mojo/docs/site/manual/metaprogramming/reflection.mdx": "bd9e0e592b1b94a8384273f3a72178727c5931e25c5842d88db6858ee358cee8",
+      "Mojo/stdlib/std/collections/_swisstable.mojo": "bdbc5dd3100cac0a84b85411b981b43214d07ae0a28ca76fc60a92a0acfcb0ca",
+      "Mojo/stdlib/std/collections/dict.mojo": "c2e9ea6d473dc79de49b9c89fed90859f834dcef1c264d091bc1f18c0cd30035",
+      "Mojo/stdlib/std/collections/set.mojo": "9275aae317a0e55d78799f91e9bea87063a7d83369993e9e4241e4787aaf4bae",
+      "Mojo/stdlib/std/collections/string/string_span.mojo": "21d827d2c546a167a47784828019d0dffc84dc474ce0de3d210ec802fc200156",
+      "Mojo/stdlib/std/hash/_ahash.mojo": "bd5636023d0d6621dfa131340af6bb2800bbbcc16e13233b0fd0dbb98961fe71",
+      "Mojo/stdlib/std/hash/hash.mojo": "ca31c44dbb220dc43bebec5778d7a72d14035058baca738c97bc6daaa8a2023a",
+      "Mojo/stdlib/std/hash/hasher.mojo": "a02d145b7674fff5685a514afa806f27cf36d364256af0412dfd8e75574464b8",
+      "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "0ad8e1d9f1ec2e128820d4527711ba499890bd035a08d02643a15b6ef1057744",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "29082dcd2a70a568d35ae254351cdb4fad907d677afd48d351161046248834cc",
+      "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
+      "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
+      "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
     },
     "linux-aarch64": {
-      "Mojo/include/Mojo/CODialect/COOps.td": "0d14172a5e6ee08f1c9010a6befd2ca2ead0ab7cf190a7524ca0011cfcdd462d",
+      "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
       "Mojo/include/Mojo/LITDialect/LITOps.td": "19e3d56aab09214046b1ff657291ee4cbf0490139ff0c966db214495c27dbc59",
       "Mojo/include/Mojo/TransformUtils/AsyncUtils.h": "e647e5a98c3b87779efc34f814f87db35fba8b7345579cfe787ef995dadc8c7a",
       "Mojo/lib/CODialect/COOps.cpp": "93ade719bd35f28a629aa9baab64b599d42a7e4b8b02b7c8915812121ea42801",
@@ -327,21 +490,21 @@
       "Mojo/lib/LITDialect/LITOps.cpp": "7475e581227ae9e1be0d1a23d1bf2aad31f8bc8500f76a4dae9582c05788e90e",
       "Mojo/lib/LITDialect/LITTypes.cpp": "c686e7dccfa6f11d246d0e7ddbb191259ee51bb7cfaa0f122dd7d7fabf9286e7",
       "Mojo/lib/LITDialect/OriginTrackable.cpp": "aea4f476135af2e80b622cd674c02a7a78fb849a45a4f8cf6d8f225f298a0881",
-      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "367edbbeeefa7d81e4faab7a3076e92c8cc5237d2e49b4d4bc547f08c2ccb8e5",
+      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "43294215dd01e87fc57b6441f5659a4a653951933fde29e1fc5c53602e853b79",
       "Mojo/lib/LowerLIT/LowerLIT.cpp": "1f6c09ba9dbe604347bb6191839b6ab6aeb8fbc567d01f41f26a53a2cbfc9c4e",
       "Mojo/lib/MojoParser/MojoUtils.cpp": "ecd11b3eecd9e15807e076571d5b0def91542668c2b34b5c264dee4288fb899a",
       "Mojo/lib/MojoParser/MojoUtils.h": "5feefdd641f7e8e1c05729cd50403e7e0a148e92ace8abf07f4b43dec7505b3a",
       "Mojo/lib/MojoParser/UncheckedCallEmission.cpp": "fa7feaba5e2e4abdb13480b7c1e0baecf8eda9ff4d3ffd2921a4ab8cd112c3b2",
       "Mojo/lib/Transforms/FrameData.cpp": "e422b417fe7a6a5bca3312b405be5c624ed909fb7039ab395cfd883daf8311aa",
       "Mojo/lib/Transforms/FrameData.h": "a926785b5df129c5fe8efa2eb82ff5ef2cfcf32cabccd4b035bdfa61d71c77dd",
-      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "f8733b3e84bbc912920dd93cf7937e840777662b51aa8400b515130e27bae985",
+      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "050bbe0d8285c5088db89a05986c1fdbcef4555e7c628f713381c38b14fd3f7b",
       "Mojo/lib/Transforms/LowerArgConventions.cpp": "cb9a4976dcf4d19ebc76242fd20f980d9de201d6a1f730d4359876b5895008b6",
-      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "325a3cf215b578c863e702e36ac855a543ff3a15665ba166a9d6c207409a9d5d",
+      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "fc45473e8f230a7226da6fcfbbb8d6891584c94db80fb8b993bb5e87850cc31f",
       "Mojo/lib/Transforms/LowerCallingConventions.cpp": "7097c2cbec82a0dd1820dff3c2af053f1b9453cc02f4d3bb1a994ad91290c616",
       "Mojo/lib/Transforms/LowerClosures.cpp": "2abdfd9ea1b4da22268d44cb2b7c0ef1377a9e4e018a171ce931d1d4a0153f1b",
       "Mojo/stdlib/std/builtin/_coroutine.mojo": "211dc76968cf9ff45254f26f11a3e6f35f0515652bac792599f4cd02a2744793",
       "Mojo/test/kgen/transforms/lower-async-functions-loops.mlir": "4f2152d2450acb205530e2935f7f658815c4b9dc78c14476c7c97492c889acfd",
-      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "f2b500d1c4f16093d4d11496e6551ec3e1159c2dee47e82e40689bc9e45d882d",
+      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "42ffd6dcc51f8dd43c19119e893526b2a49f16abf9aaee5f0ee3deb924cd61a0",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "f91c5c08035a32d6598069bc4405a484c203254a5eca5829c882c7e787bf8afc",
       "Mojo/test/mojo-parser/closures/unified_closure.mojo": "a1eaf57f9de570674980361fd662ccce82d482d287d7abd84a366d3e1ba69b8e",
       "Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo": "6fcdd742a6a90da6485cbe342b8451bfc4394a95cb291e0f65392e3af3b1adc9",
@@ -390,7 +553,7 @@
       "Mojo/stdlib/std/ffi/__init__.mojo": "04f17f3e9750b1bdc9cded41c0819030d9ba8a89ee939da3bf56025f5ef25b3c",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
-      "Mojo/lib/CompilerRT/Globals.cpp": "da441baaa009e151244edafa66569cce458d7fccc36d896130ae9531a635b207",
+      "Mojo/lib/CompilerRT/Globals.cpp": "3b864093371f960876b8e129ecbf0cf60ea35f97ac9a28af712cb3e27db137a8",
       "Mojo/unittests/CompilerRT/GlobalsTest.cpp": "95c402cf986c1a0d1942d7765ee7d07ac130c40240200512fcadb825f00bc04d",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
       "Mojo/stdlib/std/sys/info.mojo": "e3f3de439c0a21c873e224e7bc2765272abc4f6e674223729f7a5bcd03012fad",
@@ -402,7 +565,7 @@
       "Mojo/stdlib/std/sys/intrinsics.mojo": "f94fa8203036944ff377ee1dfd6c2c49e89588935dcbd885710d2019f1b2d8ee",
       "Mojo/lib/Transforms/RaiseForLoops.cpp": "b9b1701e4869d6f408c473ee4c96ed4ffde983640c9cdd62c6e090485c31acb1",
       "Mojo/test/kgen/transforms/raise-for-loops.mlir": "251587393be1d7f04480b417354f03943538e491d88dbfe75af532ddeee97194",
-      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "c4f402112b931a6a1e9775007a6441312492242be78f4d783238375edae3128b",
+      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "cbc6e9125884129d09922b0d5fc08defc8982ff0469ede3d37bda64f312c1bbf",
       "Mojo/test/kgen/transforms/loop-unrolling.mlir": "5ff6f945aeb9cf03b9c70e5b4e9bdb1100977e9a5fe2f13f96ddf9e0d2c35d28",
       "Mojo/lib/Transforms/LoopUnrolling.cpp": "251f7feb30636a7c20e62f1648b151bb30b679737aa5ce08110de7bdb46461d4",
       "Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp": "23f4cc6b4bb39b23fd6ec4f6e45945432e9948ff237800e7a023e781cce18b06",
@@ -411,16 +574,52 @@
       "Mojo/test/kgen/transforms/lower-loops.mlir": "8d3b3aa49bba409e65e360994b18d4fc21ef41c94c704e6a80489c5c81c395b2",
       "Mojo/lib/Transforms/Mem2Reg.cpp": "e56f49f4854500866981cdecaf634517e6cb7f17ffb2d85b0a1dfb3317f963d7",
       "Mojo/lib/Transforms/SCCP.cpp": "5d7acc80e4f3396ea5f0ae64dfbc1a350e8459d7b5cdad044ab60f8691335e2e",
-      "Mojo/lib/Transforms/SimplifyCF.cpp": "e51c783b015ab922c037a8cdebdfe73d9e2264311476f0cef47a9d47d124ce01",
-      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "7424e2cd5bb316a6e2e840f20984709322b54da2fd588dfb62e27a792cef690a",
+      "Mojo/lib/Transforms/SimplifyCF.cpp": "7cc3097181545eb69f9e8efbb6fc5dc3f4003a62d4bf5a97ecaa46470cc1f93c",
+      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "53710998a1a5e1c8ae0f36227ca4cc68d7f31975c818e85c3c0cf6ab4193f975",
       "Mojo/test/kgen/transforms/mem-2-reg.mlir": "1aa8ab3fd45c5c9c85b7df69c85cfebbf17e2e2fc03c2c20dbad86290a59f510",
       "Mojo/test/kgen/transforms/sccp.mlir": "daa96bf2404b309943a2adb8dc4d1f792480fab3e3ce758c9192224f60131f06",
       "Mojo/test/mojo-integration/extension_composite.mojo": "2a50aadfd0a58788ddc00949169ac4c060f4314d6e6a71664b2be50124e0cf40",
       "Mojo/test/mojo-integration/generic_traits.mojo": "b30c84089e47ea62d3b1ffce89aa314315d94e7b7994d43184681177cd9e5dca",
-      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7"
+      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7",
+      "Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp": "f16281e79b09dc4dffc5aa5b5b5c25dfd8b64394cdcb6399e1c859d2110b45c1",
+      "Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir": "184c810dfc8306241c501366d173ae0dc4b1aba57dc12b073fab0dc0aef42efe",
+      "Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo": "1d0e5488ec177af4ea881028e06948cac4ba02df4555712e4827a3911782de2c",
+      "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/std/os/os.mojo": "ef0299921e2f549054303c493931313e40e2c6981dc40c0df4d753c74c054c18",
+      "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/std/tempfile/tempfile.mojo": "52334eeb1ef143cdbfb70b02f4a72a26e28ed3f970306a4324bc3a41009d2835",
+      "Mojo/stdlib/std/collections/list.mojo": "17a118a0256bf13fe9c27059a1d3086c425520989c90f93fcae8eb11a4b86eeb",
+      "Mojo/stdlib/std/collections/span.mojo": "31d242a9dd31cfdc12a0e5835ee8eaad6d44a3cec427aec328052a270ff4ca25",
+      "Mojo/stdlib/test/collections/test_span.mojo": "9fb296b4041e865f3f9a20c66da1f32b70d457ecb5a7c63c9f6d212a56019170",
+      "Mojo/stdlib/std/collections/string/string.mojo": "7a610f9ed3ad5c2ca489a04dd9fd05efed6a0f14c787e8617be4242a8faccafe",
+      "Mojo/stdlib/std/memory/alloc.mojo": "373dde40672cea63e23416f288411a113655590578ee3dc8408d63ee622ec4c3",
+      "Mojo/lib/Elaborator/Elaborator.cpp": "2a9578b1fe0209f8e1ffc354ec8b9f1196239f19adc600c53fde0c797919a58d",
+      "Mojo/lib/Elaborator/ParametricElaborator.cpp": "acae1a4ed45189271fdb0645cfed56f9e53dac50ee1c0aa41c93d4740148badb",
+      "Mojo/test/mojo-integration/comptime_for_else_jumps.mojo": "26a21f53196f76a105b4cb186ecaccf2c2f310adae5b9279efadead38657ead3",
+      "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/stdlib/std/os/path/path.mojo": "115f8329ffc375ae1e6ef0155f8c5317b8dcfa4fbe77c70227d6d6751a752f45",
+      "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
+      "Mojo/include/Mojo/HLCFDialect/HLCFOps.td": "13b2c62cb0f59b6d2c7ab1a72cb3953313111a5957317a525dc3bb04aa5e6fe4",
+      "Mojo/include/Mojo/HLCFDialect/HLCFUtils.h": "6bc6141ed8cfd29029c1a779d96257829d3ce0a97a39efc4e060e3b6b5990246",
+      "Mojo/lib/HLCFDialect/HLCFUtils.cpp": "c5cf9a752c24d9038448079340c527c16dc3dac077d5b9773fbe85edf5762b95",
+      "Mojo/lib/LowerLIT/LowerSemanticCF.cpp": "2f56937f2976c6ed2c9d978f03aa1bfd7aa83d4f753566f1abd4d65a253491c9",
+      "Mojo/docs/site/manual/metaprogramming/reflection.mdx": "bd9e0e592b1b94a8384273f3a72178727c5931e25c5842d88db6858ee358cee8",
+      "Mojo/stdlib/std/collections/_swisstable.mojo": "bdbc5dd3100cac0a84b85411b981b43214d07ae0a28ca76fc60a92a0acfcb0ca",
+      "Mojo/stdlib/std/collections/dict.mojo": "c2e9ea6d473dc79de49b9c89fed90859f834dcef1c264d091bc1f18c0cd30035",
+      "Mojo/stdlib/std/collections/set.mojo": "9275aae317a0e55d78799f91e9bea87063a7d83369993e9e4241e4787aaf4bae",
+      "Mojo/stdlib/std/collections/string/string_span.mojo": "21d827d2c546a167a47784828019d0dffc84dc474ce0de3d210ec802fc200156",
+      "Mojo/stdlib/std/hash/_ahash.mojo": "bd5636023d0d6621dfa131340af6bb2800bbbcc16e13233b0fd0dbb98961fe71",
+      "Mojo/stdlib/std/hash/hash.mojo": "ca31c44dbb220dc43bebec5778d7a72d14035058baca738c97bc6daaa8a2023a",
+      "Mojo/stdlib/std/hash/hasher.mojo": "a02d145b7674fff5685a514afa806f27cf36d364256af0412dfd8e75574464b8",
+      "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "0ad8e1d9f1ec2e128820d4527711ba499890bd035a08d02643a15b6ef1057744",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "29082dcd2a70a568d35ae254351cdb4fad907d677afd48d351161046248834cc",
+      "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
+      "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
+      "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
     },
     "linux-64": {
-      "Mojo/include/Mojo/CODialect/COOps.td": "0d14172a5e6ee08f1c9010a6befd2ca2ead0ab7cf190a7524ca0011cfcdd462d",
+      "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
       "Mojo/include/Mojo/LITDialect/LITOps.td": "19e3d56aab09214046b1ff657291ee4cbf0490139ff0c966db214495c27dbc59",
       "Mojo/include/Mojo/TransformUtils/AsyncUtils.h": "e647e5a98c3b87779efc34f814f87db35fba8b7345579cfe787ef995dadc8c7a",
       "Mojo/lib/CODialect/COOps.cpp": "93ade719bd35f28a629aa9baab64b599d42a7e4b8b02b7c8915812121ea42801",
@@ -428,21 +627,21 @@
       "Mojo/lib/LITDialect/LITOps.cpp": "7475e581227ae9e1be0d1a23d1bf2aad31f8bc8500f76a4dae9582c05788e90e",
       "Mojo/lib/LITDialect/LITTypes.cpp": "c686e7dccfa6f11d246d0e7ddbb191259ee51bb7cfaa0f122dd7d7fabf9286e7",
       "Mojo/lib/LITDialect/OriginTrackable.cpp": "aea4f476135af2e80b622cd674c02a7a78fb849a45a4f8cf6d8f225f298a0881",
-      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "367edbbeeefa7d81e4faab7a3076e92c8cc5237d2e49b4d4bc547f08c2ccb8e5",
+      "Mojo/lib/LowerLIT/CheckLifetimes.cpp": "43294215dd01e87fc57b6441f5659a4a653951933fde29e1fc5c53602e853b79",
       "Mojo/lib/LowerLIT/LowerLIT.cpp": "1f6c09ba9dbe604347bb6191839b6ab6aeb8fbc567d01f41f26a53a2cbfc9c4e",
       "Mojo/lib/MojoParser/MojoUtils.cpp": "ecd11b3eecd9e15807e076571d5b0def91542668c2b34b5c264dee4288fb899a",
       "Mojo/lib/MojoParser/MojoUtils.h": "5feefdd641f7e8e1c05729cd50403e7e0a148e92ace8abf07f4b43dec7505b3a",
       "Mojo/lib/MojoParser/UncheckedCallEmission.cpp": "fa7feaba5e2e4abdb13480b7c1e0baecf8eda9ff4d3ffd2921a4ab8cd112c3b2",
       "Mojo/lib/Transforms/FrameData.cpp": "e422b417fe7a6a5bca3312b405be5c624ed909fb7039ab395cfd883daf8311aa",
       "Mojo/lib/Transforms/FrameData.h": "a926785b5df129c5fe8efa2eb82ff5ef2cfcf32cabccd4b035bdfa61d71c77dd",
-      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "f8733b3e84bbc912920dd93cf7937e840777662b51aa8400b515130e27bae985",
+      "Mojo/lib/Transforms/LegacyFrameEvaluation.cpp": "050bbe0d8285c5088db89a05986c1fdbcef4555e7c628f713381c38b14fd3f7b",
       "Mojo/lib/Transforms/LowerArgConventions.cpp": "cb9a4976dcf4d19ebc76242fd20f980d9de201d6a1f730d4359876b5895008b6",
-      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "325a3cf215b578c863e702e36ac855a543ff3a15665ba166a9d6c207409a9d5d",
+      "Mojo/lib/Transforms/LowerAsyncFunctions.cpp": "fc45473e8f230a7226da6fcfbbb8d6891584c94db80fb8b993bb5e87850cc31f",
       "Mojo/lib/Transforms/LowerCallingConventions.cpp": "7097c2cbec82a0dd1820dff3c2af053f1b9453cc02f4d3bb1a994ad91290c616",
       "Mojo/lib/Transforms/LowerClosures.cpp": "2abdfd9ea1b4da22268d44cb2b7c0ef1377a9e4e018a171ce931d1d4a0153f1b",
       "Mojo/stdlib/std/builtin/_coroutine.mojo": "211dc76968cf9ff45254f26f11a3e6f35f0515652bac792599f4cd02a2744793",
       "Mojo/test/kgen/transforms/lower-async-functions-loops.mlir": "4f2152d2450acb205530e2935f7f658815c4b9dc78c14476c7c97492c889acfd",
-      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "f2b500d1c4f16093d4d11496e6551ec3e1159c2dee47e82e40689bc9e45d882d",
+      "Mojo/test/kgen/transforms/lower-async-functions.mlir": "42ffd6dcc51f8dd43c19119e893526b2a49f16abf9aaee5f0ee3deb924cd61a0",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "f91c5c08035a32d6598069bc4405a484c203254a5eca5829c882c7e787bf8afc",
       "Mojo/test/mojo-parser/closures/unified_closure.mojo": "a1eaf57f9de570674980361fd662ccce82d482d287d7abd84a366d3e1ba69b8e",
       "Mojo/test/mojo-parser/closures/unified_closure_advanced.mojo": "6fcdd742a6a90da6485cbe342b8451bfc4394a95cb291e0f65392e3af3b1adc9",
@@ -491,7 +690,7 @@
       "Mojo/stdlib/std/ffi/__init__.mojo": "04f17f3e9750b1bdc9cded41c0819030d9ba8a89ee939da3bf56025f5ef25b3c",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
-      "Mojo/lib/CompilerRT/Globals.cpp": "da441baaa009e151244edafa66569cce458d7fccc36d896130ae9531a635b207",
+      "Mojo/lib/CompilerRT/Globals.cpp": "3b864093371f960876b8e129ecbf0cf60ea35f97ac9a28af712cb3e27db137a8",
       "Mojo/unittests/CompilerRT/GlobalsTest.cpp": "95c402cf986c1a0d1942d7765ee7d07ac130c40240200512fcadb825f00bc04d",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
       "Mojo/stdlib/std/sys/info.mojo": "e3f3de439c0a21c873e224e7bc2765272abc4f6e674223729f7a5bcd03012fad",
@@ -503,7 +702,7 @@
       "Mojo/stdlib/std/sys/intrinsics.mojo": "f94fa8203036944ff377ee1dfd6c2c49e89588935dcbd885710d2019f1b2d8ee",
       "Mojo/lib/Transforms/RaiseForLoops.cpp": "b9b1701e4869d6f408c473ee4c96ed4ffde983640c9cdd62c6e090485c31acb1",
       "Mojo/test/kgen/transforms/raise-for-loops.mlir": "251587393be1d7f04480b417354f03943538e491d88dbfe75af532ddeee97194",
-      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "c4f402112b931a6a1e9775007a6441312492242be78f4d783238375edae3128b",
+      "Mojo/lib/HLCFDialect/HLCFOps.cpp": "cbc6e9125884129d09922b0d5fc08defc8982ff0469ede3d37bda64f312c1bbf",
       "Mojo/test/kgen/transforms/loop-unrolling.mlir": "5ff6f945aeb9cf03b9c70e5b4e9bdb1100977e9a5fe2f13f96ddf9e0d2c35d28",
       "Mojo/lib/Transforms/LoopUnrolling.cpp": "251f7feb30636a7c20e62f1648b151bb30b679737aa5ce08110de7bdb46461d4",
       "Mojo/lib/HLCFDialect/HLCFOpsCanonicalizers.cpp": "23f4cc6b4bb39b23fd6ec4f6e45945432e9948ff237800e7a023e781cce18b06",
@@ -512,13 +711,49 @@
       "Mojo/test/kgen/transforms/lower-loops.mlir": "8d3b3aa49bba409e65e360994b18d4fc21ef41c94c704e6a80489c5c81c395b2",
       "Mojo/lib/Transforms/Mem2Reg.cpp": "e56f49f4854500866981cdecaf634517e6cb7f17ffb2d85b0a1dfb3317f963d7",
       "Mojo/lib/Transforms/SCCP.cpp": "5d7acc80e4f3396ea5f0ae64dfbc1a350e8459d7b5cdad044ab60f8691335e2e",
-      "Mojo/lib/Transforms/SimplifyCF.cpp": "e51c783b015ab922c037a8cdebdfe73d9e2264311476f0cef47a9d47d124ce01",
-      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "7424e2cd5bb316a6e2e840f20984709322b54da2fd588dfb62e27a792cef690a",
+      "Mojo/lib/Transforms/SimplifyCF.cpp": "7cc3097181545eb69f9e8efbb6fc5dc3f4003a62d4bf5a97ecaa46470cc1f93c",
+      "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "53710998a1a5e1c8ae0f36227ca4cc68d7f31975c818e85c3c0cf6ab4193f975",
       "Mojo/test/kgen/transforms/mem-2-reg.mlir": "1aa8ab3fd45c5c9c85b7df69c85cfebbf17e2e2fc03c2c20dbad86290a59f510",
       "Mojo/test/kgen/transforms/sccp.mlir": "daa96bf2404b309943a2adb8dc4d1f792480fab3e3ce758c9192224f60131f06",
       "Mojo/test/mojo-integration/extension_composite.mojo": "2a50aadfd0a58788ddc00949169ac4c060f4314d6e6a71664b2be50124e0cf40",
       "Mojo/test/mojo-integration/generic_traits.mojo": "b30c84089e47ea62d3b1ffce89aa314315d94e7b7994d43184681177cd9e5dca",
-      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7"
+      "Mojo/test/mojo-integration/moco_4146.mojo": "3fb1a5e4238edbdc1941a9cba4f3edcf948a310804253599e4379484845555d7",
+      "Mojo/lib/KGENToLLVM/LowerSuspensionPoints.cpp": "f16281e79b09dc4dffc5aa5b5b5c25dfd8b64394cdcb6399e1c859d2110b45c1",
+      "Mojo/test/kgen/co-to-llvm/lower-suspension-points.mlir": "184c810dfc8306241c501366d173ae0dc4b1aba57dc12b073fab0dc0aef42efe",
+      "Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo": "1d0e5488ec177af4ea881028e06948cac4ba02df4555712e4827a3911782de2c",
+      "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/std/os/os.mojo": "ef0299921e2f549054303c493931313e40e2c6981dc40c0df4d753c74c054c18",
+      "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/std/tempfile/tempfile.mojo": "52334eeb1ef143cdbfb70b02f4a72a26e28ed3f970306a4324bc3a41009d2835",
+      "Mojo/stdlib/std/collections/list.mojo": "17a118a0256bf13fe9c27059a1d3086c425520989c90f93fcae8eb11a4b86eeb",
+      "Mojo/stdlib/std/collections/span.mojo": "31d242a9dd31cfdc12a0e5835ee8eaad6d44a3cec427aec328052a270ff4ca25",
+      "Mojo/stdlib/test/collections/test_span.mojo": "9fb296b4041e865f3f9a20c66da1f32b70d457ecb5a7c63c9f6d212a56019170",
+      "Mojo/stdlib/std/collections/string/string.mojo": "7a610f9ed3ad5c2ca489a04dd9fd05efed6a0f14c787e8617be4242a8faccafe",
+      "Mojo/stdlib/std/memory/alloc.mojo": "373dde40672cea63e23416f288411a113655590578ee3dc8408d63ee622ec4c3",
+      "Mojo/lib/Elaborator/Elaborator.cpp": "2a9578b1fe0209f8e1ffc354ec8b9f1196239f19adc600c53fde0c797919a58d",
+      "Mojo/lib/Elaborator/ParametricElaborator.cpp": "acae1a4ed45189271fdb0645cfed56f9e53dac50ee1c0aa41c93d4740148badb",
+      "Mojo/test/mojo-integration/comptime_for_else_jumps.mojo": "26a21f53196f76a105b4cb186ecaccf2c2f310adae5b9279efadead38657ead3",
+      "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/stdlib/std/os/path/path.mojo": "115f8329ffc375ae1e6ef0155f8c5317b8dcfa4fbe77c70227d6d6751a752f45",
+      "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
+      "Mojo/include/Mojo/HLCFDialect/HLCFOps.td": "13b2c62cb0f59b6d2c7ab1a72cb3953313111a5957317a525dc3bb04aa5e6fe4",
+      "Mojo/include/Mojo/HLCFDialect/HLCFUtils.h": "6bc6141ed8cfd29029c1a779d96257829d3ce0a97a39efc4e060e3b6b5990246",
+      "Mojo/lib/HLCFDialect/HLCFUtils.cpp": "c5cf9a752c24d9038448079340c527c16dc3dac077d5b9773fbe85edf5762b95",
+      "Mojo/lib/LowerLIT/LowerSemanticCF.cpp": "2f56937f2976c6ed2c9d978f03aa1bfd7aa83d4f753566f1abd4d65a253491c9",
+      "Mojo/docs/site/manual/metaprogramming/reflection.mdx": "bd9e0e592b1b94a8384273f3a72178727c5931e25c5842d88db6858ee358cee8",
+      "Mojo/stdlib/std/collections/_swisstable.mojo": "bdbc5dd3100cac0a84b85411b981b43214d07ae0a28ca76fc60a92a0acfcb0ca",
+      "Mojo/stdlib/std/collections/dict.mojo": "c2e9ea6d473dc79de49b9c89fed90859f834dcef1c264d091bc1f18c0cd30035",
+      "Mojo/stdlib/std/collections/set.mojo": "9275aae317a0e55d78799f91e9bea87063a7d83369993e9e4241e4787aaf4bae",
+      "Mojo/stdlib/std/collections/string/string_span.mojo": "21d827d2c546a167a47784828019d0dffc84dc474ce0de3d210ec802fc200156",
+      "Mojo/stdlib/std/hash/_ahash.mojo": "bd5636023d0d6621dfa131340af6bb2800bbbcc16e13233b0fd0dbb98961fe71",
+      "Mojo/stdlib/std/hash/hash.mojo": "ca31c44dbb220dc43bebec5778d7a72d14035058baca738c97bc6daaa8a2023a",
+      "Mojo/stdlib/std/hash/hasher.mojo": "a02d145b7674fff5685a514afa806f27cf36d364256af0412dfd8e75574464b8",
+      "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "0ad8e1d9f1ec2e128820d4527711ba499890bd035a08d02643a15b6ef1057744",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "29082dcd2a70a568d35ae254351cdb4fad907d677afd48d351161046248834cc",
+      "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
+      "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
+      "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
     }
   },
   "bootstrap_mojo": "1.2.0",

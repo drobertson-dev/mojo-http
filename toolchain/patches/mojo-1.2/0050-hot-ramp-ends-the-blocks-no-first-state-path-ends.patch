@@ -1,0 +1,179 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -156,6 +156,12 @@
+   FrameData cloneFrameAndFirstStateTo(FuncOp hotRamp, FuncOp fromFuncOp,
+                                       FrameData *originalFrameData);
+ 
++  /// The ramp holds the first state only. A block whose end no path reaches
++  /// before a suspension has no terminator left in it; control cannot get
++  /// there in the ramp, so end it with unreachable. The function's own block
++  /// is one such block; the blocks of the regions under it are the others.
++  void endUnreachedBlocks(FuncOp ramp, FrameData &frameData);
++
+   /// Replace all `return x` with `store x, y` where y is the address of the
+   /// result slot in the frame.
+   ReturnOp lowerReturn(ReturnOp returnOp, Value continuation);
+@@ -520,11 +526,46 @@
+       }
+     }
+   }
++  // The walk above gave a block only to the regions some path enters before
++  // the first suspension. A region it never entered (the except region of a
++  // lit.try nothing raises to before then) must still be a region: one
++  // block, with the arguments its source has, that control does not reach.
++  for (auto [source, clone] : mapping.getOperationMap()) {
++    for (auto [sourceRegion, cloneRegion] :
++         llvm::zip(source->getRegions(), clone->getRegions())) {
++      if (!cloneRegion.empty() || sourceRegion.empty())
++        continue;
++      Block &block = cloneRegion.emplaceBlock();
++      for (Value arg : sourceRegion.front().getArguments())
++        mapping.map(arg, block.addArgument(arg.getType(), arg.getLoc()));
++    }
++  }
++  endUnreachedBlocks(hotRamp, frameData);
++
+   for (Type frameType : originalFrameData->frameTypes)
+     frameData.frameTypes.push_back(frameType);
+   return frameData;
+ }
+ 
++void LowerAsyncBuildContext::endUnreachedBlocks(FuncOp ramp,
++                                                FrameData &frameData) {
++  ramp.walk([&](Operation *op) {
++    for (Region &region : op->getRegions()) {
++      if (region.empty())
++        continue;
++      Block &block = region.front();
++      if (!block.empty() && block.mightHaveTerminator())
++        continue;
++      builder.setInsertionPointToEnd(&block);
++      Operation *end = UnreachableOp::create(builder);
++      // insertFrameLoadsStores asks for the state of a block's first
++      // operation. This one belongs to the state of the operation it is
++      // under (the first state, for the function's own block).
++      frameData.opToState[end] = frameData.opToState.lookup(op);
++    }
++  });
++}
++
+ FuncOp LowerAsyncBuildContext::createColdResume(StringRef prefix, FuncOp funcOp,
+                                                 COTypes &coTypes) {
+   builder.setInsertionPoint(funcOp);
+@@ -753,6 +794,7 @@
+   if (takeOriginal) {
+     rampSuspensionIds = coTypes.getFrameData()->suspensionIds;
+     takeSlicedFirstStateFrom(hotRamp, original);
++    endUnreachedBlocks(hotRamp, *coTypes.getFrameData());
+     std::tie(errorValue, memoryResultValue) = getErrorAndMemoryValues(hotRamp);
+     insertFrameLoadsStores(hotRamp, coTypes, errorValue, memoryResultValue,
+                            Temp::Hot,
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1951,3 +1951,104 @@
+     hlcf.return
+   }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // The first suspension is in both arms of an `if` inside a loop. Nothing
++  // after the `if` is part of the hot ramp, and the loop's body, like the
++  // function's own block, still has to end.
++  // CHECK-LABEL: kgen.func @suspend_in_both_arms_hot_ramp(
++  // CHECK: hlcf.loop
++  // CHECK: hlcf.if
++  // CHECK: hlcf.return
++  // CHECK: } else {
++  // CHECK: hlcf.return
++  // CHECK: }
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  kgen.func @suspend_in_both_arms(%count: index, %which: !kgen.scalar<bool>) async -> index {
++    %zero = kgen.param.constant: index = <0>
++    %one = kgen.param.constant: index = <1>
++    hlcf.loop (%i = %zero : index) {
++      hlcf.if %which {
++        co.suspend (%hdl) { co.suspend.end }
++        hlcf.yield
++      } else {
++        co.suspend (%hdl) { co.suspend.end }
++        hlcf.yield
++      }
++      %next = index.add %i, %one
++      %done = index.cmp sge(%next, %count)
++      %bool = pop.cast_from_builtin %done : i1 to !kgen.scalar<bool>
++      hlcf.if %bool {
++        hlcf.break
++      } else {
++        hlcf.continue %next : index
++      }
++      hlcf.unreachable
++    }
++    hlcf.return %count : index
++  }
++  kgen.func @outer(%count: index, %which: !kgen.scalar<bool>) async -> index {
++    %result = co.hot_invoke[(index, !kgen.scalar<bool>) async -> index: @suspend_in_both_arms](%count, %which)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%count: index, %which: !kgen.scalar<bool>) {
++    %root = co.invoke[(index, !kgen.scalar<bool>) async -> index: @outer](%count, %which)
++    hlcf.return
++  }
++}
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @check(%value: index) -> !kgen.scalar<bool> {
++    %zero = index.constant 0
++    %bit = index.cmp eq(%value, %zero)
++    %bool = pop.cast_from_builtin %bit : i1 to !kgen.scalar<bool>
++    hlcf.return %bool : !kgen.scalar<bool>
++  }
++
++  // The only raise of the `try` is after its suspension, so nothing enters
++  // the except and else regions before the hot ramp ends. They are still
++  // regions of the ramp's `lit.try`: each keeps a block, which nothing
++  // reaches.
++  // CHECK-LABEL: kgen.func @try_raise_after_suspend_hot_ramp(
++  // CHECK: lit.try "try0" {
++  // CHECK: hlcf.return
++  // CHECK-NEXT: } except ({{%.*}}: index) {
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: } else {
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.unreachable
++  // CHECK-NEXT: }
++  kgen.func @try_raise_after_suspend(%value: index) async -> index {
++    lit.try "try0" {
++      co.suspend (%hdl) { co.suspend.end }
++      %bad = kgen.call @check(%value) : (index) -> !kgen.scalar<bool>
++      hlcf.if %bad {
++        lit.try.raise "try0" %value : index
++      } else {
++        hlcf.yield
++      }
++      lit.try.yield
++    } except (%e: index) {
++      hlcf.return %e : index
++    } else {
++      lit.try.yield
++    }
++    hlcf.return %value : index
++  }
++  kgen.func @outer(%value: index) async -> index {
++    %result = co.hot_invoke[(index) async -> index: @try_raise_after_suspend](%value)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%value: index) {
++    %root = co.invoke[(index) async -> index: @outer](%value)
++    hlcf.return
++  }
++}

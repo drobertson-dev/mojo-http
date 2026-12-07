@@ -1,0 +1,28 @@
+diff --git a/Mojo/stdlib/std/collections/string/string.mojo b/Mojo/stdlib/std/collections/string/string.mojo
+--- a/Mojo/stdlib/std/collections/string/string.mojo
++++ b/Mojo/stdlib/std/collections/string/string.mojo
+@@ -549,6 +549,10 @@
+         Args:
+             unsafe_uninit_length: The number of bytes to allocate.
+         """
++        # A length below zero is no length: the inline form would keep its
++        # low five bits, up to 31 bytes in a buffer of 23.
++        if unsafe_uninit_length < 0:
++            abort("String(unsafe_uninit_length=): the length is negative")
+         self = Self(capacity_bytes=unsafe_uninit_length)
+         self._set_byte_length(unsafe_uninit_length)
+ 
+diff --git a/Mojo/stdlib/std/collections/string/string_span.mojo b/Mojo/stdlib/std/collections/string/string_span.mojo
+--- a/Mojo/stdlib/std/collections/string/string_span.mojo
++++ b/Mojo/stdlib/std/collections/string/string_span.mojo
+@@ -970,6 +970,10 @@
+         if n <= 0 or length == 0:
+             return String()
+ 
++        # The byte count is a product. One that passes the largest `Int`
++        # wraps, to a small or a negative length.
++        if n > Int.MAX // length:
++            abort("String multiplication: the result is more bytes than can be")
+         var result = String(unsafe_uninit_length=n * length)
+         var bytes = result.unsafe_as_bytes_mut()
+         for i in range(n):

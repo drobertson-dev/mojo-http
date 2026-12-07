@@ -1,0 +1,49 @@
+diff --git a/Mojo/stdlib/std/os/path/path.mojo b/Mojo/stdlib/std/os/path/path.mojo
+--- a/Mojo/stdlib/std/os/path/path.mojo
++++ b/Mojo/stdlib/std/os/path/path.mojo
+@@ -652,15 +652,20 @@
+     comptime empty = ""
+     var length = p.byte_length()
+ 
++    # The first bytes are looked at as bytes: a slice of the first one, two
++    # or three would end inside the first character of a path such as 'éa'.
++    var bytes = p.as_bytes()
++    var sep_byte = StringSlice(sep).as_bytes()[0]
++
+     # Relative path, e.g.: 'foo'
+-    if length < 1 or p[byte=:1] != StringSlice(sep):
++    if length < 1 or bytes[0] != sep_byte:
+         return empty, empty, p
+ 
+     # Absolute path, e.g.: '/foo', '///foo', '////foo', etc.
+     elif (
+         length < 2
+-        or p[byte=1:2] != StringSlice(sep)
+-        or (length >= 3 and p[byte=2:3] == StringSlice(sep))
++        or bytes[1] != sep_byte
++        or (length >= 3 and bytes[2] == sep_byte)
+     ):
+         return empty, String(sep), String(p[byte=1:])
+ 
+diff --git a/Mojo/stdlib/test/os/path/test_splitroot.mojo b/Mojo/stdlib/test/os/path/test_splitroot.mojo
+--- a/Mojo/stdlib/test/os/path/test_splitroot.mojo
++++ b/Mojo/stdlib/test/os/path/test_splitroot.mojo
+@@ -62,5 +62,18 @@
+     _splitroot_test("", "", "", "")
+ 
+ 
++def test_path_that_is_not_ascii() raises:
++    # The root is found by its first bytes; the path's first character may
++    # be longer than one.
++    _splitroot_test("éa/b", "", "", "éa/b")
++    _splitroot_test("é", "", "", "é")
++    _splitroot_test("漢字/b", "", "", "漢字/b")
++    _splitroot_test("/éa/b", "", "/", "éa/b")
++    _splitroot_test("/é", "", "/", "é")
++    _splitroot_test("/🔥", "", "/", "🔥")
++    _splitroot_test("//éa", "", "//", "éa")
++    _splitroot_test("///éa", "", "/", "//éa")
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

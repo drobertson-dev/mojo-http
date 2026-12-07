@@ -277,6 +277,10 @@ def bootstrap(args: argparse.Namespace) -> None:
              label + "-contextual-conditional", str(manifest)], test_env)
         run([sys.executable, "-B", scripts + "loop-exit-regressions.py",
              label + "-loop-exit", str(manifest)], test_env)
+        run([sys.executable, "-B", scripts + "coroutine-shape-regressions.py",
+             label + "-coroutine-shapes", str(manifest)], test_env)
+        run([sys.executable, "-B", scripts + "library-regressions.py",
+             label + "-library", str(manifest)], test_env)
         if host.startswith("linux-"):
             run([sys.executable, "-B", scripts + "controlled-source.py", label + "-upstream",
                  "--timeout", "7200", "--", sys.executable, "-B", scripts + "upstream-tests.py",
@@ -302,6 +306,8 @@ def bootstrap(args: argparse.Namespace) -> None:
             f"build/toolchain/results/{label}-target-os/status.json",
             f"build/toolchain/results/{label}-contextual-conditional/status.json",
             f"build/toolchain/results/{label}-loop-exit/status.json",
+            f"build/toolchain/results/{label}-coroutine-shapes/status.json",
+            f"build/toolchain/results/{label}-library/status.json",
         ]
         if host.startswith("linux-"):
             candidate["validation"].append(

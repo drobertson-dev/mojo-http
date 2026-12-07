@@ -1,0 +1,112 @@
+diff --git a/Mojo/stdlib/std/collections/list.mojo b/Mojo/stdlib/std/collections/list.mojo
+--- a/Mojo/stdlib/std/collections/list.mojo
++++ b/Mojo/stdlib/std/collections/list.mojo
+@@ -1614,9 +1614,10 @@
+             This is useful because `swap(my_list[i], my_list[j])` cannot be
+             supported by Mojo, because a mutable alias may be formed.
+         """
+-        assert 0 <= elt_idx_1 < len(self) and 0 <= elt_idx_2 < len(self), (
++        debug_assert[assert_mode="safe"](
++            0 <= elt_idx_1 < len(self) and 0 <= elt_idx_2 < len(self),
+             "The indices provided to swap_elements must be within the range"
+-            " [0, len(List)-1]"
++            " [0, len(List)-1]",
+         )
+         Span(self).unsafe_swap_elements(elt_idx_1, elt_idx_2)
+ 
+diff --git a/Mojo/stdlib/std/collections/span.mojo b/Mojo/stdlib/std/collections/span.mojo
+--- a/Mojo/stdlib/std/collections/span.mojo
++++ b/Mojo/stdlib/std/collections/span.mojo
+@@ -673,7 +673,9 @@
+         Args:
+             other: The `Span` to copy all elements from.
+         """
+-        assert len(self) == len(other), "Spans must be of equal length"
++        debug_assert[assert_mode="safe"](
++            len(self) == len(other), "Spans must be of equal length"
++        )
+         # For trivial types, unsafe_uninit_copy_n is a single memcpy (no destroy
+         # needed). For non-trivial types, we keep the single-pass assignment
+         # loop rather than unsafe_destroy_n + unsafe_uninit_copy_n, which would
+@@ -827,7 +829,7 @@
+             If a or b are larger than the length of the span.
+         """
+         var length = len(self)
+-        if a > length or b > length:
++        if a < 0 or a >= length or b < 0 or b >= length:
+             raise Error(
+                 "index out of bounds (length: ",
+                 length,
+@@ -878,7 +880,6 @@
+         var ptr = self.unsafe_ptr()
+         var length = len(self)
+         var middle = length // 2
+-        var is_odd = length % 2 != 0
+         var processed = 0
+ 
+         comptime for i in range(len(widths)):
+@@ -894,14 +895,18 @@
+                     rhs_ptr.unsafe_store(lhs_v)
+                     processed += w
+ 
+-        if is_odd:
+-            var value = ptr[unsafe_offset=middle + 1]
+-            # Use an unsafe origin cast to silence the (correct) exclusivity error.
+-            var middle_prev = ptr.unsafe_offset(middle - 1).unsafe_origin_cast[
+-                MutAnyOrigin
+-            ]()
+-            ptr.unsafe_offset(middle + 1).unsafe_write_move_from(middle_prev)
+-            middle_prev.unsafe_write(value)
++        # What the vector loops left, a pair at a time: at most one pair
++        # where the element's vector width is 2 or more, every pair where it
++        # is 1 (no vector loop is compiled then). The middle element of an
++        # odd length stays where it is.
++        while processed < middle:
++            var lhs_ptr = ptr.unsafe_offset(processed)
++            var rhs_ptr = ptr.unsafe_offset(length - 1 - processed)
++            var lhs_v = lhs_ptr.unsafe_load[width=1]()
++            var rhs_v = rhs_ptr.unsafe_load[width=1]()
++            lhs_ptr.unsafe_store(rhs_v)
++            rhs_ptr.unsafe_store(lhs_v)
++            processed += 1
+ 
+     @__allow_legacy_custom_self_type
+     def apply[
+diff --git a/Mojo/stdlib/test/collections/test_span.mojo b/Mojo/stdlib/test/collections/test_span.mojo
+--- a/Mojo/stdlib/test/collections/test_span.mojo
++++ b/Mojo/stdlib/test/collections/test_span.mojo
+@@ -305,6 +305,34 @@
+     assert_equal(b, [0, 5, 10])
+ 
+ 
++def test_reverse_every_length() raises:
++    """Every length from none to several vector blocks, between two
++    elements that must stay as they are: a length that leaves one pair
++    after the vector loops, or none, is reversed like any other, and a single
++    element is left alone with its neighbours."""
++
++    def _every_length[D: DType]() raises:
++        for n in range(80):
++            var l = List[Scalar[D]](capacity=n + 2)
++            l.append(Scalar[D](201))
++            for i in range(n):
++                l.append(Scalar[D]((i * 7 + 3) % 200))
++            l.append(Scalar[D](202))
++            Span(l)[1 : n + 1].reverse()
++            assert_equal(l[0], Scalar[D](201))
++            assert_equal(l[n + 1], Scalar[D](202))
++            for i in range(n):
++                assert_equal(l[1 + i], Scalar[D](((n - 1 - i) * 7 + 3) % 200))
++
++    _every_length[DType.uint8]()
++    _every_length[DType.int16]()
++    _every_length[DType.uint32]()
++    _every_length[DType.int64]()
++    _every_length[DType.uint128]()
++    _every_length[DType.float32]()
++    _every_length[DType.float64]()
++
++
+ def test_reverse() raises:
+     def _test_dtype[D: DType]() raises:
+         var forward: Array[Scalar[D], 11] = [
