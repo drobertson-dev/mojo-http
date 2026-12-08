@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.0.7 (2026-12-08)
+
+A TLS fix, and a round of measured work on what a request and a held
+connection cost, after HttpArena's first run of this server. The fix: a
+TLS connection whose first record under a key was a file's answer could
+be closed a few records later. The rest: a connection that waits holds
+less memory, a page from a template costs half of what it did, large
+responses leave in fewer steps, and the toolchain has a build option,
+`--align-functions`, that the shipped builds use so that a release's speed
+doesn't follow where its functions happened to land.
 
 - **A full send queue is written to the socket at once.** What a
   connection's tasks write waits in its queue, 256 KiB at most, until
