@@ -3833,10 +3833,11 @@ the part to work on: 2.5 KiB plain, about 6 over TLS.
 Mojo's heap is not glibc's. The runtime has a TCMalloc of its own behind
 `KGEN_CompilerRT_AlignedAlloc`, and only AWS-LC allocates with `malloc`; a
 different `malloc` preloaded changes nothing, which is what a trial of one
-had shown the day before without saying why. A small library preloaded into
-the server (it interposes both, keeps each live block's size, and writes a
-histogram of live blocks by size every two seconds) gives, at 100,000
-connections, the blocks that number one a connection:
+had shown the day before without saying why. `bench/tools/heap_live.c`,
+preloaded into the server, interposes both, keeps each live block's size, and
+writes a histogram of live blocks by exact size every two seconds
+(`alloc_census.c` counts allocations a request; this says what stays). At
+100,000 connections, the blocks that number one a connection:
 
 | Bytes asked | What | Allocator's class |
 |---|---|---|
