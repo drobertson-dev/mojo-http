@@ -9,7 +9,7 @@ the connection's own buffers.
 """
 
 from std.bit import byte_swap
-from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import load4, load8
@@ -283,6 +283,8 @@ struct RecordKeys(Movable):
         can't (nothing is consumed)."""
         if n > MAX_PLAINTEXT or self.seq == ~UInt64(0) or self._suite == 0:
             return False
+        if self.seq == 0:
+            return self._seal_first(dst, content_type, pieces, count, n)
         if self._cctx == 0:
             var cipher: Int
             if self._suite == TLS_AES_128_GCM_SHA256:
@@ -321,6 +323,47 @@ struct RecordKeys(Movable):
             ok = cipher_ctx_finish(self._cctx, w) == AEAD_TAG_LEN
         _ = nonce^
         if not ok:
+            return False
+        self.seq += 1
+        return True
+
+    @no_inline
+    def _seal_first(mut self, dst: Int, content_type: Int, pieces: Int, count: Int, n: Int) -> Bool:
+        """`seal_gather` for the first record under these keys: its pieces copied
+        together at `dst` and sealed there by the AEAD context, as `seal` would.
+
+        The AEAD context has to seal the first record whichever way it is
+        sealed. AWS-LC's TLS 1.3 AES-GCM context takes the first nonce it is
+        given for sequence number 0 and holds later ones to that order; were
+        its first record a later one, because the stream began with records
+        sealed here by the other context, it would refuse the third record it
+        was given. One copy, once a key."""
+        if self._ctx == 0 and not self._wake():
+            return False
+        var inner = n + 1
+        var length = inner + AEAD_TAG_LEN
+        _write_header(dst, length)
+        var body = dst + HEADER_LEN
+        var p = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=pieces)
+        var total = 0
+        for k in range(count):
+            var m = p[unsafe_offset=2 * k + 1]
+            if m < 0 or total + m > n:
+                return False
+            unsafe_memcpy(
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=body + total),
+                src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p[unsafe_offset=2 * k]),
+                count=m,
+            )
+            total += m
+        if total != n:
+            return False
+        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=body + n)[] = UInt8(content_type)
+        var nonce = Array[UInt8, IV_LEN](fill=0)
+        self._nonce(Int(nonce.unsafe_ptr()))
+        var out_len = aead_seal(self._ctx, body, length, Int(nonce.unsafe_ptr()), IV_LEN, body, inner, dst, HEADER_LEN)
+        _ = nonce^
+        if out_len != length:
             return False
         self.seq += 1
         return True

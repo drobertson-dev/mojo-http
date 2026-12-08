@@ -1838,8 +1838,12 @@ def tls_key_update(state: Int, request_peer: Bool) -> Bool:
         ok = t[].write.seal(t[].tx, CT_HANDSHAKE, Int(_KEY_UPDATE_NOT_REQUESTED.ptr()), 5)
     var secret = Array[UInt8, MAX_HASH](fill=0)
     ok = ok and next_traffic_secret(t[].s, _arr(t[].server_secret), _arr(secret))
-    for i in range(MAX_HASH):
-        t[].server_secret[i] = secret[i]
+    if ok:
+        # Only a secret that was derived takes the old one's place: were the
+        # KeyUpdate not sealed, or the derivation to fail, what `secret` holds
+        # is not a secret, and a later update would derive keys from it.
+        for i in range(MAX_HASH):
+            t[].server_secret[i] = secret[i]
     wipe(_arr(secret), MAX_HASH)
     _ = secret^
     return ok and t[].write.set(t[].s, _arr(t[].server_secret))

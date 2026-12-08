@@ -346,8 +346,8 @@ def test_parked_keys_open_what_follows() raises:
 
 def test_parked_keys_seal_what_follows() raises:
     # The write keys of a waiting session are parked too. Every record sealed
-    # afterwards, by any of the three ways of sealing and in any order, opens
-    # for a peer that never parked; and for AES-GCM the sealing context is the
+    # afterwards, by each of the three ways of sealing in turn, opens for a
+    # peer that never parked; and for AES-GCM the sealing context is the
     # one the stream began with (AWS-LC's keeps its nonces in order: one made
     # mid-stream would refuse later records), so sealing never fails here.
     # Parked often, and parked now and then with runs of records between: a
@@ -390,6 +390,50 @@ def test_parked_keys_seal_what_follows() raises:
             _ = msg^
         assert_equal(Int(w.seq), 60)
         assert_equal(Int(r.seq), 60)
+
+
+def test_the_first_record_under_a_key_may_be_sealed_from_pieces() raises:
+    # AWS-LC's TLS 1.3 AES-GCM context takes the first nonce it seals for
+    # sequence number 0. `seal_gather` seals with a context of its own, so a
+    # stream whose first record came from pieces (a file's answer on a session
+    # that sent no ticket, or the first record after a KeyUpdate) left the
+    # AEAD context to start at a later record, and it then refused the third
+    # record it was given. The first record under a key goes through the AEAD
+    # context whichever way it is sealed.
+    for id in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]:
+        for first_gathered in [1, 2, 5]:
+            var w = keys_for(id)
+            var r = keys_for(id)
+            for i in range(24):
+                var msg = String("record ", i, " in its turn")
+                var n = msg.byte_length()
+                var buf = ByteBuf(128)
+                if i < first_gathered or i % 5 == 4:
+                    var cut = n // 3
+                    var pieces = List[Int]()
+                    pieces.append(Int(msg.unsafe_ptr()))
+                    pieces.append(cut)
+                    pieces.append(Int(msg.unsafe_ptr()) + cut)
+                    pieces.append(0)
+                    pieces.append(Int(msg.unsafe_ptr()) + cut)
+                    pieces.append(n - cut)
+                    buf.reserve(sealed_len(n))
+                    assert_true(
+                        w.seal_gather(buf.write_ptr(), CT_APPLICATION_DATA, Int(pieces.unsafe_ptr()), 3, n),
+                        String("seal_gather, suite ", id, " record ", i),
+                    )
+                    buf.commit(sealed_len(n))
+                    _ = pieces^
+                elif i % 2 == 0:
+                    assert_true(w.seal(buf, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), n), String("seal, suite ", id, " record ", i, " after ", first_gathered, " from pieces"))
+                else:
+                    buf.reserve(sealed_len(n))
+                    assert_true(w.seal_to(buf.write_ptr(), CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), n), String("seal_to, suite ", id, " record ", i, " after ", first_gathered, " from pieces"))
+                    buf.commit(sealed_len(n))
+                assert_true(opens_as(r, buf, msg), String("suite ", id, " record ", i))
+                _ = buf^
+                _ = msg^
+            assert_equal(Int(w.seq), 24)
 
 
 def test_keys_not_set_stay_unset_through_park() raises:
