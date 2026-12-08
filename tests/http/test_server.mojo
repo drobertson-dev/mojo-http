@@ -1142,7 +1142,7 @@ def test_the_connections_record_is_laid_out_as_measured() raises:
     # end (bench/README.md, 2026-11-19). So a new field goes at the end.
     # If one has to go earlier, measure (baseline-h2c and async at
     # thousands of connections), and then change these numbers.
-    assert_equal(conn_layout(), "552 688 712 720 808 944", "Conn's layout changed: see the comment above this line")
+    assert_equal(conn_layout(), "472 608 632 640 728 864", "Conn's layout changed: see the comment above this line")
 
 
 def main() raises:

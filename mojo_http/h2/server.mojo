@@ -72,6 +72,7 @@ from mojo_http.http.server import (
     stream_context_ready,
     Conn,
     ConnPtr,
+    conn_tx,
     conn_send,
     stream_borrow_buffers,
     Request,
@@ -615,14 +616,13 @@ def _ctx_get(h: H2Ptr, slot: Int) -> Int:
         var r = _conn(addr)
         r[].src = c[].src
         r[].gen = c[].gen
-        r[].tx = c[].tx
         r[].tx_state = c[].tx_state
         r[].tls = c[].tls
         r[].peer = c[].peer
         r[].peer6 = c[].peer6
     else:
         var mem = alloc(Layout[Conn].single())
-        mem.unsafe_ptr().unsafe_write(Conn(c[].src, c[].gen, c[].ctx, c[].tx, c[].tx_state))
+        mem.unsafe_ptr().unsafe_write(Conn(c[].src, c[].gen, c[].ctx, c[].tx_state))
         addr = Int(mem^.unsafe_leak())
         _conn(addr)[].peer = c[].peer
         _conn(addr)[].peer6 = c[].peer6
@@ -1055,6 +1055,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     var base = sc[].inbuf.ptr()
     var hd = Pointer(to=sc[].head).unsafe_origin_cast[MutUntrackedOrigin]()
     hd[].reset()
+    hd[].ready()
     sc[].ext_connect = 0
     var f = fields.unsafe_ptr()
     var nf = len(fields) // 4
@@ -1970,11 +1971,11 @@ def _recv(h: H2Ptr) -> Int:
     # worth reserved behind part of a frame doubled every busy connection's buffer to
     # 32 KiB for the few hundred bytes a batch of requests is.
     var room = FRAME_HEADER + DEFAULT_MAX_FRAME
-    var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+    var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
     if queued >= 0:
         room = min(room, max(queued, 512))  # never 0: a read of 0 is the end
     c[].inbuf.reserve(room)
-    var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
+    var n = conn_tx(c)[].recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
         c[].inbuf.commit(n)
     return n
@@ -2075,14 +2076,14 @@ def _flush_pieces(h: H2Ptr) -> Int:
     bytes are encrypted straight from it. 1 once `ext` is empty (what's
     left in `out` then goes as usual), WANT_READ/WANT_WRITE, or an error."""
     var c = _c(h)
-    var room = c[].tx.record_room(c[].tx_state)
+    var room = conn_tx(c)[].record_room(c[].tx_state)
     while h[].ext_head < len(h[].ext):
         h[].pieces.clear()
         var used = 0
         var k = h[].ext_head
         var eo = h[].ext_off
         var total = _gather_record(h, room, used, k, eo)
-        var r = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
+        var r = conn_tx(c)[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
         if r < 0:
             _written(h)
             return r
@@ -2098,13 +2099,13 @@ def _flush(h: H2Ptr) -> Int:
     an error code."""
     var c = _c(h)
     if h[].ext_bytes > 0:
-        c[].tx.expect(c[].src, c[].gen, c[].tx_state, c[].out.readable() + h[].ext_bytes)
+        conn_tx(c)[].expect(c[].src, c[].gen, c[].tx_state, c[].out.readable() + h[].ext_bytes)
         var r = _flush_pieces(h)
         if r != 1:
             return r
     h[].out_batch = c[].out.readable()
     if c[].tls != 0 and h[].out_batch > 16384:
-        c[].tx.expect(c[].src, c[].gen, c[].tx_state, h[].out_batch)  # several records
+        conn_tx(c)[].expect(c[].src, c[].gen, c[].tx_state, h[].out_batch)  # several records
     while c[].out.readable() > 0:
         var n = conn_send(c, c[].out)
         if n < 0:
@@ -3013,7 +3014,7 @@ def h2_step(ca: Int, resumed: Bool) -> Int:
         if _wait(h) == IO_PENDING:
             _return_buffers(h)
             return IO_PENDING
-    c[].tx.close(c[].src, c[].gen, c[].tx_state)
+    conn_tx(c)[].close(c[].src, c[].gen, c[].tx_state)
     _h2_free(h)
     c[].h2 = 0
     return 0
@@ -3032,7 +3033,7 @@ def _linger(h: H2Ptr) -> Int:
     while waiting."""
     var c = _c(h)
     if not h[].shut:
-        var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
+        var r = conn_tx(c)[].shutdown(c[].src, c[].gen, c[].tx_state)
         if r == WANT_READ or r == WANT_WRITE:
             if _cancelled(h):
                 return 0

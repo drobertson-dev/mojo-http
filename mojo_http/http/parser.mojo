@@ -22,6 +22,7 @@ Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
+from mojo_http.http.buffer import FIELDS_CAPACITY
 from mojo_http.platform.socket import Ipv6, parse_ipv6
 
 comptime CR = UInt8(13)
@@ -569,7 +570,10 @@ struct RequestHead(Movable):
     var version_minor: Int
     var head_len: Int
     var headers: List[Int]
-    """4 ints per field: name_off, name_len, value_off, value_len."""
+    """4 ints per field: name_off, name_len, value_off, value_len. Without storage
+    until a head is parsed (`ready`, or the worker's pool: `BufPool.take_fields`),
+    and again once the pool has it back: a connection waiting for a request holds
+    none."""
     var content_length: Int
     """-1 if absent."""
     var chunked: Bool
@@ -586,7 +590,7 @@ struct RequestHead(Movable):
         self.query_mark = -1
         self.version_minor = 1
         self.head_len = 0
-        self.headers = List[Int](capacity=4 * 16)
+        self.headers = List[Int]()
         self.content_length = -1
         self.chunked = False
         self.keep_alive = True
@@ -608,6 +612,12 @@ struct RequestHead(Movable):
         self.keep_alive = True
         self.expect_continue = False
         self.upgrade_field = False
+
+    @always_inline
+    def ready(mut self):
+        """Room for a head's fields before they are added: sixteen without growing."""
+        if self.headers.capacity() == 0:
+            self.headers.reserve(FIELDS_CAPACITY)
 
     @always_inline
     def header_count(self) -> Int:
@@ -727,6 +737,7 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
     that a function changes over one field at a time and takes it back the same way:
     fifteen values each way for a head, on both sides of the call, every request."""
     h[].reset()
+    h[].ready()
     h[].head_len = end
     # ---- request line: method SP target SP HTTP/x.y CRLF
     var i = _run_end(p, 0, end, _TOKEN)

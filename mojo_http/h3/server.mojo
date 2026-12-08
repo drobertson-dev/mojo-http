@@ -338,9 +338,8 @@ def _ctx_get(env: EnvPtr, hs: Int, peer: List[UInt8]) -> Int:
     if len(env[].pool) > 0:
         addr = env[].pool.pop()
     else:
-        var cx = _ctx(env[].cx)
         var mem = alloc(Layout[Conn].single())
-        mem.unsafe_ptr().unsafe_write(Conn(0, 0, env[].cx, cx[].tx, 0))
+        mem.unsafe_ptr().unsafe_write(Conn(0, 0, env[].cx, 0))
         addr = Int(mem^.unsafe_leak())
         stream_borrow_buffers(_conn(addr))
     var sc = _conn(addr)

@@ -147,6 +147,7 @@ from .parser import byte, eq_ignore_case, utf8_valid
 from .response import reason_phrase
 from .server import (
     ConnPtr,
+    conn_tx,
     ERR_BUSY,
     ERR_MALFORMED,
     EXT_WEBSOCKET,
@@ -907,7 +908,7 @@ def _try_flush(c: ConnPtr, w: _WsPtr):
             w[].broken = True
         return
     while c[].stream_out.readable() > 0:
-        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].stream_out.read_ptr(), c[].stream_out.readable())
+        var n = conn_tx(c)[].send(c[].src, c[].gen, c[].tx_state, c[].stream_out.read_ptr(), c[].stream_out.readable())
         if n > 0:
             c[].stream_out.consume(n)
         elif n == 0 or n == WANT_WRITE or n == WANT_READ:
@@ -1038,7 +1039,7 @@ def _refill(c: ConnPtr) -> Int:
     var room = min(UPGRADE_READ, c[].inbuf.writable())
     if c[].raw_pos < c[].inbuf.end:
         return room
-    var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+    var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
     if queued < 0:
         return room
     return min(room, max(queued, _REFILL_MIN))

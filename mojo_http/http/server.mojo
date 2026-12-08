@@ -631,7 +631,6 @@ struct Conn(Movable):
     """Index in its context's `conns`, or -1 (HTTP/2 stream contexts)."""
     var task: RawTask
     """This connection's own task (cancelled to close it while draining)."""
-    var tx: TransportOps
 
     # Its input and output, and the request being read.
     var inbuf: ByteBuf
@@ -803,11 +802,10 @@ struct Conn(Movable):
     middleware that waits, around it) registered a producer
     (`Response.stream`): that task is to await it (`produce_registered`)."""
 
-    def __init__(out self, src: Int, gen: Int, ctx: Int, tx: TransportOps, tx_state: Int):
+    def __init__(out self, src: Int, gen: Int, ctx: Int, tx_state: Int):
         self.src = src
         self.gen = gen
         self.ctx = ctx
-        self.tx = tx
         self.tx_state = tx_state
         self.task = RawTask(0, 0)
         self.reg = -1
@@ -957,6 +955,13 @@ def _ctx(addr: Int) -> CtxPtr:
     return CtxPtr(unsafe_from_address=addr)
 
 
+@always_inline
+def conn_tx(c: ConnPtr) -> Pointer[TransportOps, MutUntrackedOrigin]:
+    """The connection's transport, which is its context's: a listener has one, so
+    a connection's record needn't carry the ten functions of it."""
+    return Pointer(to=_ctx(c[].ctx)[].tx).unsafe_origin_cast[MutUntrackedOrigin]()
+
+
 comptime _MIN_INPUT = 512
 """The smallest input buffer `_recv` borrows: a request's head with a few fields fits."""
 
@@ -995,8 +1000,10 @@ def conn_idle_buffers(c: ConnPtr):
     hold none between them. The three its response used go as a set
     (`BufPool.give_set`), which the next response, this connection's or
     another's, takes whole (`conn_borrow_response`). The input goes singly: a
-    request waiting in its handler holds that and nothing else."""
+    request waiting in its handler holds that and nothing else. The list of
+    the last head's fields goes too, for the next head parsed (`_head_arrived`)."""
     ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+    pool.give_fields(c[].head.headers)
     if c[].resp_trailers.cap == 0 and c[].stream_out.cap == 0 and c[].body_buf == 0:
         if pool.give_set(c[].resp_headers, c[].resp_body, c[].out):
             pool.give(c[].inbuf)
@@ -1029,13 +1036,13 @@ def _recv(c: ConnPtr, want: Int) -> Int:
         # With nothing unread, the room asked for is what the transport has in hand, when
         # it can say (io_uring): a request held in its handler keeps a buffer its size, and
         # the read that finds the next request not there yet grows nothing.
-        var queued = c[].tx.queued(c[].src, c[].gen, c[].tx_state)
+        var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
         if queued >= 0:
             room = min(want, max(queued, _MIN_INPUT))  # never 0: a read of 0 is the end
     if c[].inbuf.cap == 0:
         conn_borrow_input(c, room)
     c[].inbuf.reserve(room)
-    var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
+    var n = conn_tx(c)[].recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
         c[].inbuf.commit(n)
         return n
@@ -1063,7 +1070,7 @@ def conn_send(c: ConnPtr, mut b: ByteBuf) -> Int:
     queue's old storage."""
     if c[].tls == 0:
         return TcpTransport.send_buf(c[].src, c[].gen, b)
-    var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, b.read_ptr(), b.readable())
+    var n = conn_tx(c)[].send(c[].src, c[].gen, c[].tx_state, b.read_ptr(), b.readable())
     if n > 0:
         b.consume(n)
     return n
@@ -1073,7 +1080,7 @@ def _send_buf(c: ConnPtr, b: Pointer[ByteBuf, MutUntrackedOrigin]) -> Int:
     """Send a buffer's pending bytes: 1 when everything is sent, IO_PENDING,
     or an error code."""
     if c[].tls != 0 and b[].readable() > _ONE_RECORD:
-        c[].tx.expect(c[].src, c[].gen, c[].tx_state, b[].readable())
+        conn_tx(c)[].expect(c[].src, c[].gen, c[].tx_state, b[].readable())
     while True:
         var left = b[].readable()
         if left == 0:
@@ -1233,9 +1240,9 @@ def _send_ext(c: ConnPtr) -> Int:
     body in one record as when they were copied together: a record of its
     own for the head costs the client a record more a response."""
     if c[].tls != 0:
-        c[].tx.expect(c[].src, c[].gen, c[].tx_state, c[].stream_out.readable() + c[].ext_left)
+        conn_tx(c)[].expect(c[].src, c[].gen, c[].tx_state, c[].stream_out.readable() + c[].ext_left)
         while c[].stream_out.readable() > 0 or c[].ext_left > 0:
-            var room = c[].tx.record_room(c[].tx_state)
+            var room = conn_tx(c)[].record_room(c[].tx_state)
             var a = min(c[].stream_out.readable(), room)
             var b = min(c[].ext_left, room - a)
             var pieces = Array[Int, 4](fill=0)  # (address, length) of each
@@ -1243,7 +1250,7 @@ def _send_ext(c: ConnPtr) -> Int:
             pieces[1] = a
             pieces[2] = c[].ext_data
             pieces[3] = b
-            var n = c[].tx.send_pieces(c[].src, c[].gen, c[].tx_state, Int(pieces.unsafe_ptr()), 2, a + b)
+            var n = conn_tx(c)[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(pieces.unsafe_ptr()), 2, a + b)
             _ = pieces^
             if n >= 0:
                 c[].stream_out.consume(a)
@@ -1263,7 +1270,7 @@ def _send_ext(c: ConnPtr) -> Int:
             c[].ext_left = 0
         return r
     while c[].ext_left > 0:
-        var n = c[].tx.send(c[].src, c[].gen, c[].tx_state, c[].ext_data, c[].ext_left)
+        var n = conn_tx(c)[].send(c[].src, c[].gen, c[].tx_state, c[].ext_data, c[].ext_left)
         if n >= 0:
             c[].ext_data += n
             c[].ext_left -= n
@@ -1448,7 +1455,7 @@ def _client_left(c: ConnPtr) -> Bool:
         if room <= 0:
             c[].watch_off = True
             return False
-        var n = c[].tx.recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), room)
+        var n = conn_tx(c)[].recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), room)
         if n > 0:
             c[].inbuf.commit(n)
             c[].watch_off = True
@@ -2029,7 +2036,7 @@ def _h2_probe(c: ConnPtr) -> Int:
     """Before the first request: 1 if the connection is HTTP/2 (ALPN chose
     h2, or the bytes so far are the preface), -1 if it isn't, 0 if it can't
     be told yet."""
-    var proto = c[].tx.protocol(c[].tx_state)
+    var proto = conn_tx(c)[].protocol(c[].tx_state)
     if proto == PROTO_H2:
         return 1
     if proto == PROTO_HTTP11:
@@ -2129,6 +2136,7 @@ def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, limit: Int, av
     if limit > cfg.max_head:
         _head_error(c, 431)  # whole head arrived in one read
         return
+    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take_fields(c[].head.headers)
     var end = parse_head_at(p, limit, Pointer(to=c[].head).unsafe_origin_cast[MutUntrackedOrigin]())
     if end < 0:
         _head_error(c, -end)
@@ -2348,7 +2356,7 @@ def _in_task_wait(c: ConnPtr, ex: Int) -> Int:
 @always_inline
 def _in_linger(c: ConnPtr) -> Int:
     if not c[].shut:
-        var r = c[].tx.shutdown(c[].src, c[].gen, c[].tx_state)
+        var r = conn_tx(c)[].shutdown(c[].src, c[].gen, c[].tx_state)
         if r == WANT_READ or r == WANT_WRITE:
             var w: Int
             if r == WANT_READ:
@@ -2423,7 +2431,7 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
         elif st == S_H2:
             return h2_step(ca, False)  # the preface just arrived
         else:
-            c[].tx.close(c[].src, c[].gen, c[].tx_state)
+            conn_tx(c)[].close(c[].src, c[].gen, c[].tx_state)
             return 0
         if r == IO_PENDING:
             return IO_PENDING
@@ -2439,7 +2447,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     var cx = _ctx(ctx)
     var tx_state = cx[].tx.open(src, gen, cx[].tx_config)
     var a = alloc(Layout[Conn].single())
-    a.unsafe_ptr().unsafe_write(Conn(src, gen, ctx, cx[].tx, tx_state if tx_state > 0 else 0))
+    a.unsafe_ptr().unsafe_write(Conn(src, gen, ctx, tx_state if tx_state > 0 else 0))
     var addr = Int(a^.unsafe_leak())
     var c = _conn(addr)
     var ex = exec_at(cx[].executor)

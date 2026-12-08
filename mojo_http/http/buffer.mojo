@@ -378,6 +378,11 @@ comptime _POOL_COUNT = 4096
 """Buffers a worker keeps of a size, at most. It's this many only if that many
 were in use at once; below it, a worker with thousands of requests waiting on
 handlers isn't allocating and freeing per request."""
+comptime FIELDS_CAPACITY = 4 * 16
+"""What a list of a request head's fields starts with: four numbers a field
+(`RequestHead.headers`), sixteen fields."""
+comptime _FIELD_LISTS = 1024
+"""Such lists a worker keeps for the next heads, at most (half a megabyte)."""
 comptime _POOL_BYTES = 8 * 1024 * 1024
 """The capacity a worker keeps of the smaller sizes in all, and of the larger
 ones in all. Separate, so a burst of large buffers can't leave small ones with
@@ -405,8 +410,12 @@ struct BufPool(Movable):
     """The buffers of connections gone quiet, _SET to a set (`give_set`), `nsets`
     of them: the next request takes a set whole."""
     var nsets: Int
+    var fields: List[List[Int]]
+    """Lists for a request head's fields (`RequestHead.headers`), left by
+    connections gone quiet: the next head parsed takes one (`take_fields`)."""
 
     def __init__(out self):
+        self.fields = List[List[Int]]()
         self.free = List[List[ByteBuf]](capacity=_CLASSES)
         for _ in range(_CLASSES):
             self.free.append(List[ByteBuf]())
@@ -418,6 +427,25 @@ struct BufPool(Movable):
         self.nsets = 0
 
     @always_inline
+    @always_inline
+    def take_fields(mut self, mut fields: List[Int]):
+        """Give `fields` a list a connection left, if it has no storage and one is
+        here. Without one it stays as it is, and whoever fills it allocates."""
+        if fields.capacity() == 0 and len(self.fields) > 0:
+            fields = self.fields.pop()
+
+    @always_inline
+    def give_fields(mut self, mut fields: List[Int]):
+        """Take `fields`' storage back: it has none afterwards. One that grew past
+        the usual size goes to the allocator, as does one more than `_FIELD_LISTS`."""
+        if fields.capacity() == 0:
+            return
+        var spare = List[Int]()
+        swap(fields, spare)
+        if spare.capacity() == FIELDS_CAPACITY and len(self.fields) < _FIELD_LISTS:
+            spare.clear()
+            self.fields.append(spare^)
+
     def take(mut self, mut buf: ByteBuf, n: Int, reach: Int = _CLASS_REACH):
         """Give `buf` storage if it has none: at least `n` bytes, empty, from at most
         `reach` sizes up. A need that's known exactly (input sized to what arrived) asks
