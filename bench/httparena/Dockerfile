@@ -3,11 +3,12 @@
 # pinned below, by the compiler that commit pins: Mojo 1.2.0 with mojo-http's
 # patches, which `pixi run toolchain-install` downloads from the project's
 # release and holds to its SHA-256. The server is built for the machine the
-# image is built on.
+# image is built on, as mojo-http's own shipped builds are: every function
+# on a 64-byte boundary (docs/BUILDING.md in the repository).
 FROM ubuntu:24.04
 ARG PIXI_VERSION=0.62.2
 ARG MOJO_HTTP_REPO=https://github.com/drobertson-dev/mojo-http
-ARG MOJO_HTTP_COMMIT=f635152429583a4c37723d42ee7aee5ca19e7a8d
+ARG MOJO_HTTP_COMMIT=3f1bb6ce791cc7f29a9e625db26c890b876ed0b1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -22,7 +23,7 @@ RUN git init -q . \
     && pixi install --locked
 RUN pixi run toolchain-install
 COPY server.mojo fortunes.html /src/arena/
-RUN pixi run mojo build -I /src \
+RUN pixi run mojo build --align-functions=64 -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
