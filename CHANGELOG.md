@@ -89,13 +89,36 @@
   is done, where it was held for the connection's life. And the buffer a
   handshake's flight is written to is taken from the worker's pool: it
   grew from nothing and was left there, one a handshake, until the pool
-  was at its limit of 8 MiB a worker. On the development machine, with
-  HttpArena's held-connection load: a million plain connections in 5.70
-  KiB each where they took 6.32, and 400,000 over TLS in 8.09 where they
-  took 9.86; 3.8 KiB of either is the kernel's. CPU a request and
-  latency are as they were, and so are plain requests, HTTP/2 and JSON
-  over TLS at 4,096 connections. `bench/README.md` has the count and
-  what is left.
+  was at its limit of 8 MiB a worker. Last, a TLS session that waits for
+  its peer a second or more after it last did so frees the AEAD context
+  it opens records with (600 bytes), and its next record makes it again
+  from the key, in under a tenth of a microsecond; a session whose
+  requests follow each other never does. The context it seals with is
+  freed too for ChaCha20-Poly1305 and kept for AES-GCM: AWS-LC's holds
+  the nonces it seals to their order and can't be made again
+  mid-stream. On the development machine, with HttpArena's
+  held-connection load: a million plain connections in 5.70 KiB each
+  where they took 6.32, and 400,000 over TLS in 7.51 where they took
+  9.86; 3.8 KiB of either is the kernel's. Plain: CPU a request and
+  latency as they were. TLS: 43.5 us of CPU a request where it was 42.9,
+  the contexts made again. Plain requests, HTTP/2, JSON over TLS and
+  static files over TLS at 4,096 busy connections are as they were.
+  `bench/README.md` has the count and what is left.
+
+- **Fixed: a TLS connection whose first record under a key came from
+  pieces could end a few records later.** A response sent from pieces (a
+  file's bytes behind its head) is sealed by a context of its own, every
+  other record by the AEAD context, and AWS-LC's AES-GCM context for TLS
+  1.3 takes the first record it seals for the stream's first. When that
+  was a later one, it refused the third record it was given, the send
+  failed and the connection was closed. It took a file's answer as the
+  first record under a key: on a session that was sent no ticket (the
+  ticket is otherwise that first record), or straight after a
+  KeyUpdate. The first record under a key now goes through the AEAD
+  context however it is sealed. Found while the change above was read
+  over; `tests/tls/test_record.mojo` has the case. Beside it,
+  `tls_key_update` no longer overwrites the server's traffic secret when
+  the update fails (the connection ended there, so nothing used it).
 
 - **The HttpArena entry runs the held-connection profiles.**
   `bench/httparena/meta.json` lists `connections-1m` and

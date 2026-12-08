@@ -3883,6 +3883,9 @@ workers it would be half a gigabyte.
   and its eleven flags together.
 - The transcript's hash state is freed when the client's Finished is taken.
 - The handshake's output buffer is taken from the pool it goes back to.
+- A session that waits a second or more after it last waited frees the AEAD
+  context of its reading keys, and the next record makes it again from the
+  key (`RecordKeys.park`, `_rest`); see below for why not both.
 
 ### Result
 
@@ -3892,23 +3895,60 @@ server threads), KiB a connection, the server's own share in brackets:
 | | 0.0.6 | now | the board's best |
 |---|---|---|---|
 | plain, 1,000,000 held | 6.32 | 5.70 (1.89) | 4.64 |
-| TLS, 400,000 held | 9.86 | 8.09 (4.24) | 5.35 |
+| TLS, 400,000 held | 9.86 | 7.51 (3.66) | 5.35 |
 
-Every window of both ramps passes, as before; CPU a request is 23.7 us plain
-and 42.9 over TLS, as before, and p50 119 and 151 us. At 4,096 busy
+(TLS was 8.09 before the reading context was freed.) Every window of both
+ramps passes, as before. CPU a request is 23.7 us plain, as before, and 43.5
+over TLS where it was 42.9: the contexts made again, and the allocator behind
+them. p50 is 119 and 154 us (151). At 4,096 busy
 connections, main and this built the same way, four runs of each with the
 order mirrored: plain requests 1,371k requests a second and 1,368k (2,284 and
 2,311 cycles a request), HTTP/2 cleartext 7.38M and 7.49M (2,398 and 2,372),
 JSON over TLS 506k and 510k (18,295 and 18,166). Each is inside the one
-percent that two runs of one build differ by.
+percent that two runs of one build differ by. With the reading context freed,
+against the build before it, eight runs of each: JSON over TLS 520k and 522k
+(17,864 and 17,774 cycles), static files over TLS 260k and 265k (32,495 and
+32,512). Four runs of each had shown 4% between them one way and nothing the
+next time: on the TLS loads here four runs are not enough to tell 2% from
+none.
+
+### The contexts: one of the two
+
+AWS-LC's `EVP_AEAD_CTX` is 600 bytes whatever the cipher, and a session has
+two. The key is kept beside each already (`seal_gather` makes a context of its
+own from it when first used), so a context can be freed and made again: 69 ns
+for AES-128-GCM here, 77 for AES-256-GCM, 14 for ChaCha20-Poly1305.
+
+Not both, though. Made again at record 3 of a stream and given the nonces
+that follow, the AES-GCM contexts for TLS 1.3 (`EVP_aead_aes_128_gcm_tls13`)
+seal records 3 and 4 and refuse 5, 6, 7, 9, 10 and 11. They take the first
+nonce they seal for the stream's first, and refuse a later one that is not
+above the last relative to it: the library's own check that a nonce is never
+used twice. Opening has no such state, and ChaCha20-Poly1305 none either way.
+The state can be carried from one context to another only by two functions
+the library exports and doesn't declare. So a waiting session frees its
+reading context, both for ChaCha20-Poly1305, and `seal_gather`'s own; an
+AES-GCM session keeps the one it seals with.
+
+When: a session that waits for its peer a second or more after it last did so
+(the first wait after the handshake counts). No timer and nothing to walk: a
+session whose requests follow each other never has a second behind it, and one
+with a request every four seconds frees and makes one context a request. What
+this misses is a session that was busy and then stops for good: it keeps its
+contexts until its idle timeout closes it.
+
+The same reading of the library found a fault that was there before: a stream
+whose first record under a key was sealed from pieces left the AEAD context to
+start at a later record, and it refused its third (CHANGELOG). The first
+record under a key now goes through the AEAD context.
 
 ### What is left
 
-Over TLS the two AEAD contexts are now the largest single thing, 1.2 KB a
-connection: AWS-LC's context is that size whatever the cipher. The key is
-kept beside it already, so the contexts of a connection that has gone quiet
-could be freed and made again at its next record; not done, as it changes how
-the record layer holds its keys. `TlsConn` would need 56 bytes less for the
+Over TLS the context an AES-GCM session seals with is 600 bytes that stay.
+Freeing it too would take sealing with the plain AES-GCM context and holding
+nonces to their order here in place of the library (records sealed from pieces
+are outside its check as it is), or the two functions it doesn't declare: not
+done. `TlsConn` would need 64 bytes less for the
 next class down (its key schedule carries a second copy of the suite and the
 hash of nothing: 88 bytes). On the plain side `Conn` needs 96 bytes less for
 the 768 class (a chunked body's decoder is 88 of it, used by few requests),
