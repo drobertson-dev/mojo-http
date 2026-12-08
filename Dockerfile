@@ -30,7 +30,7 @@ RUN pixi install --locked
 COPY . .
 RUN pixi run toolchain-install
 RUN mkdir -p /out/lib \
-    && pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
+    && pixi run sh -c 'mojo build --align-functions=64 -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib "$APP" -o /out/server' \
     && ldd /out/server | awk '$3 ~ /^\/src\// { print $3 }' | xargs -r cp -L -t /out/lib/
 

@@ -55,6 +55,26 @@
   `bench/README.md` has the steps, and why the profile's rate on a small
   machine doesn't show any of it (PostgreSQL is the limit there).
 
+- **The toolchain: `--align-functions=BYTES`, and this project's builds
+  pass 64.** Functions start on 16-byte boundaries, so where one lies
+  within a 64-byte cache line follows the size of everything placed
+  before it, and the same machine code runs at a different speed from one
+  build to the next. That, not added work, was 0.0.6's loss on
+  HttpArena's compressed-JSON load: the compressor's main loop is the
+  same 1,180 instructions byte for byte in 0.0.5 and 0.0.6 and starts at
+  offset 0 of a line in one and 48 in the other (301k requests a second
+  against 284k on the development machine; 295k and 288k at 16 and 32).
+  Neither Mojo's source nor the linker can ask for a function's
+  alignment, so the toolchain has an option for it (patch 0077, the one
+  patch that adds something instead of repairing something; like Clang's
+  `-falign-functions`): every function the program defines starts at a
+  multiple of the bytes given. With 64, 0.0.6's source gives 298k
+  requests a second on that load and this version 299k (296k without: its
+  build has the function 16 bytes into a line); plain requests, JSON over
+  HTTP/2 and static files over HTTP/2 are as they were, and the program
+  is 1.4% larger. The wheel's server and the Docker image are built with
+  it; `docs/BUILDING.md` says when to pass it to a build of your own.
+
 - **The HttpArena entry runs the held-connection profiles.**
   `bench/httparena/meta.json` lists `connections-1m` and
   `connections-1m-tls` (25 tests); the entry's README says what was run

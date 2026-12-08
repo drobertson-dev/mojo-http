@@ -64,6 +64,16 @@ pixi run sh -c 'mojo build -I . -Xlinker -L$CONDA_PREFIX/lib -Xlinker -lcrypto-a
     -Xlinker -rpath -Xlinker $CONDA_PREFIX/lib my_tls_server.mojo -o build/my_tls_server'
 ```
 
+A build you ship or measure can fix where its functions start:
+`--align-functions=64` puts every function of the program on a 64-byte
+boundary, a cache line on x86-64, for about 1.4% more program. Without it
+a function's place within a line follows the size of all the code before
+it, and the same source runs a few percent faster or slower from one
+build to the next (a compression loop here by 6%;
+[the measurements](../bench/README.md)). The wheel's server and the Docker
+image are built with it. It is an option of this project's toolchain;
+Modular's `mojo` has none.
+
 ### Depending on it without the source
 
 Two conda packages. `mojo-http-toolchain` is the compiler: the pinned

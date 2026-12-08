@@ -27,15 +27,17 @@ cp python/pyproject.toml python/README.md LICENSE "$PKG/"
 cp python/mojo_http_asgi/*.py "$PKG/mojo_http_asgi/"
 # For a baseline machine, not this one (mojo build targets the host's CPU and
 # OS release): Apple silicon from the M1 on macOS 13 (as Modular's own
-# wheels), Graviton2-class ARM64 (ARMv8.2), x86-64-v3 (AVX2). WHEEL_TARGET
-# overrides.
+# wheels), Graviton2-class ARM64 (ARMv8.2), x86-64-v3 (AVX2) with every
+# function on a cache line's boundary, so that a release's speed does not
+# follow where its functions happened to fall (docs/BUILDING.md; measured
+# on x86-64 only so far). WHEEL_TARGET overrides.
 case $(uname -s)-$(uname -m) in
     Darwin-arm64)
         TARGET="--target-triple arm64-apple-macosx13.0 --target-cpu apple-m1"
         export MACOSX_DEPLOYMENT_TARGET=13.0 # the linker's minimum release
         ;;
     Linux-aarch64) TARGET="--target-cpu neoverse-n1" ;;
-    Linux-x86_64) TARGET="--target-cpu x86-64-v3" ;;
+    Linux-x86_64) TARGET="--target-cpu x86-64-v3 --align-functions=64" ;;
     *) TARGET= ;;
 esac
 TARGET=${WHEEL_TARGET:-$TARGET}

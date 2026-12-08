@@ -3713,7 +3713,49 @@ section). In a trial build of the compiler that puts every function on a
 64-byte boundary, 0.0.6's source gives 300.3k requests a second and 79.4k cycles
 a request on json-comp (its ordinary build: 284.6k and 85.0k), nothing else
 measured moves (baseline, json-h2c, static-h2), and the program is 1.4% larger.
-That is a change to the toolchain, not made here.
+
+### `--align-functions=64` (2026-12-08)
+
+The trial became an option of the toolchain (patch 0077, `toolchain/NOTES.md`):
+`mojo build --align-functions=64` starts every function the program defines
+at a multiple of 64 bytes. The server's assembly without the option is byte
+for byte what the toolchain before it gives, and with it differs in one line
+a function, its alignment (1,220 of them). In the linked program all but
+four of some 1,230 functions start on a 64-byte boundary; the four are in
+objects the linker adds (`_start`, `_fini`, `deregister_tm_clones`,
+`__udivti3`).
+
+json-comp at 4,096 connections, two passes of two runs each, the order
+mirrored, counters for the server's user side:
+
+| | Requests a second | Cycles a request | `Deflater.compress` starts at (mod 64) |
+|---|---|---|---|
+| 0.0.6 | 278.3k | 86.2k | 48 |
+| 0.0.6 with the option | 298.2k | 79.7k | 0 |
+| main (`94cbc7a`) | 296.5k | 80.6k | 16 |
+| main with the option | 299.0k | 79.6k | 0 |
+
+Main's own build shows the lottery as well: two commits on from 0.0.6 the
+same function falls 16 bytes into a line and not 48, and the profile is 6%
+faster with nothing in its path changed. The option is what keeps the next
+commit from moving it again. The wheel's server and the Docker image are
+built with it, and a comparison of two builds on this page from here on is
+made with it, so that a difference is the code's.
+
+The table is from the compiler as it was being changed. The toolchain as
+released (`931cd5138c59`) gives the same on the branch's own source: 295.7k
+requests a second without the option and 298.7k with it (80.7k and 79.6k
+cycles a request).
+
+The other loads, main without and with the option (four runs of each, the
+order mirrored), in thousands of requests a second: baseline 1,370 and 1,375;
+JSON over HTTP/2 2,898 and 2,883; static files over TLS 337.1 and 337.6; JSON
+over TLS 582.0 and 586.7; fortunes with four workers 120.8 and 124.3 (78.1k
+cycles a request against 80.6k). Static files over HTTP/2 at 1,024
+connections and async-db each run in two modes here whatever the build (a
+server's first run 888 and its second 965; PostgreSQL's 95 and 110), and each
+build gives the same rate and the same cycles a request in either. The
+program is 1.4% larger (2,122,560 bytes against 2,093,888).
 
 ### Fortunes: a page at half the cost
 
