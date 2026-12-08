@@ -91,6 +91,38 @@ def test_response_round_trip() raises:
     assert_true(out.readable() < 60, String(out.readable(), " bytes"))
 
 
+def test_a_value_sent_plain_reads_back_the_same() raises:
+    # A response's date goes as it is (`plain`), not Huffman-coded: seven bytes
+    # more, and no code for the client to undo on every response. The field is
+    # the same literal otherwise: the static name `date` (index 6), no Huffman
+    # flag, the length, the value's own bytes; and it decodes to the same.
+    var t = QpackTables()
+    var date = "Tue, 08 Dec 2026 21:30:00 GMT"
+    var coded = ByteBuf(64)
+    qpack_begin(coded)
+    var prefix = coded.readable()
+    field(coded, t, "date", date)
+    var plain = ByteBuf(64)
+    qpack_begin(plain)
+    qpack_field(plain, t, Int("date".unsafe_ptr()), 4, Int(date.unsafe_ptr()), date.byte_length(), plain=True)
+    assert_equal(decoded(t, as_list(coded)), "date: Tue, 08 Dec 2026 21:30:00 GMT\n")
+    assert_equal(decoded(t, as_list(plain)), "date: Tue, 08 Dec 2026 21:30:00 GMT\n")
+    assert_equal(coded.readable() - prefix, 2 + 22)
+    assert_equal(plain.readable() - prefix, 2 + 29)
+    var wire = as_list(plain)
+    assert_equal(Int(wire[prefix]), 0x56)  # a literal, its name static entry 6
+    assert_equal(Int(wire[prefix + 1]), 29)  # no Huffman flag, 29 bytes
+    assert_equal(text(plain, prefix + 2, 29), date)
+    # A value the code doesn't shorten is plain either way.
+    var same = ByteBuf(64)
+    qpack_begin(same)
+    field(same, t, "content-length", "7")
+    var also = ByteBuf(64)
+    qpack_begin(also)
+    qpack_field(also, t, Int("content-length".unsafe_ptr()), 14, Int("7".unsafe_ptr()), 1, plain=True)
+    assert_equal(text(same, 0, same.readable()), text(also, 0, also.readable()))
+
+
 def test_refused() raises:
     var t = QpackTables()
     var failed = String("ERR ", QPACK_DECOMPRESSION_FAILED)

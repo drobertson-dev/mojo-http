@@ -3955,3 +3955,91 @@ the 768 class (a chunked body's decoder is 88 of it, used by few requests),
 and the leaders' figures say that a record this size is the difference: a
 connection that waits needs perhaps a third of `Conn`, and the rest is one
 request's state.
+
+## HTTP/3: what the client pays for (2026-12-08)
+
+HttpArena's run of 0.0.5 has this server at 78% of the best on both HTTP/3
+profiles (baseline-h3 6.66M requests a second against 8.55M; static-h3 14.4
+GB/s against 18.4), and nobody's server busy: ours used 25 of its 64 threads
+on baseline-h3, the leader's 19. The load is h2load with ngtcp2 and nghttp3:
+64 connections, 64 requests in flight on each, one connection a client thread.
+
+Here, in a network namespace with loopback at the official MTU of 1500, eight
+server threads and eight for h2load, against the leader's current entry (valk,
+built from HttpArena's main):
+
+| baseline-h3 | this server (0.0.7) | valk |
+|---|---|---|
+| 64 connections, 8 client threads | 2.25M | 2.52M |
+| 8 connections, one a client thread | 1.19M | 1.53M |
+
+### Two limits, neither the server's CPU
+
+With eight connections a client thread, h2load uses all eight of its cores
+and the rate is what it can take: about 3,000 ns of its own time a request.
+Sampled while it ran against each server (it runs as this user for that, and
+its libraries' symbols come from the image), its time a request differs in
+two places only:
+
+- `nghttp3_qpack_huffman_decode`, 2.85% of its time with this server and none
+  with valk: our `date`, 29 bytes Huffman-coded to 22, undone for every
+  response. valk sends its date as it is.
+- everything that runs once a field (the decoder's read, nghttp3's checks,
+  h2load's own callback, which looks its stream up in a hash table for each):
+  150 to 240 ns a field. We send four (`:status`, `date`, `content-length`,
+  `content-type`), valk three: its answers carry no `content-type`.
+
+And its own figures showed a third: a request took 1.46 ms on average, which
+at 2.26M a second is 3,300 in flight where 4,096 were asked for. This server
+allowed a client 100 open streams and counts a stream until its response is
+acknowledged; the client acknowledges every other packet, a packet carries 25
+to 30 responses, so the streams answered and not yet acknowledged used up the
+36 spare ones and the client waited for MAX_STREAMS.
+
+With one connection a client thread neither side is busy (the client five
+cores of eight, the server under three): the rate is 64 divided by the time a
+batch takes to come back, and there the server's own time for the batch
+counts. Ours was 1.9 us of CPU a request, valk's 1.44.
+
+### What changed
+
+- 256 streams where there were 100: full concurrency (request time 1.72 ms at
+  2.37M a second); 1,024 does no more.
+- The date goes as it is: 31 bytes of field where there were 24.
+- The date's field is coded once a second and kept; a handler's fields that
+  are the bytes of the response before are not coded again (the static
+  table's lookup for each was 8% of the server's time).
+
+Four runs of each, the order mirrored:
+
+| | before | after | valk |
+|---|---|---|---|
+| baseline-h3, 64 connections on 8 threads | 2.25M | 2.39M | 2.52M |
+| baseline-h3, 8 connections, one a thread | 1.19M | 1.35M | 1.53M |
+| the server's cycles a request (64 connections) | 7,650 | 7,100 | |
+| static-h3, 64 connections | 462k | 455k | 487k |
+
+By itself the limit was worth 4.7% at 64 connections and the plain date 1.3%
+more.
+
+### What is left
+
+With 64 connections the 5% to valk is the `content-type` its answers don't
+have. With one connection a thread it is the server's time: an HTTP/3 request
+costs 7,100 cycles of our own code here, three times an HTTP/2 one, and 2% of
+it is cryptography. The profile's larger items: `h3_turn` with what is
+inlined into it (11%), the Huffman decoding of the request's own fields (8%:
+path, authority and user-agent arrive coded), `build_request_head` (7%), the
+QUIC stream's send buffer and packet filling (4% each), the bookkeeping of
+what a sent packet carried (4%). Visiting only the streams that something
+came for, in place of every stream of the connection each turn, was tried and
+changed nothing: the time in `h3_turn` is the requests' own.
+
+Not done: QPACK's dynamic table. It would make the date one byte, but the
+client's cost for a field is mostly not its bytes, and the plain date has
+most of what there was to have.
+
+static-h3's official distance (everyone but the leader at 14 to 15 GB/s) does
+not show here: with 64 connections the client is the limit for both servers
+(7.0 and 7.4 GB/s), and with one connection a thread this server is ahead
+(4.2 GB/s against 3.6 and less).

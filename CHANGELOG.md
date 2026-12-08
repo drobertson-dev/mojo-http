@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **HTTP/3: a client gets the streams it asks for, and pays less for each
+  response.** A client may have 256 request streams open on a connection
+  where it had 100. A stream counts until its response is acknowledged,
+  not until it is sent, and a client acknowledges every other packet: with
+  100, a client that wanted 64 requests in flight (HttpArena's load) had
+  81% of them and waited on MAX_STREAMS for the rest. A response's `date`
+  goes as it is and not Huffman-coded: the code saved seven bytes of it,
+  and undoing it for every response was the largest single item in the
+  load generator's profile. And the server no longer codes the same fields
+  again for every response: the date's field is coded once a second, and a
+  handler's fields that are byte for byte the last response's take that
+  response's coding. On the development machine, HttpArena's baseline over
+  HTTP/3: 6% more requests a second with 64 connections on eight client
+  threads (the client is the limit there), 13% more with one connection a
+  client thread (the official run's layout, where a batch's turnaround is),
+  and 7% fewer cycles a request in the server. Static files over HTTP/3
+  are as they were. `bench/README.md` has the measurements and what the
+  rest of the distance is.
+
 ## 0.0.7 (2026-12-08)
 
 A TLS fix, and a round of measured work on what a request and a held

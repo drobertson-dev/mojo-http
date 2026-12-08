@@ -275,8 +275,10 @@ def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: L
     return QPACK_OK
 
 
-def _append_string(mut out: ByteBuf, t: QpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool):
-    var coded = t.huff.huffman_length(src, n, lower)
+def _append_string(
+    mut out: ByteBuf, t: QpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, plain: Bool = False
+):
+    var coded = n if plain else t.huff.huffman_length(src, n, lower)
     if coded < n:
         _append_int(out, coded, prefix, flags | (1 << prefix))
         t.huff.huffman_encode(src, n, lower, out)
@@ -333,8 +335,11 @@ def qpack_status(mut out: ByteBuf, t: QpackTables, status: Int):
     out.append_byte(UInt8(48 + status % 10))
 
 
-def qpack_field(mut out: ByteBuf, t: QpackTables, name: Int, name_len: Int, value: Int, value_len: Int):
-    """One field; its name lowercased (HTTP/3's are, RFC 9114 4.2)."""
+def qpack_field(
+    mut out: ByteBuf, t: QpackTables, name: Int, name_len: Int, value: Int, value_len: Int, plain: Bool = False
+):
+    """One field; its name lowercased (HTTP/3's are, RFC 9114 4.2). `plain`: its
+    value as it is, not Huffman-coded."""
     var name_index = -1
     var exact = t.find(name, name_len, value, value_len, name_index)
     if exact >= 0:
@@ -342,7 +347,7 @@ def qpack_field(mut out: ByteBuf, t: QpackTables, name: Int, name_len: Int, valu
         return
     if name_index >= 0:
         _append_int(out, name_index, 4, 0x50)
-        _append_string(out, t, value, value_len, 7, 0, False)
+        _append_string(out, t, value, value_len, 7, 0, False, plain)
         return
     _append_string(out, t, name, name_len, 3, 0x20, True)
     _append_string(out, t, value, value_len, 7, 0, False)

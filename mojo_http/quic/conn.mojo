@@ -162,8 +162,12 @@ from .sendbuf import SendBuffer
 
 comptime CID_LEN = 8
 """The length of this server's connection IDs."""
-comptime MAX_STREAMS = 100
-"""Bidirectional streams the client may have open at once."""
+comptime MAX_STREAMS = 256
+"""Bidirectional streams the client may have open at once. A stream counts
+until its response is acknowledged, not until it is sent, and a client
+acknowledges every other packet: with 100 here a client that wanted 64 requests
+in flight had 81% of them, waiting for the rest on MAX_STREAMS
+(bench/README.md, "HTTP/3: what the client pays for")."""
 comptime MAX_UNI_STREAMS = 16
 comptime STREAM_WINDOW = 1 << 20
 comptime CONN_WINDOW = 16 << 20

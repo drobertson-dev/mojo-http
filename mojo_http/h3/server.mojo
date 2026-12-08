@@ -293,6 +293,16 @@ struct H3Env(Movable):
     var orphan_ctx: List[Int]
     """Each orphan's request context (same index): kept as it was until the task has
     returned, since the handler may still hold views into its buffers."""
+    var date_second: Int
+    var date_coded: ByteBuf
+    """The date field as it goes into a field section, for the second
+    `date_second` (the server context's `DateCache.second`; -1: none yet):
+    coded once a second, not once a response."""
+    var fields_plain: ByteBuf
+    var fields_coded: ByteBuf
+    """The handler's fields last coded, as `Response.header` wrote them, and
+    their coding: a response whose fields are those bytes again (most are: one
+    route's answers differ in their body) takes the coding as it is."""
 
     def __init__(out self, cx: Int):
         self.cx = cx
@@ -301,6 +311,10 @@ struct H3Env(Movable):
         self.spare = List[Int]()
         self.orphans = List[RawTask]()
         self.orphan_ctx = List[Int]()
+        self.date_second = -1
+        self.date_coded = ByteBuf(64)
+        self.fields_plain = ByteBuf(0)
+        self.fields_coded = ByteBuf(0)
 
     def __deinit__(deinit self):
         for i in range(len(self.pool)):
@@ -450,19 +464,54 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
     qpack_begin(hb[])
     qpack_status(hb[], t[], code)
     cx[].date.update(exec_at(cx[].executor)[].now())
-    # The cached line is "Date: <29 characters>\r\n".
+    var env = EnvPtr(unsafe_from_address=h[].env)
     if cx[].date.enabled:
-        qpack_field(hb[], t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8)
+        if env[].date_second != cx[].date.second:
+            # The cached line is "Date: <29 characters>\r\n". Its value goes as it
+            # is, not Huffman-coded: the code would save seven bytes of it, and
+            # the client would undo it for every response it reads (h2load spent
+            # 3% of its time there, more than in any other one function).
+            env[].date_coded.clear()
+            qpack_field(
+                env[].date_coded, t[], Int("date".ptr()), 4, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, plain=True
+            )
+            env[].date_second = cx[].date.second
+        hb[].append(env[].date_coded.read_ptr(), env[].date_coded.readable())
     if length >= 0:
         h[].num.clear()
         h[].num.append_int(length)
         qpack_field(hb[], t[], Int("content-length".ptr()), 14, h[].num.read_ptr(), h[].num.readable())
-    _encode_fields(hb, t, sc[].resp_headers.read_ptr(), sc[].resp_headers.readable())
+    var fields = sc[].resp_headers.read_ptr()
+    var fields_len = sc[].resp_headers.readable()
+    if fields_len > 0 and fields_len <= _FIELDS_MEMO:
+        if not _same_bytes(fields, fields_len, env[].fields_plain.read_ptr(), env[].fields_plain.readable()):
+            env[].fields_plain.clear()
+            env[].fields_plain.append(fields, fields_len)
+            env[].fields_coded.clear()
+            var coded = Pointer(to=env[].fields_coded).unsafe_origin_cast[MutUntrackedOrigin]()
+            _encode_fields(coded, t, fields, fields_len)
+        hb[].append(env[].fields_coded.read_ptr(), env[].fields_coded.readable())
+    else:
+        _encode_fields(hb, t, fields, fields_len)
     var i = _qstream(q, hs[].id)
     if i >= 0:
         _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
     hs[].head_sent = True
     sc[].head_out = True
+
+
+comptime _FIELDS_MEMO = 512
+"""The handler's fields are remembered with their coding up to this many bytes
+(`H3Env.fields_plain`)."""
+
+
+def _same_bytes(a: Int, a_len: Int, b: Int, b_len: Int) -> Bool:
+    if a_len != b_len:
+        return False
+    for i in range(a_len):
+        if _b(a + i) != _b(b + i):
+            return False
+    return True
 
 
 def _encode_fields(hb: Pointer[ByteBuf, MutUntrackedOrigin], t: Pointer[QpackTables, MutUntrackedOrigin], start: Int, n: Int):
