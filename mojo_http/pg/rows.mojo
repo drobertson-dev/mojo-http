@@ -175,7 +175,7 @@ struct Rows(Movable, Sized):
         if at >= 0:
             start = self.cells.unsafe_get(at)
             n = max(self.cells.unsafe_get(at + 1), 0)
-        return Span[UInt8, origin_of(self.data)](unsafe_ptr=self.data.unsafe_ptr() + start, length=n)
+        return Span[UInt8, origin_of(self.data)](unsafe_ptr=self.data.unsafe_ptr().unsafe_offset(start), length=n)
 
     def text(ref self, r: Int, c: Int) -> StringSpan[origin_of(self.data)]:
         """The cell as text ("" for NULL), a view as `bytes` is."""

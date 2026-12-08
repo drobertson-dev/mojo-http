@@ -96,7 +96,21 @@ for f in $FILES; do
         failed=$((failed + 1))
     fi
 done
+# The library builds without a warning. One of its own in a test's build
+# (made now or kept) fails the run; a test file's own warnings do not.
+warned=
+for f in $FILES; do
+    name=$(echo "$f" | tr '/' '_' | sed 's/\.mojo$//')
+    [ -f "$OUT/$name.build.log" ] || continue
+    warned="$warned$(grep -E '(^|/)(mojo_http|http_app|http_client)/[^ :]*:[0-9]+:[0-9]+: warning:' "$OUT/$name.build.log" | sed -E 's#^.*/((mojo_http|http_app|http_client)/)#\1#')
+"
+done
+warned=$(printf '%s' "$warned" | grep . | sort -u)
+if [ -n "$warned" ]; then
+    echo "LIBRARY WARNINGS:"
+    printf '%s\n' "$warned" | sed 's/^/  /'
+fi
 # A skipped test did not run here (no io_uring buffer ring on this kernel,
 # say): it is counted where it is seen, not among the passes.
-echo "== $((total - failed))/$total test files passed$([ $skipped -gt 0 ] && echo ", $skipped test(s) skipped")"
-[ $failed -eq 0 ]
+echo "== $((total - failed))/$total test files passed$([ $skipped -gt 0 ] && echo ", $skipped test(s) skipped")$([ -n "$warned" ] && echo "; the library has warnings (above)")"
+[ $failed -eq 0 ] && [ -z "$warned" ]
