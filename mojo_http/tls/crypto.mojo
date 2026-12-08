@@ -358,8 +358,15 @@ struct HashState(Movable):
         """(Re)start hashing with `digest`, from nothing."""
         return self._ctx != 0 and external_call["EVP_DigestInit_ex", c_int](self._ctx, digest, 0) == 1
 
+    def end(mut self):
+        """Give the state back: for a transcript that is complete. From here on
+        `start` and `update` fail and `current` reports -1, as for a state there
+        was no memory for."""
+        external_call["EVP_MD_CTX_free", NoneType](self._ctx)  # takes a null
+        self._ctx = 0
+
     def update(self, data: Int, n: Int) -> Bool:
-        return external_call["EVP_DigestUpdate", c_int](self._ctx, data, n) == 1
+        return self._ctx != 0 and external_call["EVP_DigestUpdate", c_int](self._ctx, data, n) == 1
 
     def current(self, dst: Int) -> Int:
         """The hash of everything so far, into `dst`, leaving this state
@@ -370,6 +377,8 @@ struct HashState(Movable):
         """The hash of everything so far followed by `n` more bytes, leaving
         this state unchanged (for a PSK binder over a truncated ClientHello):
         the length, or -1."""
+        if self._ctx == 0:
+            return -1
         var copy = external_call["EVP_MD_CTX_new", Int]()
         if copy == 0:
             return -1
