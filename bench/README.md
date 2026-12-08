@@ -3808,3 +3808,109 @@ and 258k (129.2).
 async-db, the other profile on the client: 89,800 instructions a request become
 60,600 and 67,100 cycles 56,200; its rate here is PostgreSQL's too (68.0k and
 68.3k).
+
+## What a held connection keeps (2026-12-08)
+
+HttpArena's `connections-1m` and `connections-1m-tls` hold a million
+keep-alive connections with a request on each every four seconds, and a
+quarter of their score is memory a connection: the server container's, which
+includes what the kernel keeps for its sockets. Measured here on 0.0.6 (a
+million plain, 400,000 over TLS: this machine has 24 GB): 6.32 and 9.86 KiB.
+The board's best are 4.64 and 5.35.
+
+### Whose memory it is
+
+The container's memory by kind (`memory.stat`) at 100,000 plain connections:
+283 MiB anonymous, 383 MiB kernel (374 of it slab). So 3.8 to 3.9 KiB a
+connection is the kernel's: a TCP socket, its inode, its file and the
+io_uring request waiting on it. Another entry's server on this machine has
+the same 388 MiB. No entry on the board is under 4.6 KiB, so the leaders keep
+under a kilobyte of their own a plain connection, and the server's share is
+the part to work on: 2.5 KiB plain, about 6 over TLS.
+
+### Counted, block by block
+
+Mojo's heap is not glibc's. The runtime has a TCMalloc of its own behind
+`KGEN_CompilerRT_AlignedAlloc`, and only AWS-LC allocates with `malloc`; a
+different `malloc` preloaded changes nothing, which is what a trial of one
+had shown the day before without saying why. A small library preloaded into
+the server (it interposes both, keeps each live block's size, and writes a
+histogram of live blocks by size every two seconds) gives, at 100,000
+connections, the blocks that number one a connection:
+
+| Bytes asked | What | Allocator's class |
+|---|---|---|
+| 944 | the connection's record (`Conn`) | 1,024 |
+| 512 | the list of the last head's fields (64 numbers) | 512 |
+| 328 | the socket's record (`IoSource`) | 336 |
+| 192 | its task's record | 192 |
+| 120 | its task's frame | 128 |
+| 8 | its task's result | 8 |
+
+and over TLS, besides those:
+
+| Bytes asked | What | From |
+|---|---|---|
+| 1,752 | the session's record (`TlsConn`) | Mojo's heap, class 1,792 |
+| 2 x 600 | the two AEAD contexts | AWS-LC |
+| 120 + 56 | the transcript's hash state | AWS-LC |
+| 2 x 32 | the two keys | Mojo's heap |
+
+The workers' tables (operation slots, timers, the registry) add about 280
+bytes a connection at this count. One more line stood out: 32,622 live
+blocks of 2,048 bytes in the TLS listener, which is its eight workers' pools
+full of them. A handshake's flight was written to a buffer that grew from
+nothing and was given to the pool when the connection first waited, and
+nothing took such a buffer out again; a worker's pool keeps 8 MiB of small
+buffers, so that is what each came to hold. 64 MiB here; on a machine with 64
+workers it would be half a gigabyte.
+
+### What changed
+
+- The list of fields goes to the worker's pool when the connection waits with
+  nothing buffered, with its buffers, and `_head_arrived` takes one before it
+  parses. Freeing it and allocating it again a request was tried first: 515
+  more instructions and 13% more cycles a request on plain requests at 4,096
+  connections (an allocator call is about 250 instructions from here). The
+  pool: 150 more instructions, the same cycles, two fewer cache misses.
+- `Conn` carried its transport's ten functions, always its context's own. It
+  reads them there (`conn_tx`): 864 bytes, the 896 class.
+- `TlsConn` is 952 bytes, the 1,024 class: the protocol chosen and the server
+  name as lists (256 bytes each were set aside), the client's certificate
+  parsed when first asked for (168 bytes of empty strings and lists
+  otherwise), a QUIC session's own state in a record a QUIC session makes,
+  and its eleven flags together.
+- The transcript's hash state is freed when the client's Finished is taken.
+- The handshake's output buffer is taken from the pool it goes back to.
+
+### Result
+
+`conn.sh` (upstream's `conn_hold.py`, a private network namespace, eight
+server threads), KiB a connection, the server's own share in brackets:
+
+| | 0.0.6 | now | the board's best |
+|---|---|---|---|
+| plain, 1,000,000 held | 6.32 | 5.70 (1.89) | 4.64 |
+| TLS, 400,000 held | 9.86 | 8.09 (4.24) | 5.35 |
+
+Every window of both ramps passes, as before; CPU a request is 23.7 us plain
+and 42.9 over TLS, as before, and p50 119 and 151 us. At 4,096 busy
+connections, main and this built the same way, four runs of each with the
+order mirrored: plain requests 1,371k requests a second and 1,368k (2,284 and
+2,311 cycles a request), HTTP/2 cleartext 7.38M and 7.49M (2,398 and 2,372),
+JSON over TLS 506k and 510k (18,295 and 18,166). Each is inside the one
+percent that two runs of one build differ by.
+
+### What is left
+
+Over TLS the two AEAD contexts are now the largest single thing, 1.2 KB a
+connection: AWS-LC's context is that size whatever the cipher. The key is
+kept beside it already, so the contexts of a connection that has gone quiet
+could be freed and made again at its next record; not done, as it changes how
+the record layer holds its keys. `TlsConn` would need 56 bytes less for the
+next class down (its key schedule carries a second copy of the suite and the
+hash of nothing: 88 bytes). On the plain side `Conn` needs 96 bytes less for
+the 768 class (a chunked body's decoder is 88 of it, used by few requests),
+and the leaders' figures say that a record this size is the difference: a
+connection that waits needs perhaps a third of `Conn`, and the rest is one
+request's state.

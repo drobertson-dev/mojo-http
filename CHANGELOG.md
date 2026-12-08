@@ -75,6 +75,28 @@
   is 1.4% larger. The wheel's server and the Docker image are built with
   it; `docs/BUILDING.md` says when to pass it to a build of your own.
 
+- **A connection that waits holds less memory.** Counted block by block
+  with an interposer on the allocator, a plain connection between
+  requests kept 2,104 bytes of the server's own and a TLS one 3,192 more.
+  A waiting connection's list of header fields (512 bytes) now goes to
+  its worker's pool, as its buffers do, and the next head parsed takes
+  one from there. The connection's record no longer carries a copy of
+  its transport's ten functions. A TLS session's record is 952 bytes,
+  from 1,752: the protocol chosen and the server name are lists, where
+  each had 256 bytes set aside; a client's certificate is parsed when
+  first asked for; what only a session over QUIC keeps is in a record of
+  its own. The handshake's transcript hash is freed when the handshake
+  is done, where it was held for the connection's life. And the buffer a
+  handshake's flight is written to is taken from the worker's pool: it
+  grew from nothing and was left there, one a handshake, until the pool
+  was at its limit of 8 MiB a worker. On the development machine, with
+  HttpArena's held-connection load: a million plain connections in 5.70
+  KiB each where they took 6.32, and 400,000 over TLS in 8.09 where they
+  took 9.86; 3.8 KiB of either is the kernel's. CPU a request and
+  latency are as they were, and so are plain requests, HTTP/2 and JSON
+  over TLS at 4,096 connections. `bench/README.md` has the count and
+  what is left.
+
 - **The HttpArena entry runs the held-connection profiles.**
   `bench/httparena/meta.json` lists `connections-1m` and
   `connections-1m-tls` (25 tests); the entry's README says what was run
