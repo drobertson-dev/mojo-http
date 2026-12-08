@@ -153,6 +153,88 @@ def test_escape_html_every_position() raises:
                 assert_equal(String(unsafe_from_utf8=Span(o)), _reference_escape(b), String("n ", n, " at ", at))
 
 
+def test_escape_html_long_and_dense() raises:
+    # Past the sixteen-byte windows: every length to 100 with specials
+    # spread by a small generator (none, a few, most of the bytes), onto
+    # output that already holds something and has no room to spare, and
+    # text that is nothing but specials (six bytes out for each in).
+    var specials = [UInt8(38), UInt8(60), UInt8(62), UInt8(34), UInt8(39)]
+    var seed = 12345
+    for n in range(101):
+        for density in [0, 3, 17, 60, 100]:
+            var b = List[UInt8](length=n, fill=UInt8(120))
+            for i in range(n):
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                if (seed >> 8) % 100 < density:
+                    b[i] = specials[(seed >> 16) % 5]
+                else:
+                    b[i] = UInt8(97 + (seed >> 20) % 26)
+            var o = List[UInt8](capacity=3)
+            o.append(UInt8(62))
+            o.append(UInt8(62))
+            o.append(UInt8(32))
+            escape_html(Int(b.unsafe_ptr()), n, o)
+            assert_equal(String(unsafe_from_utf8=Span(o)), String(">> ", _reference_escape(b)), String("n ", n, " density ", density))
+    var quotes = List[UInt8](length=4000, fill=UInt8(34))
+    var out = List[UInt8]()
+    escape_html(Int(quotes.unsafe_ptr()), len(quotes), out)
+    assert_equal(len(out), 6 * 4000)
+    assert_equal(String(unsafe_from_utf8=Span(out)), _reference_escape(quotes))
+
+
+@fieldwise_init
+struct Line(Copyable):
+    var n: Int
+    var name: String
+    var text: TextRef
+
+
+@fieldwise_init
+struct Lines(Copyable):
+    var lines: List[Line]
+    var maybe: List[Optional[Line]]
+    var nums: List[Int]
+
+
+comptime _LONG = "\"quoted\" & <tagged> text, longer than one window of sixteen bytes: it's true"
+
+
+def test_fields_in_a_loop() raises:
+    # A loop's item's fields are written straight from the item: a String,
+    # a text ref and an integer, escaped and with v-html. Around them,
+    # static text of every length from none to forty bytes (up to sixteen
+    # are moved as sixteen, more are copied), and integers of every size.
+    # Then a loop over values that aren't addresses (integers, with their
+    # index) and one whose items may be none (the general way).
+    var long_text = String(_LONG)
+    var data = Lines(List[Line](), List[Optional[Line]](), List[Int]())
+    var ns = [0, 7, -1, 10, 99, 100, 12345678901234, -9223372036854775807 - 1, 9223372036854775807]
+    for n in ns:
+        data.lines.append(Line(n, String("n<", n, ">"), TextRef(long_text)))
+    data.maybe.append(Line(1, "one", TextRef("1")))
+    data.maybe.append(None)
+    data.nums.append(5)
+    data.nums.append(-6)
+    var escaped = _reference_escape(List[UInt8](long_text.as_bytes()))
+    for pad in range(41):
+        var gap = String()
+        for _ in range(pad):
+            gap += "-"
+        var t = Template[Lines].parse(
+            String("<i v-for=\"l in lines\">{{ l.n }}", gap, "{{ l.name }}", gap, "<b v-html=\"l.text\"></b>", gap, "{{ l.text }}</i>"),
+            "lines.html",
+        )
+        var want = String()
+        for n in ns:
+            want += String("<i>", n, gap, "n&lt;", n, "&gt;", gap, "<b>", long_text, "</b>", gap, escaped, "</i>")
+        assert_equal(t.render(data), want, String("pad ", pad))
+    var t2 = Template[Lines].parse(
+        "<i v-for=\"(v, i) in nums\">{{ i }}:{{ v }};</i><u v-for=\"m in maybe\">[{{ m.name }}]</u>", "lines.html"
+    )
+    assert_equal(t2.render(data), "<i>0:5;</i><i>1:-6;</i><u>[one]</u><u>[]</u>")
+    _ = long_text^
+
+
 def test_conditions() raises:
     var src = "<p v-if=\"count > 5\">many</p>\n  <p v-else-if=\"count > 2\">some</p>\n<p v-else>few</p>!"
     assert_equal(render(src), "<p>some</p>!")

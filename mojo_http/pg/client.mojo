@@ -217,7 +217,7 @@ from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .auth import SCRAM_SHA_256, Scram, md5_password, new_nonce
-from .rows import Batch, BatchRows, Params, Rows
+from .rows import Batch, BatchRows, Params, Rows, rows_add
 from mojo_http.platform.clock import deadline_after, ms_to_ns, scaled
 from .wire import (
     AUTH_CLEARTEXT,
@@ -294,6 +294,10 @@ comptime RETRY_NS = 100_000_000
 doubled for each failure after."""
 comptime RETRY_MAX_NS = 5_000_000_000
 """The most that wait grows to."""
+comptime _EXPECT_MAX = 256 * 1024
+"""The most room a statement's next result is given ahead of its rows, by
+what its last one took (`Rows.expect`): a result larger than this grows
+into the rest as any does."""
 comptime LIMIT_HOLD_NS = 15_000_000_000
 """How long a worker keeps to the lower cap a server's refusal (53300)
 gave it, before `max_conns` is the cap again."""
@@ -591,6 +595,9 @@ struct _Worker(Movable):
     var stmts: Dict[String, Int]
     var stmt_sql: List[String]
     var stmt_desc: List[List[UInt8]]
+    var stmt_rows: List[Int]
+    """Two for each statement: the bytes and the cells its last result held
+    (`Rows.expect`)."""
     var stmt_names: List[String]
     var leased: Int
     """Connections set aside for transactions (`begin`): not in `conns`,
@@ -618,6 +625,7 @@ struct _Worker(Movable):
         self.stmts = Dict[String, Int]()
         self.stmt_sql = List[String]()
         self.stmt_desc = List[List[UInt8]]()
+        self.stmt_rows = List[Int]()
         self.stmt_names = List[String]()
         self.leased = 0
         self.lease_waiters = List[Int]()
@@ -723,6 +731,8 @@ def _stmt_index(w: _WorkerPtr, sql: StringSpan) -> Int:
     w[].stmt_names.append(String("mojo_s", k))
     w[].stmt_sql.append(key.copy())
     w[].stmt_desc.append(List[UInt8]())
+    w[].stmt_rows.append(0)
+    w[].stmt_rows.append(0)
     w[].stmts[key^] = k
     return k
 
@@ -1801,8 +1811,15 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
             else:
                 # A row with no description in force isn't one of this
                 # statement's: every statement is described before it runs.
-                var described = _described_columns(c, q)
-                if described < 0 or not q[].rows.add_row(p, n, described):
+                # The first row is held to the description's count, the
+                # rest to the first's (`rows_add`).
+                var described = q[].rows.columns
+                if q[].rows.count == 0:
+                    described = _described_columns(c, q)
+                    if q[].stmt >= 0:
+                        ref was = _worker(c[].worker)[].stmt_rows
+                        q[].rows.expect(min(was[2 * q[].stmt], q[].max_result), was[2 * q[].stmt + 1])
+                if described < 0 or not rows_add(Int(Pointer(to=q[].rows)), p, n, described):
                     _die(addr, ERR_PG_PROTOCOL, "a malformed row from the database")
                     return False
         return True
@@ -1853,6 +1870,12 @@ def _on_message(addr: Int, t: Int, p: Int, n: Int) -> Bool:
         q[].rows.tag = String(text_at(p, end if end >= 0 else n))
         if q[].stmt >= 0 and len(q[].rows.desc) == 0:
             q[].rows.desc = _worker(c[].worker)[].stmt_desc[q[].stmt].copy()
+        if q[].stmt >= 0 and q[].code == 0:
+            # What the statement's result took, for the next one's room
+            # (`Rows.expect`): no more than _EXPECT_MAX of it.
+            ref was = _worker(c[].worker)[].stmt_rows
+            was[2 * q[].stmt] = min(len(q[].rows.data), _EXPECT_MAX)
+            was[2 * q[].stmt + 1] = min(len(q[].rows.cells), _EXPECT_MAX // 8)
         if q[].batch_n > 0:
             # A transaction's statement is done: its rows, then the next's.
             var r = Rows()

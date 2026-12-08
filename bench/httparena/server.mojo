@@ -15,6 +15,7 @@
 #
 # The entry's README lists the endpoints.
 
+from std.bit import byte_swap
 from std.ffi import _Global, c_int, external_call
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
@@ -340,9 +341,24 @@ def _fortunes_addr() -> Int:
 
 
 @always_inline
+def _word(addr: Int) -> UInt64:
+    """Eight bytes as a number whose order is theirs."""
+    return byte_swap(Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[])
+
+
+@always_inline
 def _by_message(a: Fortune, b: Fortune) -> Bool:
-    """Byte for byte, as the page wants them."""
-    var r = external_call["memcmp", c_int](a.message.addr, b.message.addr, min(a.message.len, b.message.len))
+    """Byte for byte, as the page wants them: eight at a time while both
+    have eight (most pairs differ in the first sixteen), then the rest."""
+    var n = min(a.message.len, b.message.len)
+    var i = 0
+    while i + 8 <= n:
+        var x = _word(a.message.addr + i)
+        var y = _word(b.message.addr + i)
+        if x != y:
+            return x < y
+        i += 8
+    var r = external_call["memcmp", c_int](a.message.addr + i, b.message.addr + i, n - i)
     return r < 0 or (r == 0 and a.message.len < b.message.len)
 
 

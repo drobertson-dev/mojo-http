@@ -22,6 +22,39 @@
   every HTTP/1.1 load are unchanged. `bench/README.md` has the
   measurements, what led here and what was tried and left out.
 
+- **A page from a template costs about half of what it did.** On
+  HttpArena's fortunes page (201 rows, two values each) a request went
+  from 564,000 instructions and 203,000 cycles of the server's own to
+  300,000 and 110,000; 0.0.5 took 527,000 and 198,000 (the row checks of
+  0.0.6's review and its toolchain had added 5%). The page is byte for
+  byte what it was.
+  - *`escape_html`* looks at sixteen bytes at a time (one vector compare
+    for the five characters) and writes into room made once, a text's
+    clean stretches as whole windows; it took eight bytes at a time and
+    an append for every stretch and every entity.
+  - *`{{ item.field }}`* where the field is a String, a `TextRef` or an
+    integer is an instruction of its own, written straight from the
+    field; a loop over a list of structs steps from one element's address
+    to the next, with nothing loaded each time round; a few bytes of
+    static text between two values are moved as sixteen; integers are
+    written two digits at a time, as a response's are.
+  - *The PostgreSQL client* stores a row through a function over the
+    rows' address (as a method on a struct reached through a pointer,
+    every field of the struct was moved into place and back around each
+    call), makes room for a row's cells and bytes once, and keeps for each
+    prepared statement what its last result took, so the next has that
+    room before its first row (`Rows.expect`; at most 256 KiB ahead). The
+    check of a row's column count against the statement's description is
+    made for the first row; the rest are held to the first.
+    **`Rows.add_row` of a malformed row now leaves the rows as they
+    were** (it left the cells it had read before it found the fault).
+    `Rows.bytes`, `text` and `int` read a cell without a slice or a second
+    bounds check.
+  - *The HttpArena entry* compares two fortunes' messages eight bytes at
+    a time.
+  `bench/README.md` has the steps, and why the profile's rate on a small
+  machine doesn't show any of it (PostgreSQL is the limit there).
+
 - **The HttpArena entry runs the held-connection profiles.**
   `bench/httparena/meta.json` lists `connections-1m` and
   `connections-1m-tls` (25 tests); the entry's README says what was run

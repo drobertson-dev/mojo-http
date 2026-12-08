@@ -157,6 +157,53 @@ def test_rows() raises:
     assert_equal(rows.affected(), 0)
 
 
+def test_rows_refuse_a_row_whole_and_grow() raises:
+    # A row found malformed part-way (its second cell claims more bytes
+    # than came) leaves the rows as they were, and the rows after it are
+    # stored as if it had not come. Then thousands of rows of many sizes:
+    # the storage grows under them and every cell still reads back, with
+    # room asked for ahead (`expect`) or not.
+    for ahead in [0, 1]:
+        var rows = Rows()
+        if ahead == 1:
+            rows.expect(50_000, 1_000)
+        var a = _row(["1", "one"], -1)
+        assert_true(rows.add_row(Int(a.unsafe_ptr()), len(a)))
+        var held = rows.size()
+        var bad = _row(["2", "two"], -1)
+        assert_false(rows.add_row(Int(bad.unsafe_ptr()), len(bad) - 2))
+        assert_false(rows.add_row(Int(bad.unsafe_ptr()), 5))  # cut inside the first cell's length
+        assert_false(rows.add_row(Int(bad.unsafe_ptr()), 1))
+        assert_equal(len(rows), 1)
+        assert_equal(rows.size(), held)
+        assert_equal(len(rows.cells), 4)
+        _ = a^
+        _ = bad^
+        for i in range(3000):
+            var text = String()
+            for _ in range(i % 97):
+                text += "x"
+            text += String(i)
+            var r = _row([String(i), text], -1 if i % 5 != 0 else 1)
+            assert_true(rows.add_row(Int(r.unsafe_ptr()), len(r)))
+            _ = r^
+        assert_equal(len(rows), 3001)
+        assert_equal(rows.text(0, 1), "one")
+        for i in range(3000):
+            assert_equal(rows.int(i + 1, 0), i)
+            if i % 5 == 0:
+                assert_true(rows.is_null(i + 1, 1))
+                assert_equal(rows.text(i + 1, 1), "")
+            else:
+                assert_equal(rows.cell_len(i + 1, 1), i % 97 + String(i).byte_length())
+                assert_true(rows.text(i + 1, 1).endswith(String(i)))
+        # Cells the result doesn't have read as NULL.
+        assert_true(rows.is_null(3001, 0))
+        assert_true(rows.is_null(0, 2))
+        assert_equal(rows.int(-1, 0), 0)
+        assert_equal(rows.text(5000, 1), "")
+
+
 def test_row_description() raises:
     var rows = Rows()
     # Two fields: "id" int4, "name" text.

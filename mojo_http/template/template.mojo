@@ -24,6 +24,8 @@ written escaped, branches and loops; no copy of the data, no per-request
 parsing. docs/TEMPLATES.md has the language.
 """
 
+from std.bit import count_trailing_zeros, pop_count
+from std.memory import pack_bits
 from std.sys import size_of
 
 from mojo_http.api.json import (
@@ -50,7 +52,8 @@ from mojo_http.api.json import (
     write_string_bytes,
 )
 from mojo_http.api.rules import ModelField
-from mojo_http.http.buffer import ByteBuf, copy_bytes
+from mojo_http.http.buffer import _INT_ROOM, ByteBuf, copy_bytes
+from mojo_http.http.buffer import _write_int as _int_at
 
 from .syntax import (
     A_BIND,
@@ -369,6 +372,17 @@ def _load(types: List[_TypeInfo], addr: Int, t: Int) -> _Val:
     return _Val(V_REF, 0, 0.0, addr, t)
 
 
+@always_inline
+def _by_address(k: Int) -> Bool:
+    """Whether `_load` gives a value of kind `k` as its address and type
+    (its last line): a struct, a list, a map and the rest, not the kinds it
+    reads."""
+    return not (
+        k == K_STRING or k == K_TEXT or k == K_INT or k == K_FLOAT or k == K_BOOL or k == K_NONE
+        or k == K_OPTIONAL or k == K_FIELD or k == K_CHOICE or k == K_INT_CHOICE
+    )
+
+
 # --------------------------------------------------------------- programs
 
 comptime OP_TEXT = 1
@@ -385,6 +399,13 @@ comptime OP_FOR = 6
 past the loop."""
 comptime OP_NEXT = 7
 """a: the loop's OP_FOR."""
+comptime OP_FIELD = 8
+"""`{{ item.field }}` where the field is text or an integer (the commonest
+output, as in a loop's rows), written straight from the field: no
+expression walk, no value in between. a: the expression (the general way,
+if the slot holds no address); b: 1 unescaped; c: the item's slot; d: four
+times the field's offset, plus 0 for a String, 1 for a TextRef, 2 for an
+Int."""
 
 
 @fieldwise_init
@@ -468,6 +489,10 @@ struct _Compiler(Movable):
         self.tree.fail(pos, msg)
 
     def finish(deinit self) -> _Program:
+        # Sixteen bytes past the last text: a short piece is read as
+        # sixteen (`render_into`, OP_TEXT).
+        for _ in range(16):
+            self.prog.pool.append(0)
         return self.prog^
 
     def _expr(mut self, op: Int, a: Int = -1, b: Int = -1, c: Int = -1, i: Int = 0, f: Float64 = 0.0, t: Int = -1) -> Int:
@@ -620,6 +645,13 @@ struct _Compiler(Movable):
         var pos = self.tree.exprs[x].pos
         var t = self.typed(x)
         self._writable(t, pos)
+        ref ex = self.prog.exprs[t.e]
+        if ex.op == E_FIELD and self.prog.exprs[ex.a].op == E_SLOT:
+            var k = self.prog.types[ex.t].kind
+            var what = 0 if k == K_STRING else (1 if k == K_TEXT else (2 if k == K_INT else -1))
+            if what >= 0:
+                _ = self._emit(OP_FIELD, t.e, 1 if raw else 0, self.prog.exprs[ex.a].i, 4 * ex.i + what)
+                return
         _ = self._emit(OP_OUT, t.e, 1 if raw else 0)
 
     def _whitespace(self, n: Int) -> Bool:
@@ -781,6 +813,15 @@ struct _Loop(Copyable, Movable):
     var n: Int
     var i: Int
     var range: Bool
+    var base: Int
+    """A list's first element."""
+    var stride: Int
+    """From one element to the next."""
+    var inner: Int
+    """The elements' type."""
+    var direct: Bool
+    """The item is its element's address (`_by_address`): nothing to load
+    each time round."""
 
 
 struct _State(Movable):
@@ -816,75 +857,139 @@ def _append_str(mut out: List[UInt8], s: StringSpan):
 
 
 @always_inline
-def _has8(w: UInt64, c: UInt64) -> UInt64:
-    """Nonzero if a byte of `w` is `c` (the zero-byte test on w ^ c...c)."""
-    var x = w ^ (c * 0x0101010101010101)
-    return (x - 0x0101010101010101) & ~x & 0x8080808080808080
+def _open(mut out: List[UInt8], room: Int) -> Int:
+    """`room` bytes at the end of `out` to write into; where they start.
+    The list's length covers them until `_close` says how many were used
+    (so a write there is one into the list, for a build that checks), and
+    where the list has to grow it at least doubles: a page written piece by
+    piece is copied a few times, not once a piece."""
+    var at = len(out)
+    out.resize(unsafe_uninit_length=at + room)
+    return Int(out.unsafe_ptr()) + at
 
 
 @always_inline
-def _special8(addr: Int) -> Bool:
-    """Whether the eight bytes at `addr` hold & < > " or '."""
-    var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-    return (_has8(w, 38) | _has8(w, 60) | _has8(w, 62) | _has8(w, 34) | _has8(w, 39)) != 0
+def _close(mut out: List[UInt8], end: Int):
+    """After `_open`: the bytes written stop at address `end`."""
+    out.resize(unsafe_uninit_length=end - Int(out.unsafe_ptr()))
+
+
+comptime _ENTITY = "                &quot;                          &amp;   &#39;                                                                                                                                                                   &lt;            &gt;            "
+"""The entity for each of & < > " and ', eight bytes for every value of a
+byte's low five bits (which tell the five apart): its text, then spaces."""
+comptime _ENTITY_LEN = "00600055000000000000000000004040"
+"""Each entity's length, a digit."""
+comptime _ESCAPE_ONCE = 1024
+"""The longest text `escape_html` makes room for without counting first
+(six times its length: 6 KiB at most)."""
+
+
+@always_inline
+def _special(c: UInt8) -> Bool:
+    return c == 38 or c == 60 or c == 62 or c == 34 or c == 39
+
+
+@always_inline
+def _specials16(addr: Int) -> Int:
+    """A bit for each of the sixteen bytes at `addr` that is & < > " or '."""
+    var v = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr).unsafe_load[width=16](0)
+    var hit = (
+        v.eq(SIMD[DType.uint8, 16](38))
+        | v.eq(SIMD[DType.uint8, 16](60))
+        | v.eq(SIMD[DType.uint8, 16](62))
+        | v.eq(SIMD[DType.uint8, 16](34))
+        | v.eq(SIMD[DType.uint8, 16](39))
+    )
+    return Int(pack_bits(hit))
+
+
+@always_inline
+def _put_entity(q: Int, c: UInt8) -> Int:
+    """The entity for `c` (one of the five) at `q`, where eight bytes may be
+    written; its length."""
+    var k = Int(c) & 31
+    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=q)[] = Pointer[UInt64, ImmUntrackedOrigin](
+        unsafe_from_address=Int(_ENTITY.ptr()) + 8 * k
+    )[]
+    return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(_ENTITY_LEN.ptr()) + k)[]) - 48
+
+
+def _escape_short(p: Int, n: Int, mut out: List[UInt8]):
+    """`escape_html` for fewer than sixteen bytes: one at a time."""
+    if n <= 0:
+        return
+    var q = _open(out, 6 * n + 8)
+    for i in range(n):
+        var c = _byte(p, i)
+        if _special(c):
+            q += _put_entity(q, c)
+        else:
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = c
+            q += 1
+    _close(out, q)
 
 
 def escape_html(p: Int, n: Int, mut out: List[UInt8]):
     """`n` bytes at `p` as HTML text or an attribute's value: & < > " '
-    as entities, the rest as they are. Eight bytes at a time while none of
-    them needs it (most text), the run copied whole."""
+    as entities, the rest as they are. Sixteen bytes at a time, into room
+    made once: for the worst case when the text is short (to _ESCAPE_ONCE
+    bytes), and for a longer one by a first pass that counts the bytes
+    needing an entity (most text has none, and is then one copy)."""
+    if n < 16:
+        _escape_short(p, n, out)
+        return
     var i = 0
-    if n >= 8:
-        # Most text has nothing to escape: eight at a time, the last eight
-        # overlapping what came before, then one copy.
-        while i + 8 <= n and not _special8(p + i):
-            i += 8
-        if i + 8 > n and (i == n or not _special8(p + n - 8)):
+    var room = 6 * n + 16  # the worst (six bytes for each), and one pass
+    if n > _ESCAPE_ONCE:
+        var count = 0
+        while i + 16 <= n:
+            count += Int(pop_count(_specials16(p + i)))
+            i += 16
+        if i < n:
+            # The last sixteen, over some already counted: twice counted
+            # is only more room.
+            count += Int(pop_count(_specials16(p + n - 16)))
+        if count == 0:
             _append(out, p, n)
             return
-    var run = 0
+        # An entity is at most five bytes more than its byte. Sixteen are
+        # written for a window and eight for an entity, whatever they
+        # hold: sixteen to spare.
+        room = n + 5 * count + 16
+    var q = _open(out, room)
+    i = 0
     while i < n:
-        if i + 8 <= n and not _special8(p + i):
-            i += 8
-            continue
-        var c = _byte(p, i)
-        if c != 38 and c != 60 and c != 62 and c != 34 and c != 39:
-            i += 1
-            continue
-        _append(out, p + run, i - run)
-        if c == 38:
-            _append_str(out, "&amp;")
-        elif c == 60:
-            _append_str(out, "&lt;")
-        elif c == 62:
-            _append_str(out, "&gt;")
-        elif c == 34:
-            _append_str(out, "&quot;")
+        var take = n - i
+        var m: Int
+        if take >= 16:
+            take = 16
+            m = _specials16(p + i)
+            Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=q)[] = Pointer[UInt64, ImmUntrackedOrigin](
+                unsafe_from_address=p + i
+            )[]
+            Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=q + 8)[] = Pointer[UInt64, ImmUntrackedOrigin](
+                unsafe_from_address=p + i + 8
+            )[]
         else:
-            _append_str(out, "&#39;")
-        i += 1
-        run = i
-    _append(out, p + run, n - run)
+            # Fewer than sixteen left: their bits out of the text's last sixteen.
+            m = _specials16(p + n - 16) >> (16 - take)
+            copy_bytes(q, p + i, take)
+        if m == 0:
+            q += take
+            i += take
+            continue
+        # Up to the first of them as it is (already written), then its
+        # entity; the window starts again after it.
+        var k = Int(count_trailing_zeros(m))
+        q += k
+        q += _put_entity(q, _byte(p, i + k))
+        i += k + 1
+    _close(out, q)
 
 
 def _write_int(v: Int, mut out: List[UInt8]):
-    if v == 0:
-        out.append(48)
-        return
-    if v < 0:
-        out.append(45)
-    # The magnitude, unsigned (Int's most negative value too).
-    var m = UInt64(v) if v > 0 else UInt64(0) - UInt64(v)
-    var digits = Array[UInt8, 20](fill=0)
-    var n = 0
-    while m != 0:
-        digits[n] = UInt8(48) + UInt8(m % 10)
-        n += 1
-        m //= 10
-    var k = n - 1
-    while k >= 0:
-        out.append(digits[k])
-        k -= 1
+    var q = _open(out, _INT_ROOM)
+    _close(out, q + _int_at(q, v))
 
 
 def _write_float(f: Float64, mut out: List[UInt8]):
@@ -957,15 +1062,53 @@ struct Template[T: AnyType](Movable):
         var pc = 0
         var n = len(self._p.ops)
         while pc < n:
-            ref op = self._p.ops[pc]
+            # (Unchecked, here and for the slots: every index in a program
+            # is one its compiler made.)
+            ref op = self._p.ops.unsafe_get(pc)
             var code = op.code
             if code == OP_TEXT:
-                _append(out, pool + op.a, op.b)
+                if op.b <= 16:
+                    # A few bytes between two values (most of a table's
+                    # text): sixteen moved whatever the length, which the
+                    # pool's end has to spare (`_Compiler.finish`).
+                    var q = _open(out, 16)
+                    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=q)[] = Pointer[UInt64, ImmUntrackedOrigin](
+                        unsafe_from_address=pool + op.a
+                    )[]
+                    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=q + 8)[] = Pointer[UInt64, ImmUntrackedOrigin](
+                        unsafe_from_address=pool + op.a + 8
+                    )[]
+                    _close(out, q + op.b)
+                else:
+                    _append(out, pool + op.a, op.b)
                 pc += 1
-            elif code == OP_OUT:
-                if self._out_field(op.a, op.b == 1, st, out):
+            elif code == OP_FIELD:
+                ref item = st.slots.unsafe_get(op.c)
+                if item.tag == V_REF:
+                    var w = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=item.addr + (op.d >> 2))
+                    var what = op.d & 3
+                    if what == 2:
+                        _write_int(w[], out)
+                    else:
+                        var text = w[unsafe_offset=0]
+                        var size = w[unsafe_offset=1]
+                        if what == 0:
+                            ref s = Pointer[String, ImmUntrackedOrigin](unsafe_from_address=item.addr + (op.d >> 2))[]
+                            text = Int(s.unsafe_ptr())
+                            size = s.byte_length()
+                        if op.b == 1:
+                            _append(out, text, size)
+                        else:
+                            escape_html(text, size, out)
                     pc += 1
                     continue
+                var v = self._eval(op.a, st)
+                if op.b == 1:
+                    self._string(v, out, False)
+                else:
+                    self._escaped(v, out)
+                pc += 1
+            elif code == OP_OUT:
                 var v = self._eval(op.a, st)
                 if op.b == 1:
                     self._string(v, out, False)
@@ -992,22 +1135,34 @@ struct Template[T: AnyType](Movable):
                 var v = self._eval(op.a, st)
                 var count = 0
                 var is_range = False
+                var base = 0
+                var stride = 0
+                var inner = -1
+                var direct = False
                 if v.tag == V_REF and self._p.types[v.type].kind == K_LIST:
-                    count = self._p.types[v.type].list_len(v.addr)
+                    ref ti = self._p.types[v.type]
+                    count = ti.list_len(v.addr)
+                    # A list's elements are one after another: the first and
+                    # the step, asked for once.
+                    base = ti.list_at(v.addr, 0)
+                    stride = ti.list_at(v.addr, 1) - base
+                    inner = ti.inner
+                    direct = _by_address(self._p.types[inner].kind)
                 elif v.tag == V_INT:
                     count = v.i
                     is_range = True
                 if count <= 0:
                     pc = op.d
                     continue
-                st.loops.append(_Loop(pc, v.addr, v.type, count, 0, is_range))
+                st.loops.append(_Loop(pc, v.addr, v.type, count, 0, is_range, base, stride, inner, direct))
                 self._set_item(st, op.b, op.c, len(st.loops) - 1)
                 pc += 1
             else:  # OP_NEXT
                 var top = len(st.loops) - 1
-                st.loops[top].i += 1
-                if st.loops[top].i < st.loops[top].n:
-                    ref head = self._p.ops[op.a]
+                ref lp = st.loops.unsafe_get(top)
+                lp.i += 1
+                if lp.i < lp.n:
+                    ref head = self._p.ops.unsafe_get(op.a)
                     self._set_item(st, head.b, head.c, top)
                     pc = op.a + 1
                 else:
@@ -1016,48 +1171,14 @@ struct Template[T: AnyType](Movable):
         _ = st^
 
     @always_inline
-    def _out_field(self, e: Int, raw: Bool, st: _State, mut out: List[UInt8]) -> Bool:
-        """`{{ item.field }}` written straight from the field when it's text
-        or an integer (the commonest output, as in a loop's rows): no
-        expression walk, no value in between. False to take the general
-        way."""
-        ref x = self._p.exprs[e]
-        if x.op != E_FIELD:
-            return False
-        ref bx = self._p.exprs[x.a]
-        if bx.op != E_SLOT:
-            return False
-        ref base = st.slots[bx.i]
-        if base.tag != V_REF:
-            return False
-        var addr = base.addr + x.i
-        var k = self._p.types[x.t].kind
-        if k == K_STRING:
-            ref s = Pointer[String, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-            if raw:
-                _append(out, Int(s.unsafe_ptr()), s.byte_length())
-            else:
-                escape_html(Int(s.unsafe_ptr()), s.byte_length(), out)
-            return True
-        if k == K_TEXT:
-            var w = Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)
-            if raw:
-                _append(out, w[unsafe_offset=0], w[unsafe_offset=1])
-            else:
-                escape_html(w[unsafe_offset=0], w[unsafe_offset=1], out)
-            return True
-        if k == K_INT:
-            _write_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=addr)[], out)
-            return True
-        return False
-
     def _set_item(self, mut st: _State, slot: Int, islot: Int, k: Int):
-        ref lp = st.loops[k]
-        if lp.range:
+        ref lp = st.loops.unsafe_get(k)
+        if lp.direct:
+            st.slots.unsafe_get(slot) = _Val(V_REF, 0, 0.0, lp.base + lp.i * lp.stride, lp.inner)
+        elif lp.range:
             st.slots[slot] = _Val.int(lp.i + 1)
         else:
-            ref ti = self._p.types[lp.type]
-            st.slots[slot] = _load(self._p.types, ti.list_at(lp.addr, lp.i), ti.inner)
+            st.slots[slot] = _load(self._p.types, lp.base + lp.i * lp.stride, lp.inner)
         if islot >= 0:
             st.slots[islot] = _Val.int(lp.i)
 

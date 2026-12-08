@@ -3657,3 +3657,112 @@ fill a queue: not this change's doing, and not explained.
 What this is worth on the hardware of the official run is not known: the
 mechanism is the one that hardware's caches make dearer, but nothing here
 measures by how much.
+
+## 0.0.5 against 0.0.6: one load dearer, one moved by where its code landed (2026-12-07)
+
+HttpArena's run measured 0.0.5; 0.0.6 has 27 commits to the library since and
+a toolchain with thirty more patches. Every profile of the main entry, order
+old, new, new, old: the median of 33 settings is -0.1% and +0.2%. Both pairs
+agree on a few: json-comp -3.6% and -4.1% at 4,096 connections, json-h2c -1.2%
+to -1.9%, fortunes lower (six passes of it alone: 114.1k, 110.7k, 111.1k
+against 110.0k, 108.3k, 108.7k); limited-conn, pipelined and async-db a little
+higher.
+
+Four builds tell a library change from a toolchain one: each version's source
+with each version's toolchain. Instructions a request, counted by callgrind
+(one worker, eight connections; `bench/httparena/box/cg_load.py`):
+
+| Load | 0.0.5 | 0.0.6 | 0.0.5's source, 0.0.6's toolchain | 0.0.6's source, 0.0.5's toolchain |
+|---|---|---|---|---|
+| baseline | 4,662 | 4,762 | 4,664 | 4,760 |
+| JSON | 37,425 | 36,875 | 37,430 | 36,868 |
+| json-h2c | 27,972 | 27,637 | 27,955 | 27,633 |
+| json-comp | 272,650 | 272,124 | 272,674 | 272,135 |
+| fortunes | 588,551 | 618,284 | 600,920 | 608,941 |
+
+Only fortunes does more work in 0.0.6: 12,000 instructions from the toolchain
+(the copies and bounds checks inlined into the page's handler) and 20,000 from
+the library (the review's checks of each row from the database). The baseline's
+hundred are the review's too, counted before. The JSON loads do less.
+
+### json-comp: the same machine code, somewhere else
+
+Under the profile's own load (4,096 connections, counters for the server's user
+side) the four builds run the same 240,000 instructions a request and take
+different times over them:
+
+| | 0.0.5 | 0.0.6 | 0.0.5's source, 0.0.6's toolchain | 0.0.6's source, 0.0.5's toolchain |
+|---|---|---|---|---|
+| Requests a second | 301.1k | 284.1k | 287.6k | 294.6k |
+| Cycles a request | 78.4k | 84.8k | 83.6k | 80.6k |
+| `Deflater.compress` starts at (mod 64) | 0 | 48 | 32 | 16 |
+
+A cycle profile puts the difference in `Deflater.compress` (34.8k cycles a
+request against 38.4k), `Deflater._symbols` and the handler. `compress` is the
+same 1,180 instructions, byte for byte, in all four; what differs is its
+address, and the rate falls with how far into a 64-byte line the function
+starts. Functions are placed on 16-byte boundaries, so which of the four a
+build gets depends on the size of everything linked before it. The entry's
+Docker build is fixed for a given commit: 0.0.5's has it at 0, 0.0.6's at 48.
+This is also why builds of neighbouring commits have wandered by a few percent
+on this profile with no step to find.
+
+Nothing in the library was changed for it. A function's alignment can't be
+asked for in Mojo, and the linker can't give it (the compiler emits one code
+section). In a trial build of the compiler that puts every function on a
+64-byte boundary, 0.0.6's source gives 300.3k requests a second and 79.4k cycles
+a request on json-comp (its ordinary build: 284.6k and 85.0k), nothing else
+measured moves (baseline, json-h2c, static-h2), and the program is 1.4% larger.
+That is a change to the toolchain, not made here.
+
+### Fortunes: a page at half the cost
+
+The page is 201 rows of an id and a message (24.6 KB), read from PostgreSQL,
+sorted and rendered by `mojo_http.template`. 618,000 instructions a request,
+about 3,000 a row. The server run on this machine itself (eight workers on
+CPUs 0 to 7, PostgreSQL and gcannon on 8 to 15), its user side counted and
+sampled, a build for x86-64-v3:
+
+| | Cycles a request | Instructions a request |
+|---|---|---|
+| 0.0.5 | 197,600 | 527,000 |
+| 0.0.6 | 202,900 | 563,900 |
+| `escape_html` sixteen bytes at a time, into room made once; integers two digits at a time | 171,700 | 468,300 |
+| Loops step by address; ordinary text escaped in one pass; a cell read without a slice; messages compared eight bytes at a time | 136,000 | 369,400 |
+| Rows stored through a function over their address, room made once and remembered for the statement; the description checked for the first row; a field's output an instruction of its own | 111,900 | 295,900 |
+| A few bytes of static text moved as sixteen | 106,600 | 299,000 |
+| Every write inside its list's length (for a build that checks) | 110,300 | 300,700 |
+
+Where the time was, from the samples:
+
+- `escape_html`, 21.7%. Every message here holds a few of & ' " and the old
+  scan (eight bytes at a time, five tests a word) fell to bytes at the first,
+  with an append for each stretch and each entity. Now a vector compare gives
+  a bit for each of sixteen bytes, a window with none is stored whole, and an
+  entity is one eight-byte store from a table.
+- The row's storage, 12%: `q[].rows.add_row(...)` is a `mut` method on a struct
+  reached through a pointer, and the compiler moved the struct's fields into
+  place and back around each of 201 calls (the "copies" section above). The
+  work is now in `rows_add`, over the address.
+- The template's loop, 15%: for each row an indirect call for the element's
+  address, a call to load it, and for each `{{ f.id }}` three checked look-ups
+  to find it was a field of the loop's item. Both are settled when the template
+  is compiled or the loop begins.
+- The sort, 13%: `memcmp` through the C library for each of 1,750 comparisons.
+
+On this machine none of this shows in the profile's rate. With eight workers
+PostgreSQL and the load generator fill their eight threads (PostgreSQL 6.2
+cores, gcannon 1.8) whatever the server does: main 122.7k requests a second
+with 7.3 cores of the server, the change 105k to 110k with 5.4. The lower rate
+is PostgreSQL's: the server now hands it queries as fast as it answers, across
+all 248 connections of the pool, and it does less with each of its cores so
+(with three connections a worker, as a 64-worker machine has, main gives 134k
+and the change 120k to 134k). With the server the limit, four workers: 63.1k
+requests a second become 121.0k, on the same four cores. The official run has
+the server the limit too (every entry at 3,200% to 3,360% of its 32 threads):
+ours 204k requests a second at 157.6 us of CPU each, the leaders 282k (115.6)
+and 258k (129.2).
+
+async-db, the other profile on the client: 89,800 instructions a request become
+60,600 and 67,100 cycles 56,200; its rate here is PostgreSQL's too (68.0k and
+68.3k).

@@ -52,6 +52,46 @@ struct Params(Copyable, Defaultable, Movable, Sized):
         self.lens.append(-1)
 
 
+@no_inline
+def rows_add(rows: Int, p: Int, n: Int, expected: Int) -> Bool:
+    """`Rows.add_row` for the rows at an address: the client's own way in,
+    for every row of every result. (As a method reached through a pointer
+    to the query, the call moved each of the struct's fields into place and
+    back around it; here the fields are touched where they are.) Room for
+    the row's cells is made once and they are written in place, as its
+    bytes are; a row found malformed part-way takes its cells back out."""
+    var r = Pointer[Rows, MutUntrackedOrigin](unsafe_from_address=rows)
+    if n < 2:
+        return False
+    var cols = get_i16(p)
+    if cols < 0 or (r[].count > 0 and cols != r[].columns) or (expected >= 0 and cols != expected):
+        return False
+    var size = n - 2
+    var base = len(r[].data)
+    var held = len(r[].cells)
+    r[].cells.resize(unsafe_uninit_length=held + 2 * cols)  # (growing, it at least doubles)
+    var cell = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=Int(r[].cells.unsafe_ptr()) + 8 * held)
+    var at = 2
+    for k in range(cols):
+        var l = -2
+        if at + 4 <= n:
+            l = get_i32(p + at)
+            at += 4
+        if l < -1 or (l > 0 and at + l > n):
+            r[].cells.resize(unsafe_uninit_length=held)
+            return False
+        cell[unsafe_offset=2 * k] = base + at - 2
+        cell[unsafe_offset=2 * k + 1] = l
+        if l > 0:
+            at += l
+    # One copy of the whole row; the cells point into it.
+    r[].data.resize(unsafe_uninit_length=base + size)
+    copy_bytes(Int(r[].data.unsafe_ptr()) + base, p + 2, size)
+    r[].columns = cols
+    r[].count += 1
+    return True
+
+
 struct Rows(Movable, Sized):
     """The rows a statement returned, its columns' names and types, and its
     command tag (`SELECT 3`, `INSERT 0 1`). Cells are text; NULL is told
@@ -81,33 +121,18 @@ struct Rows(Movable, Sized):
     def add_row(mut self, p: Int, n: Int, expected: Int = -1) -> Bool:
         """A DataRow's payload: its column count, then each column's length
         and bytes. False if it's malformed, or has other than `expected`
-        columns (the RowDescription's count; -1: not known)."""
-        if n < 2:
-            return False
-        var cols = get_i16(p)
-        if cols < 0 or (self.count > 0 and cols != self.columns) or (expected >= 0 and cols != expected):
-            return False
-        var at = 2
-        var base = len(self.data)
-        var copy_from = p + 2
-        # One copy of the whole row; the cells point into it.
-        for _ in range(cols):
-            if at + 4 > n:
-                return False
-            var l = get_i32(p + at)
-            at += 4
-            if l < -1 or (l > 0 and at + l > n):
-                return False
-            self.cells.append(base + at - 2)
-            self.cells.append(l)
-            if l > 0:
-                at += l
-        var size = n - 2
-        self.data.resize(base + size, 0)
-        copy_bytes(Int(self.data.unsafe_ptr()) + base, copy_from, size)
-        self.columns = cols
-        self.count += 1
-        return True
+        columns (the RowDescription's count; -1: not known): the rows are
+        then as they were."""
+        return rows_add(Int(Pointer(to=self)), p, n, expected)
+
+    def expect(mut self, bytes: Int, cells: Int):
+        """Room for a result of about this size before its first row: what
+        the statement returned last time, so its rows are stored without
+        the storage growing under them."""
+        if bytes > self.data.capacity():
+            self.data.reserve(bytes)
+        if cells > self.cells.capacity():
+            self.cells.reserve(cells)
 
     def size(self) -> Int:
         """The bytes the rows hold."""
@@ -120,6 +145,8 @@ struct Rows(Movable, Sized):
         columns the application expects, the server how many there are."""
         if r < 0 or r >= self.count or c < 0 or c >= self.columns:
             return -1
+        # Both entries are there: `add_row` appends two for each column of
+        # each row it counts, so the accessors read them unchecked.
         return 2 * (r * self.columns + c)
 
     def is_null(self, r: Int, c: Int) -> Bool:
@@ -127,26 +154,28 @@ struct Rows(Movable, Sized):
         past the last, a column past the row's) reads as NULL through
         every accessor."""
         var at = self._cell(r, c)
-        return at < 0 or self.cells[at + 1] < 0
+        return at < 0 or self.cells.unsafe_get(at + 1) < 0
 
     def cell_ptr(self, r: Int, c: Int) -> Int:
         """The address of the cell's text (valid while the rows are)."""
         var at = self._cell(r, c)
-        return Int(self.data.unsafe_ptr()) + (self.cells[at] if at >= 0 else 0)
+        return Int(self.data.unsafe_ptr()) + (self.cells.unsafe_get(at) if at >= 0 else 0)
 
     def cell_len(self, r: Int, c: Int) -> Int:
         """The length of the cell's text; 0 for NULL."""
         var at = self._cell(r, c)
-        return max(self.cells[at + 1], 0) if at >= 0 else 0
+        return max(self.cells.unsafe_get(at + 1), 0) if at >= 0 else 0
 
     def bytes(ref self, r: Int, c: Int) -> Span[UInt8, origin_of(self.data)]:
         """The cell's bytes (none for NULL): a view that keeps the rows
         alive while it's used."""
         var at = self._cell(r, c)
-        if at < 0:
-            return Span(self.data)[0:0]
-        var start = self.cells[at]
-        return Span(self.data)[start : start + max(self.cells[at + 1], 0)]
+        var start = 0
+        var n = 0
+        if at >= 0:
+            start = self.cells.unsafe_get(at)
+            n = max(self.cells.unsafe_get(at + 1), 0)
+        return Span[UInt8, origin_of(self.data)](unsafe_ptr=self.data.unsafe_ptr() + start, length=n)
 
     def text(ref self, r: Int, c: Int) -> StringSpan[origin_of(self.data)]:
         """The cell as text ("" for NULL), a view as `bytes` is."""
@@ -155,8 +184,11 @@ struct Rows(Movable, Sized):
     def int(self, r: Int, c: Int) -> Int:
         """The cell as an integer (int2, int4, int8, oid, ...); 0 for NULL
         or for text that isn't one."""
-        var p = self.cell_ptr(r, c)
-        var n = self.cell_len(r, c)
+        var at = self._cell(r, c)
+        if at < 0:
+            return 0
+        var p = Int(self.data.unsafe_ptr()) + self.cells.unsafe_get(at)
+        var n = self.cells.unsafe_get(at + 1)
         var i = 0
         var negative = False
         if n > 0 and (get_u8(p) == 45 or get_u8(p) == 43):
