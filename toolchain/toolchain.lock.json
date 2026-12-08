@@ -316,6 +316,10 @@
       {
         "path": "toolchain/patches/mojo-1.2/0076-a-string-given-its-own-buffer-keeps-its-capacity.patch",
         "sha256": "91182921de7450ad9ef032694ce120568b2dee7d540d67c33dd607d839958c02"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0077-align-functions-starts-every-function-at-a-multiple.patch",
+        "sha256": "52ebbec3dfbac36ba5e3d90989529ec9fc0b2d1a9c52ff12e6ce5dd13e6724f2"
       }
     ],
     "linux-aarch64": [
@@ -342,7 +346,9 @@
     "Mojo/stdlib/test/collections/test_dict_compile_time.mojo",
     "Mojo/stdlib/test/hashlib/test_default_hasher.mojo",
     "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo",
-    "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo"
+    "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo",
+    "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir",
+    "Mojo/test/mojo-integration/mojo_build_align_functions.mojo"
   ],
   "patched_files": {
     "osx-arm64": {
@@ -479,7 +485,19 @@
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
-      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb",
+      "Mojo/include/Mojo/ToolCommon/CLOptions.h": "3ce1acdeede28eadcb0457216bcd4dc96855187f437b98b55f2778deb9908920",
+      "Mojo/include/Mojo/ToolCommon/CompilationOptions.h": "85b315acaf0795a7193649f70f4f79a3f317af3ce45f1067dbdbc53910f4433c",
+      "Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp": "1ed7a4389e8087bd3defd857aa26455a38b6c3d7b78326b67bec99c6609e70ae",
+      "Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp": "c0145095b517a1ca9a632905d6b768aad833e0f38bc2ee700e7d372e0409943d",
+      "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
+      "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "7579019e20d800b450b41b7ef6607e1e6ac18eea79891dde7c01ff3cfe60a223",
+      "Mojo/tools/kgen/kgen.cpp": "5b1145dbba849ae560c688fa8e089d806886b54abc16d9d145957841229325d0",
+      "Mojo/tools/mojo/Build/mojo-build.cpp": "b6073ac34653d0ad71904748dff529acef0d0f48514ee0efdfc52a89567fe567",
+      "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
+      "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
+      "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
     },
     "linux-aarch64": {
       "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
@@ -544,7 +562,7 @@
       "Mojo/test/mojo-parser/parameter_binding.mojo": "12aec18f42c1f42ccb6168a7a5d18f61f9d6e259ea78926348b9fec8334e7a3d",
       "Mojo/test/mojo-parser/parameters.mojo": "8e38a19c3bbf26a3d0eda93cbf155cea60ca2bcf42f3aa9b98b518ba83cfd04f",
       "Mojo/test/mojo-parser/type_refinement_ir.mojo": "95a2b91d243517351db00fe714684d273c056dd107f3076f3489ccb1f82b64c2",
-      "Mojo/tools/mojo/Build/mojo-build.cpp": "4109fc8b227a17ecb281dc6bd405ba57d9654bf923e197ec619753bdb72645cb",
+      "Mojo/tools/mojo/Build/mojo-build.cpp": "4d71185510aec7cbb3afcc908f5f169e4ec1777a658f7078458b1a05ad22aef9",
       "Mojo/stdlib/std/python/_cpython.mojo": "2c5665870802ef587537996fa904f455a115155ff928dcba065dbea8b3143a2a",
       "Mojo/stdlib/std/python/bindings.mojo": "660a14a84442905d160e88a5f661789dfe98939d56315ff236029b4da0328647",
       "Mojo/stdlib/std/python/python_object.mojo": "c5db4491b3021a90f35b36794bba0ce23a3f7738ccd102300e6ccb67e679264e",
@@ -616,7 +634,18 @@
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
-      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb",
+      "Mojo/include/Mojo/ToolCommon/CLOptions.h": "3ce1acdeede28eadcb0457216bcd4dc96855187f437b98b55f2778deb9908920",
+      "Mojo/include/Mojo/ToolCommon/CompilationOptions.h": "85b315acaf0795a7193649f70f4f79a3f317af3ce45f1067dbdbc53910f4433c",
+      "Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp": "1ed7a4389e8087bd3defd857aa26455a38b6c3d7b78326b67bec99c6609e70ae",
+      "Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp": "c0145095b517a1ca9a632905d6b768aad833e0f38bc2ee700e7d372e0409943d",
+      "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
+      "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "7579019e20d800b450b41b7ef6607e1e6ac18eea79891dde7c01ff3cfe60a223",
+      "Mojo/tools/kgen/kgen.cpp": "5b1145dbba849ae560c688fa8e089d806886b54abc16d9d145957841229325d0",
+      "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
+      "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
+      "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
     },
     "linux-64": {
       "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
@@ -681,7 +710,7 @@
       "Mojo/test/mojo-parser/parameter_binding.mojo": "12aec18f42c1f42ccb6168a7a5d18f61f9d6e259ea78926348b9fec8334e7a3d",
       "Mojo/test/mojo-parser/parameters.mojo": "8e38a19c3bbf26a3d0eda93cbf155cea60ca2bcf42f3aa9b98b518ba83cfd04f",
       "Mojo/test/mojo-parser/type_refinement_ir.mojo": "95a2b91d243517351db00fe714684d273c056dd107f3076f3489ccb1f82b64c2",
-      "Mojo/tools/mojo/Build/mojo-build.cpp": "4109fc8b227a17ecb281dc6bd405ba57d9654bf923e197ec619753bdb72645cb",
+      "Mojo/tools/mojo/Build/mojo-build.cpp": "4d71185510aec7cbb3afcc908f5f169e4ec1777a658f7078458b1a05ad22aef9",
       "Mojo/stdlib/std/python/_cpython.mojo": "2c5665870802ef587537996fa904f455a115155ff928dcba065dbea8b3143a2a",
       "Mojo/stdlib/std/python/bindings.mojo": "660a14a84442905d160e88a5f661789dfe98939d56315ff236029b4da0328647",
       "Mojo/stdlib/std/python/python_object.mojo": "c5db4491b3021a90f35b36794bba0ce23a3f7738ccd102300e6ccb67e679264e",
@@ -753,7 +782,18 @@
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "68064ea776da4f6eb9e37e45bd61f26016b5e6fd0f08223967741b47e9429c64",
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
-      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb"
+      "Mojo/stdlib/test/collections/string/test_string_copy_capacity.mojo": "23ff67155b113171b9eb88db3998bb60af3f9b97ac07f6bd302d9d4066dc51eb",
+      "Mojo/include/Mojo/ToolCommon/CLOptions.h": "3ce1acdeede28eadcb0457216bcd4dc96855187f437b98b55f2778deb9908920",
+      "Mojo/include/Mojo/ToolCommon/CompilationOptions.h": "85b315acaf0795a7193649f70f4f79a3f317af3ce45f1067dbdbc53910f4433c",
+      "Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp": "1ed7a4389e8087bd3defd857aa26455a38b6c3d7b78326b67bec99c6609e70ae",
+      "Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp": "c0145095b517a1ca9a632905d6b768aad833e0f38bc2ee700e7d372e0409943d",
+      "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
+      "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "7579019e20d800b450b41b7ef6607e1e6ac18eea79891dde7c01ff3cfe60a223",
+      "Mojo/tools/kgen/kgen.cpp": "5b1145dbba849ae560c688fa8e089d806886b54abc16d9d145957841229325d0",
+      "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
+      "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
+      "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
     }
   },
   "bootstrap_mojo": "1.2.0",

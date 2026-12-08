@@ -768,6 +768,46 @@ bytes in a buffer of 64 MiB; about forty end the process). A walk that
 copies its path and adds a name at each level does exactly that. The
 capacity now doubles only when the string has to grow.
 
+Patch 77 is not a repair: it adds a build option. `--align-functions=BYTES`
+(`mojo build`, `mojo run` and `kgen`) starts every function of the program
+at a multiple of BYTES, a power of two up to 4096, as Clang's
+`-falign-functions` does. Without it a function starts on the boundary its
+target prefers (16 bytes on x86-64, less for a function smaller than that),
+so where it lies within a 64-byte cache line follows the size of everything
+placed before it, and two builds of one source run at different speeds:
+`Deflater.compress`, the same 1,180 instructions byte for byte, gave 301k,
+295k, 288k and 284k requests a second on HttpArena's compressed-JSON load
+as its start moved from offset 0 of a line to 16, 32 and 48
+(`bench/README.md`). Neither Mojo's source nor the linker can ask for an
+alignment (the compiler emits one code section). The option sets the
+alignment on each function of the LLVM module, when the module is made
+(`translateModuleToLLVMIR`, where the sanitizers' attributes are attached)
+and again after the LLVM passes, by which time bitcode libraries have been
+linked in and a sanitizer has added functions of its own. So it is in the
+IR, in every kind of output and under the JIT; a function that already has
+a greater alignment keeps it, and a module for a GPU target is left as it
+is. What it does not reach is code not compiled here: the objects the
+linker adds to a program (four of 1,228 functions in the HttpArena server:
+`_start`, `_fini`, `deregister_tm_clones` and the 128-bit division
+`__udivti3`). The limit is a page because the JIT's linker refuses a section
+aligned to more ("Segment alignment greater than page size"), which a
+greater value would have met only under `mojo run`. The value is part of
+the text the compile cache's keys are made from
+(`CompilationOptions::print`); without that a build with the option was
+handed the object of an earlier build without it, which the patch's test
+shows by building without, with and without again. One cache holds no
+compile option at all, upstream's of code compiled while a program is
+elaborated (`std.compile`; a sanitizer is not in its key either): nothing
+here uses it. With the option absent the compiler's output is unchanged:
+the HttpArena server's assembly, 10.9 MB, is byte for byte what the
+toolchain before this patch gives, and with the option it differs in one
+line a function. Its two tests are in upstream's suites
+(`kgen-tool/kgen-align-functions.mlir`,
+`mojo-integration/mojo_build_align_functions.mojo`), x86-64 Linux only so
+far. A build without the option is the same program placed as it falls, so
+the patch can be dropped at any port; it is carried while this project's
+shipped builds use it (64) and Modular's compiler has no equivalent.
+
 Patch 62 keeps a suspension's body whole but does not follow a jump that
 leaves the body; a closure given to `_suspend_async` cannot raise, so Mojo
 source has no such jump.
