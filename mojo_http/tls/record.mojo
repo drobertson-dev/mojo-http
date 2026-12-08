@@ -38,6 +38,7 @@ from .keys import (
     TLS_AES_128_GCM_SHA256,
     TLS_AES_256_GCM_SHA384,
     TLS_CHACHA20_POLY1305_SHA256,
+    suite,
     traffic_key_iv,
 )
 
@@ -103,6 +104,8 @@ struct RecordKeys(Movable):
     (bench/README.md)."""
 
     var _ctx: Int
+    """The AEAD context for the key, or 0: before `set`, and while `park` has it
+    put away (`_suite` says which: `active`)."""
     var _iv_head: UInt32
     """The IV's first four bytes, as they lie."""
     var _iv_tail: UInt64
@@ -116,6 +119,8 @@ struct RecordKeys(Movable):
     """The key's 32 bytes, in memory of their own (0 before `set`): for
     `seal_gather`'s context, when one is made."""
     var _suite: Int
+    """The suite the keys are for; 0 until `set` has succeeded, and after one
+    that failed. Not `_ctx`: that is 0 as well while the keys are parked."""
 
     def __init__(out self):
         self._ctx = 0
@@ -135,6 +140,43 @@ struct RecordKeys(Movable):
             dealloc(ThinAllocation(unsafe_owned_ptr=k).unsafe_with_layout(Layout[UInt8](count=_KEY_ROOM)))
 
     def active(self) -> Bool:
+        """Whether keys are set, so that every record from here on is protected.
+        It stays true while their context is put away (`park`): a record that
+        comes then is opened with the context made again, never taken as
+        plaintext."""
+        return self._suite != 0
+
+    def park(mut self, opens_only: Bool):
+        """Free what can be made again from the key, for a connection that is
+        waiting: `seal_gather`'s context, and the AEAD context if making it
+        again mid-stream is sound. The key, the IV and the sequence number
+        stay, and the next record sealed or opened makes what it needs.
+
+        `opens_only` says these keys only ever open records (a session's
+        read side). The AES-GCM contexts used here are AWS-LC's TLS 1.3 ones,
+        which keep the nonces they seal in order: one made at a sequence
+        number other than 0 takes that nonce for its base and refuses later
+        ones as out of order. Opening has no such state, and ChaCha20-Poly1305
+        has none either way. So a sealing AES-GCM context is kept."""
+        if self._suite == 0:
+            return
+        cipher_ctx_free(self._cctx)
+        self._cctx = 0
+        if opens_only or self._suite == TLS_CHACHA20_POLY1305_SHA256:
+            aead_free(self._ctx)
+            self._ctx = 0
+
+    @no_inline
+    def _wake(mut self) -> Bool:
+        """The AEAD context that `park` freed, made again from the key. False
+        without keys, or if it can't be made: the caller then fails its
+        record."""
+        if self._suite == 0 or self._key == 0:
+            return False
+        var s = suite(self._suite)
+        if s.id == 0:
+            return False
+        self._ctx = aead_new(s.aead, self._key, s.key_len)
         return self._ctx != 0
 
     def set(mut self, s: Suite, traffic_secret: Int) -> Bool:
@@ -153,7 +195,7 @@ struct RecordKeys(Movable):
         self._ctx = aead_new(s.aead, k, s.key_len) if ok else 0
         cipher_ctx_free(self._cctx)  # the old key's
         self._cctx = 0
-        self._suite = s.id
+        self._suite = s.id if self._ctx != 0 else 0
         self.seq = 0
         return self._ctx != 0
 
@@ -173,6 +215,8 @@ struct RecordKeys(Movable):
         """Append one protected record of `n` bytes (at most MAX_PLAINTEXT;
         `data` must not point into `buf`)."""
         if n > MAX_PLAINTEXT or self.seq == ~UInt64(0):
+            return False
+        if self._ctx == 0 and not self._wake():
             return False
         var inner = n + 1
         var length = inner + AEAD_TAG_LEN
@@ -201,6 +245,8 @@ struct RecordKeys(Movable):
         sealed after it from its own byte (`seal` copies the content into
         the record first). False if the AEAD can't (nothing is consumed)."""
         if n > MAX_PLAINTEXT or self.seq == ~UInt64(0):
+            return False
+        if self._ctx == 0 and not self._wake():
             return False
         var length = n + 1 + AEAD_TAG_LEN
         _write_header(dst, length)
@@ -235,7 +281,7 @@ struct RecordKeys(Movable):
         in one pass (a frame's header from one buffer, its payload from a
         cached file), as `seal` would seal them copied together. False if it
         can't (nothing is consumed)."""
-        if n > MAX_PLAINTEXT or self.seq == ~UInt64(0) or self._ctx == 0:
+        if n > MAX_PLAINTEXT or self.seq == ~UInt64(0) or self._suite == 0:
             return False
         if self._cctx == 0:
             var cipher: Int
@@ -287,6 +333,8 @@ struct RecordKeys(Movable):
         over 2^14 + 1 bytes (record_overflow), -3 if it is all zeros, with no
         content type (unexpected_message; RFC 8446 5.4)."""
         if length < AEAD_TAG_LEN + 1 or self.seq == ~UInt64(0):
+            return -1
+        if self._ctx == 0 and not self._wake():
             return -1
         var nonce = Array[UInt8, IV_LEN](fill=0)
         self._nonce(Int(nonce.unsafe_ptr()))

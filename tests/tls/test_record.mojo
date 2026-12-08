@@ -286,5 +286,164 @@ def test_record_without_content_type() raises:
     _ = buf^
 
 
+def opens_as(mut r: RecordKeys, mut record: ByteBuf, want: StringSpan) -> Bool:
+    """Whether `r` opens the one record in `record` to `want`."""
+    var ct = 0
+    var n = r.open(record.read_ptr(), record.readable() - HEADER_LEN, ct)
+    if n != want.byte_length() or ct != CT_APPLICATION_DATA:
+        return False
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=record.read_ptr() + HEADER_LEN)
+    var w = want.unsafe_ptr()
+    for i in range(n):
+        if p[unsafe_offset=i] != w[unsafe_offset=i]:
+            return False
+    return True
+
+
+def test_parked_keys_open_what_follows() raises:
+    # A waiting session's read keys have their context freed (`park`) and make
+    # it again at the next record. Wherever in the stream that happens, and
+    # however often, each record opens as it would have: the sequence number
+    # and the IV are the keys' own, not the context's. And the keys count as
+    # set throughout, which is what keeps a record that arrives meanwhile from
+    # being taken as plaintext.
+    for id in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]:
+        var w = keys_for(id)
+        var r = keys_for(id)
+        assert_true(r.active())
+        for i in range(40):
+            if i in [0, 1, 2, 5, 6, 7, 8, 16, 17, 31, 32, 33, 39]:
+                r.park(True)
+                assert_true(r.active(), "parked keys are still set")
+            if i == 6:
+                r.park(True)  # twice over is once
+            var msg = String("record ", i, " of the stream")
+            var buf = ByteBuf(128)
+            assert_true(w.seal(buf, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+            assert_true(opens_as(r, buf, msg), String("suite ", id, " record ", i))
+            _ = buf^
+            _ = msg^
+        assert_equal(Int(r.seq), 40)
+        # What parking must not do: accept a record again, or one out of turn.
+        var msg = "the forty-first"
+        var first = ByteBuf(128)
+        var second = ByteBuf(128)
+        assert_true(w.seal(first, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+        assert_true(w.seal(second, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+        var keep = ByteBuf(128)
+        keep.append(first.read_ptr(), first.readable())
+        r.park(True)
+        var ct = 0
+        assert_equal(r.open(second.read_ptr(), second.readable() - HEADER_LEN, ct), -1)  # out of turn
+        assert_true(opens_as(r, first, msg))
+        r.park(True)
+        assert_equal(r.open(keep.read_ptr(), keep.readable() - HEADER_LEN, ct), -1)  # a replay
+        _ = first^
+        _ = second^
+        _ = keep^
+        _ = msg^
+
+
+def test_parked_keys_seal_what_follows() raises:
+    # The write keys of a waiting session are parked too. Every record sealed
+    # afterwards, by any of the three ways of sealing and in any order, opens
+    # for a peer that never parked; and for AES-GCM the sealing context is the
+    # one the stream began with (AWS-LC's keeps its nonces in order: one made
+    # mid-stream would refuse later records), so sealing never fails here.
+    # Parked often, and parked now and then with runs of records between: a
+    # sealing context made again at record 3 seals records 3 and 4 and refuses
+    # record 6, so it is the runs that show one.
+    for which in [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, -TLS_AES_128_GCM_SHA256, -TLS_AES_256_GCM_SHA384, -TLS_CHACHA20_POLY1305_SHA256]:
+        var often = which > 0
+        var id = which if often else -which
+        var w = keys_for(id)
+        var r = keys_for(id)
+        for i in range(60):
+            if (often and (i % 4 == 0 or i in [1, 2, 3, 9, 10, 11])) or (not often and i in [3, 13, 27, 41]):
+                w.park(False)
+                assert_true(w.active())
+            var msg = String("sealed record ", i)
+            var n = msg.byte_length()
+            var buf = ByteBuf(128)
+            if i % 3 == 0:
+                assert_true(w.seal(buf, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), n), String("seal, suite ", id, " record ", i))
+            elif i % 3 == 1:
+                buf.reserve(sealed_len(n))
+                assert_true(w.seal_to(buf.write_ptr(), CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), n), String("seal_to, suite ", id, " record ", i))
+                buf.commit(sealed_len(n))
+            else:
+                var cut = n // 2
+                var pieces = List[Int]()
+                pieces.append(Int(msg.unsafe_ptr()))
+                pieces.append(cut)
+                pieces.append(Int(msg.unsafe_ptr()) + cut)
+                pieces.append(n - cut)
+                buf.reserve(sealed_len(n))
+                assert_true(
+                    w.seal_gather(buf.write_ptr(), CT_APPLICATION_DATA, Int(pieces.unsafe_ptr()), 2, n),
+                    String("seal_gather, suite ", id, " record ", i),
+                )
+                buf.commit(sealed_len(n))
+                _ = pieces^
+            assert_true(opens_as(r, buf, msg), String("suite ", id, " record ", i))
+            _ = buf^
+            _ = msg^
+        assert_equal(Int(w.seq), 60)
+        assert_equal(Int(r.seq), 60)
+
+
+def test_keys_not_set_stay_unset_through_park() raises:
+    # Before a traffic secret there are no keys: parking changes nothing, and
+    # neither sealing nor opening does anything but refuse. After new keys
+    # (a KeyUpdate) on parked ones, the stream goes on from sequence number 0.
+    var none = RecordKeys()
+    assert_true(not none.active())
+    none.park(True)
+    none.park(False)
+    assert_true(not none.active())
+    var msg = "nothing to seal with"
+    var buf = ByteBuf(128)
+    assert_true(not none.seal(buf, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+    var out = List[UInt8](length=sealed_len(msg.byte_length()), fill=0)
+    assert_true(not none.seal_to(Int(out.unsafe_ptr()), CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+    var pieces = List[Int]()
+    pieces.append(Int(msg.unsafe_ptr()))
+    pieces.append(msg.byte_length())
+    assert_true(not none.seal_gather(Int(out.unsafe_ptr()), CT_APPLICATION_DATA, Int(pieces.unsafe_ptr()), 1, msg.byte_length()))
+    var junk = List[UInt8](length=64, fill=0x17)
+    var ct = 0
+    assert_equal(none.open(Int(junk.unsafe_ptr()), 64 - HEADER_LEN, ct), -1)
+    _ = buf^
+    _ = out^
+    _ = pieces^
+    _ = junk^
+
+    for id in [TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256]:
+        var w = keys_for(id)
+        var r = keys_for(id)
+        var one = ByteBuf(128)
+        assert_true(w.seal(one, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+        assert_true(opens_as(r, one, msg))
+        r.park(True)
+        w.park(False)
+        var next = List[UInt8]()
+        for i in range(48):
+            next.append(UInt8(200 - i))
+        assert_true(w.set(suite(id), Int(next.unsafe_ptr())))
+        assert_true(r.set(suite(id), Int(next.unsafe_ptr())))
+        assert_equal(Int(w.seq), 0)
+        for i in range(8):
+            if i == 3:
+                r.park(True)
+                w.park(False)
+            var two = ByteBuf(128)
+            assert_true(w.seal(two, CT_APPLICATION_DATA, Int(msg.unsafe_ptr()), msg.byte_length()))
+            assert_true(opens_as(r, two, msg), String("after new keys, suite ", id, " record ", i))
+            _ = two^
+        _ = one^
+        _ = next^
+    _ = msg^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

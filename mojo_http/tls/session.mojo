@@ -419,6 +419,10 @@ tlsfuzzer sends 32 KeyUpdates in a row."""
 comptime _MAX_PSK_TRIED = 4
 """Identities of a pre_shared_key looked at (clients send one)."""
 
+comptime _PARK_AFTER_NS = 1_000_000_000
+"""A session that waits for its peer this long after it last did so puts its
+record keys' contexts away (`_rest`)."""
+
 comptime _CCS_RECORD = "\x14\x03\x03\x00\x01\x01"
 """The dummy ChangeCipherSpec of middlebox compatibility mode (RFC 8446 D.4)."""
 
@@ -540,6 +544,9 @@ struct TlsConn(Movable):
     var peer: List[ClientCertificate]
     """What `peer_der` says, once it has been asked for (`tls_client_certificate`):
     one entry, or none before that."""
+    var rested: Int
+    """When the session last waited for its peer with nothing in hand (the
+    worker's clock, ns; 0 before the first time): see `_rest`."""
 
     def __init__(out self, config: Int):
         self.config = config
@@ -585,6 +592,7 @@ struct TlsConn(Movable):
         self.peer_key = 0
         self.peer_der = List[UInt8]()
         self.peer = List[ClientCertificate]()
+        self.rested = 0
 
     def __deinit__(deinit self):
         tls_cert_release(self.cert)
@@ -1448,6 +1456,21 @@ def _fail(t: TlsPtr, alert: Int):
     t[].state = _FAILED
 
 
+def _rest(t: TlsPtr, now: Int):
+    """An open session waits for its peer, with nothing read and unhandled. If
+    that is how it was a second ago or more too, its requests don't follow one
+    another, and what its keys can be made again from is freed until the next
+    record (`RecordKeys.park`): a held connection keeps 600 bytes less of AEAD
+    context for each one freed. A session whose requests come one after another
+    never gets here with a second behind it, and pays nothing; one that does pays
+    for a context made again (under a tenth of a microsecond) at its next record.
+    The first wait after the handshake counts as one after a long time."""
+    if now - t[].rested >= _PARK_AFTER_NS:
+        t[].read.park(True)
+        t[].write.park(False)
+    t[].rested = now
+
+
 def _drain(src: Int, gen: Int, t: TlsPtr) -> Int:
     """After a fatal alert: half-close, then read and drop whatever the peer
     still sends until it closes (a lingering close). Closing with its data
@@ -1580,6 +1603,8 @@ struct TlsTransport(Transport):
                 pool.give(t[].plain)
                 if t[].tx.readable() == 0:
                     pool.give(t[].tx)
+                if t[].state == _OPEN:
+                    _rest(t, exec_at(src_at(src)[].executor)[].now())
             return n  # 0 (end of input), WANT_READ or an error
 
     @staticmethod
