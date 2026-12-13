@@ -129,6 +129,8 @@ payload bytes sent (compressed, if they were), and `complete` if the
 handler returned 0 and the connection (the stream) didn't fail.
 """
 
+from std.ffi import external_call
+from std.sys import get_defined_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
@@ -192,7 +194,9 @@ comptime _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+
 #
 # SHA-1 here only derives the accept value from the client's key (RFC 6455,
 # 4.2.2); it protects nothing, so it is written here rather than linking
-# AWS-LC into servers that don't use TLS.
+# AWS-LC into servers that don't use TLS. Builds already linked with
+# AWS-LC can select its hardware-accelerated digest for the handshake
+# with -D MOJO_HTTP_AWSLC_SHA1=1. Both paths hash the key and the GUID.
 
 
 @always_inline
@@ -290,11 +294,19 @@ def base64(p: Int, n: Int) -> String:
 def accept_value(key: StringSpan) -> String:
     """Sec-WebSocket-Accept for a client's Sec-WebSocket-Key."""
     var s = String(key, _GUID)
-    var d = sha1(Int(s.unsafe_ptr()), s.byte_length())
-    _ = s
-    var b = base64(Int(d.unsafe_ptr()), len(d))
-    _ = d^
-    return b^
+    comptime if get_defined_int["MOJO_HTTP_AWSLC_SHA1", 0]() != 0:
+        var digest = Array[UInt8, 20](fill=0)
+        _ = external_call["SHA1", Int](Int(s.unsafe_ptr()), s.byte_length(), Int(digest.unsafe_ptr()))
+        _ = s
+        var value = base64(Int(digest.unsafe_ptr()), 20)
+        _ = digest
+        return value^
+    else:
+        var d = sha1(Int(s.unsafe_ptr()), s.byte_length())
+        _ = s
+        var b = base64(Int(d.unsafe_ptr()), len(d))
+        _ = d^
+        return b^
 
 
 def _b64_char(b: Int) -> Bool:

@@ -18,7 +18,9 @@ measure it on our own machines beside HttpArena's other entries.
   - `POST /json?k=N` parses a `JsonDocument`, reverses and rotates each
     array right by N places, then writes the document with `send_json`;
   - `GET /json/{count}?m=N` returns that many dataset records with totals;
-  - `/ws` echoes WebSocket messages;
+  - `/ws` echoes WebSocket messages. Both images already link AWS-LC for TLS
+    and build with `-D MOJO_HTTP_AWSLC_SHA1=1` to use its SHA-1 implementation
+    for the HTTP/1.1 handshake. The library defaults to the standalone version.
   - `GET /async-db?min=&max=&limit=` queries PostgreSQL
     ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
     connection, queries pipelined over each worker's pool, its share of

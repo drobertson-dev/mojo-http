@@ -23,7 +23,7 @@ RUN git init -q . \
     && pixi install --locked
 RUN pixi run toolchain-install
 COPY server.mojo fortunes.html /src/arena/
-RUN pixi run mojo build --align-functions=64 -I /src \
+RUN pixi run mojo build --align-functions=64 -D MOJO_HTTP_AWSLC_SHA1=1 -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
