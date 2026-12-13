@@ -141,11 +141,15 @@ def info_text(req: Request) -> String:
 
 __async def info(req: Request, res: Response) -> Int:
     """A cookie in the 101; the request's views still valid after it."""
+    var probe = req.header("x-probe")
     res.header("Set-Cookie", "ws=1")
     var ws = res.websocket()
     if __await ws.accept() != 0:
         return 0
     _ = __await ws.send_text(info_text(req))
+    if req.query_int("read", 0) == 1:
+        if __await ws.receive() > 0:
+            _ = __await ws.send_text(probe)
     return 0
 
 

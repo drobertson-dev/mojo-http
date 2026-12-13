@@ -1352,6 +1352,10 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         c[].keep_alive = False
         c[].head_hook = False  # (a handshake is not a response for `on_head`)
         c[].head_out = True
+        # The 101 becomes stream_out for the life of this socket. Start
+        # small for the usual handshake and grow for extra fields or frames.
+        if c[].out.cap == 0:
+            exec_at(cx[].executor)[].io.bufs.take(c[].out, 256, reach=0)
         _begin_response(c, 101)
         c[].out.append_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
         c[].out.append_str(accept_value(Request(h, g).header_value(key)))

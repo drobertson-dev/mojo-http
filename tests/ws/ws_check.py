@@ -295,11 +295,13 @@ def subprotocol(port):
 @check
 def cookie_and_views(port):
     # Cross pool size boundaries, then reuse a small buffer. The request
-    # view must still point at the right value after the 101 is sent.
+    # view must survive the 101 and multiple refills behind the handshake.
     for probe in ("still here", "a" * 3900, "b" * 5000, "again"):
-        ws = Ws(port, "/info", extra="X-Probe: " + probe + "\r\n")
+        ws = Ws(port, "/info?read=1", extra="X-Probe: " + probe + "\r\n")
         assert ws.field("set-cookie") == "ws=1", ws.fields
         assert ws.read_message() == (1, b"/info " + probe.encode())
+        ws.send_frame(2, b"x" * 32768)
+        assert ws.read_message() == (1, probe.encode())
         ws.close()
 
 
@@ -309,7 +311,7 @@ def cookie_and_views(port):
 @check
 def echo_lengths(port):
     ws = Ws(port)
-    for n in [0, 1, 125, 126, 127, 65535, 65536]:
+    for n in [0, 1, 125, 126, 127, 511, 512, 1023, 1024, 4096, 65535, 65536]:
         payload = bytes((i * 7) & 0xFF for i in range(n))
         ws.send_frame(2, payload)
         assert ws.read_message() == (2, payload), n
