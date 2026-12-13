@@ -38,12 +38,17 @@ driver. This entry is an application on its `Router`.
 
 ## Notes
 
-- `entrypoint.sh` starts one server for each listener, each with a worker
-  per CPU (`WORKERS` overrides the count):
-  - 8080: HTTP/1.1, HTTP/2 cleartext by prior knowledge, WebSockets;
-  - 8082: the same, for the h2c profiles;
-  - 8081: TLS 1.3, HTTP/1.1 only;
-  - 8443: TLS 1.3 with HTTP/2, and HTTP/3 over QUIC on UDP 8443.
+- `entrypoint.sh` starts one server per listener. Each normally uses
+  one worker per available CPU. With eight CPUs detected automatically,
+  port 8081 uses five workers. Set `WORKERS` to fix the count for all
+  listeners. The individual overrides below take precedence.
+
+  | Port | Protocols | Worker override |
+  |---|---|---|
+  | 8080 | HTTP/1.1, h2c by prior knowledge, WebSockets | `H1_WORKERS` |
+  | 8082 | The same, used for h2c profiles | |
+  | 8081 | TLS 1.3, HTTP/1.1 only | `H1_TLS_WORKERS` |
+  | 8443 | HTTP/2 over TLS 1.3 and HTTP/3 over QUIC on UDP | |
 
   The two TLS listeners start only when the certificate and key are
   mounted (`$TLS_CERT`, `$TLS_KEY`; `/certs/server.crt` and
@@ -54,7 +59,10 @@ driver. This entry is an application on its `Router`.
   where the container may use it, and through epoll where it may not.
 - The database pool is `DATABASE_MAX_CONN`, less three, divided among the
   workers.
-- The framework's defaults throughout: the listeners differ only in the
-  protocols they speak, and no setting is changed for a profile.
+- The image uses the linked AWS-LC SHA-1 routine for the WebSocket
+  handshake. On Linux it sets `MOJO_HTTP_DELAY_ACK=1` so a plaintext
+  TCP response can acknowledge the request. An incomplete request or
+  frame asks for an immediate ACK before waiting for more bytes.
+  The launcher uses the same settings across profiles.
 - The gateway profiles and `production-stack` run this image behind a
   proxy: `mojo-http_nginx` and `mojo-http_caddy`.
