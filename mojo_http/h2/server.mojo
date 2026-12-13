@@ -299,6 +299,28 @@ struct _Payload(ImplicitlyCopyable, TrivialRegisterPassable):
     """The block it holds a reference to."""
 
 
+comptime _EXTRA_BLOCKS = 8
+"""Additional short blocks kept per connection for alternating responses."""
+
+
+struct _StableBlock(Movable):
+    """Only a 200 whose encoding left the HPACK table unchanged. A hit
+    requires the same table version, Date, length and every field byte."""
+
+    var version: Int
+    var second: Int
+    var length: Int
+    var fields: ByteBuf
+    var block: ByteBuf
+
+    def __init__(out self):
+        self.version = -1
+        self.second = 0
+        self.length = 0
+        self.fields = ByteBuf(0)
+        self.block = ByteBuf(0)
+
+
 struct H2(Movable):
     var conn: Int
     var ex: Int
@@ -341,6 +363,7 @@ struct H2(Movable):
     var rc_second: Int
     var rc_fields: ByteBuf
     var rc_block: ByteBuf
+    var rc_more: List[_StableBlock]
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
@@ -451,6 +474,7 @@ struct H2(Movable):
         self.rc_second = 0
         self.rc_fields = ByteBuf(0)
         self.rc_block = ByteBuf(0)
+        self.rc_more = List[_StableBlock]()
         self.num = ByteBuf(0)
         self.resets = List[Int]()
         self.reset_pos = 0
@@ -1513,6 +1537,23 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         hb[].append(h[].rc_block.read_ptr(), h[].rc_block.readable())
         _emit_block(h, sid, end)
         return
+    # Retain a few alternating header blocks as well as the last one.
+    # An occupied slot is only a candidate. Compare the exact inputs.
+    var first = not h[].alt_svc_sent
+    var candidate = code == 200 and length >= 0 and nf > 0 and nf <= 128
+    var bucket = (length ^ (length >> 7) ^ nf) & (_EXTRA_BLOCKS - 1)
+    if candidate and len(h[].rc_more) > 0:
+        var entry = Pointer(to=h[].rc_more[bucket])
+        if (
+            entry[].version == enc[].version
+            and entry[].second == cx[].date.second
+            and entry[].length == length
+            and entry[].fields.readable() == nf
+            and external_call["memcmp", c_int](entry[].fields.read_ptr(), sc[].resp_headers.read_ptr(), nf) == 0
+        ):
+            hb[].append(entry[].block.read_ptr(), entry[].block.readable())
+            _emit_block(h, sid, end)
+            return
     var version = enc[].version
     enc[].begin_block(hb[])
     var num = Pointer(to=h[].num).unsafe_origin_cast[MutUntrackedOrigin]()
@@ -1535,7 +1576,21 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
             # "Alt-Svc: <value>\r\n": the value, as a field.
             enc[].field(hb[], t[], Int("alt-svc".ptr()), 7, cx[].alt_svc.read_ptr() + 9, cx[].alt_svc.readable() - 11)
     _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
-    if enc[].version == version:
+    # Alt-Svc can be added once outside the stored application fields.
+    if enc[].version == version and not first:
+        if candidate and hb[].readable() <= 64 and h[].rc_version == version:
+            if len(h[].rc_more) == 0:
+                h[].rc_more = List[_StableBlock](capacity=_EXTRA_BLOCKS)
+                for _ in range(_EXTRA_BLOCKS):
+                    h[].rc_more.append(_StableBlock())
+            var dest = Pointer(to=h[].rc_more[bucket])
+            dest[].version = version
+            dest[].second = cx[].date.second
+            dest[].length = length
+            dest[].fields.clear()
+            dest[].fields.append(sc[].resp_headers.read_ptr(), nf)
+            dest[].block.clear()
+            dest[].block.append(hb[].read_ptr(), hb[].readable())
         h[].rc_version = version
         h[].rc_code = code
         h[].rc_length = length

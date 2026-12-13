@@ -769,6 +769,26 @@ def response_fields_indexed(port, tls):
 
 
 @check
+def alternating_blocks(port, tls):
+    # Vary length, then change the field bytes without changing their
+    # length. Repeat after a table resize and with indexing disabled.
+    c = Client(port, tls, window=262144, auto_window=False)
+    sid = 1
+    for capacity in (4096, 0, 256, 4096):
+        c.send(SettingsFrame(0, settings={1: capacity}))
+        for tag in ("red", "tan", "red"):
+            for n in [13, 257, 31, 4096, 31, 13, 257] * 2 + list(range(1, 12)):
+                r = get(c, sid, f"/tagged?n={n}&tag={tag}")
+                assert r["status"] == 200 and r["body"] == pattern(n), r["status"]
+                assert header(r, "x-tag") == tag and header(r, "content-length") == str(n), r["headers"]
+                sid += 2
+        r = get(c, sid, "/")
+        assert r["body"] == b"Hello, World!" and header(r, "x-tag") is None, r["headers"]
+        sid += 2
+    assert c.goaway is None
+
+
+@check
 def cookies_never_indexed(port, tls):
     c = Client(port, tls)
     for sid in (1, 3):
