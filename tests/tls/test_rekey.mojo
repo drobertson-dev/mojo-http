@@ -269,6 +269,11 @@ def test_the_last_record_lends_its_storage_until_the_reader_finishes() raises:
     assert_equal(t[].rx.read_ptr(), start)
     assert_equal(t[].rx.readable(), 0)
 
+    # The integer handles and raw pointers above do not borrow their owners.
+    _ = p^
+    _ = roots^
+    _ = cfg^
+
 
 def test_buffered_application_data_across_partial_reads_and_coalesced_records() raises:
     var cfg = config()
@@ -303,6 +308,11 @@ def test_buffered_application_data_across_partial_reads_and_coalesced_records() 
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr + 512, len(last) - 512), len(last) - 512)
     assert_true(output == last)
     assert_equal(t[].plain.readable(), 0)
+
+    # The integer handles and raw pointers above do not borrow their owners.
+    _ = p^
+    _ = roots^
+    _ = cfg^
 
 
 def test_records_set_aside_for_a_write_stay_while_the_server_asks_for_new_keys() raises:
