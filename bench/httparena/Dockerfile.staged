@@ -23,12 +23,11 @@ RUN tar -xf /tmp/mojo-http.tar -C /src && rm /tmp/mojo-http.tar && pixi install 
 COPY mojo-http-toolchain-*.tar.xz /src/build/toolchain/dist/
 RUN pixi run toolchain-install
 COPY server.mojo fortunes.html /src/arena/
-RUN pixi run mojo build --align-functions=64 -D MOJO_HTTP_AWSLC_SHA1=1 -I /src \
+RUN pixi run mojo build --align-functions=64 -I /src \
         -Xlinker -L/src/.pixi/envs/default/lib -Xlinker -lcrypto-awslc \
         -Xlinker -rpath -Xlinker /src/.pixi/envs/default/lib \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
 # After the build, so changing how it's started doesn't rebuild it.
 COPY entrypoint.sh /src/arena/
-ENV MOJO_HTTP_DELAY_ACK=1
 EXPOSE 8080 8081 8082 8443
 CMD ["bash", "/src/arena/entrypoint.sh"]

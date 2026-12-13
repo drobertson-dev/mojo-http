@@ -18,9 +18,7 @@ measure it on our own machines beside HttpArena's other entries.
   - `POST /json?k=N` parses a `JsonDocument`, reverses and rotates each
     array right by N places, then writes the document with `send_json`;
   - `GET /json/{count}?m=N` returns that many dataset records with totals;
-  - `/ws` echoes WebSocket messages. Both images already link AWS-LC for TLS
-    and build with `-D MOJO_HTTP_AWSLC_SHA1=1` to use its SHA-1 implementation
-    for the HTTP/1.1 handshake. The library defaults to the standalone version.
+  - `/ws` echoes WebSocket messages;
   - `GET /async-db?min=&max=&limit=` queries PostgreSQL
     ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
     connection, queries pipelined over each worker's pool, its share of
@@ -37,34 +35,15 @@ measure it on our own machines beside HttpArena's other entries.
     file again when something has happened), so a replaced file is served
     on the next response (HttpArena's staleness probe).
 
-  One program per listener. Both image definitions set
-  `MOJO_HTTP_DELAY_ACK=1` for short plaintext TCP connections on Linux.
-  Set it to `0` to compare the default ACK policy. The TLS listeners
-  are unaffected. To measure split writes with Nagle enabled, run
-  `python3 bench/httparena/tools/ack-latency.py --port 8080` against
-  a local server, once with each setting.
+  One program per listener, a worker per CPU.
 - `entrypoint.sh` starts four of them:
   - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
   - 8082: the same, for the h2c profiles;
   - 8081: TLS 1.3, ALPN `http/1.1` only;
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 
-  Each listener normally has one worker per available CPU. On an
-  automatically detected eight-CPU budget the HTTP/1 TLS listener uses
-  five workers. This improved JSON and file throughput on a four-core
-  SMT partition while keeping the eight-CPU allocation. Set `WORKERS`
-  to use a fixed count on all listeners. `H1_WORKERS` and
-  `H1_TLS_WORKERS` override the count on 8080 and 8081 respectively.
-  In the same test, `H1_TLS_WORKERS=6` traded some peak JSON throughput
-  for lower p99 latency.
-
-  On 8080, `H1_WORKERS=7` helped short-lived WebSockets, limited
-  connections and the paced million-request workload on eight logical
-  CPUs. It also cost sustained throughput on persistent connections.
-  Keep the default for mixed traffic and measure the override with the
-  expected connection lifetime and request rate.
-
-  The servers stand or fall together. When one
+  Each has a worker per CPU, so each worker stays on its own, by default. Only one
+  listener is busy in a profile. They stand or fall together: when one
   exits without being asked to, the launcher stops the others and the
   container ends with a failure
   (`bash bench/httparena/tools/entrypoint-check.sh` checks that, with a

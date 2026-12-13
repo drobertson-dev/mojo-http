@@ -1,5 +1,5 @@
 #!/bin/bash
-# HttpArena's listeners, one mojo-http server per port.
+# HttpArena's listeners, one mojo-http server each, with a worker per CPU:
 # 8080 plaintext (HTTP/1.1, h2c by prior knowledge, /ws), 8082 the same
 # (the h2c profiles' port), and when the certificates are mounted, 8081
 # (TLS, HTTP/1.1 only) and 8443 (TLS, h2; HTTP/3 on UDP 8443).
@@ -10,14 +10,6 @@
 # looks healthy with part of its ports answering. bash, for `wait -n`:
 # the launcher sleeps in it and costs the container no CPU.
 W=${WORKERS:-$(nproc)}
-# The local eight-CPU run saturated the TLS client with workers to
-# spare. Keep the other CPU budgets and explicit WORKERS untouched.
-H1=${H1_WORKERS:-$W}
-H1_TLS=$W
-if [ -z "${WORKERS:-}" ] && [ "$W" = 8 ]; then
-    H1_TLS=5
-fi
-H1_TLS=${H1_TLS_WORKERS:-$H1_TLS}
 CERT=${TLS_CERT:-/certs/server.crt}
 KEY=${TLS_KEY:-/certs/server.key}
 pids=()
@@ -27,10 +19,10 @@ start() {
     pids+=($!)
     names[$!]="$1 $2"
 }
-start plain 8080 "$H1"
+start plain 8080 "$W"
 start plain 8082 "$W"
 if [ -r "$CERT" ] && [ -r "$KEY" ]; then
-    start tls 8081 "$H1_TLS" "$CERT" "$KEY"
+    start tls 8081 "$W" "$CERT" "$KEY"
     start h2 8443 "$W" "$CERT" "$KEY"
 fi
 stopping=

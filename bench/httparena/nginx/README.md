@@ -30,9 +30,6 @@ the gateway profiles and `production-stack`.
   connection. Set `MOJO_REDIS_POOL` to change the limit per worker.
   The production proxy retires idle backend connections after three
   seconds, before the server's five-second idle timeout.
-- The production edge reuses open files under `/static/` and rechecks
-  their metadata after one second. Replacing a mounted file can take
-  that long to show up. The response still asks clients to revalidate.
 - The two gateway profiles set the nginx worker count in Compose.
   For `production-stack`, nginx uses `worker_processes auto`. Check the
   running worker count when changing CPU affinity.
