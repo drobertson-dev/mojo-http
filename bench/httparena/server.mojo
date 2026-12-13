@@ -22,7 +22,7 @@ from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
 from std.sys import argv
 
-from mojo_http.api import from_json
+from mojo_http.api import JsonDocument, from_json
 from mojo_http.api.json import Flatten, RawJson, parse_int, send_json, to_json
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.cache import MemoryCache
@@ -103,6 +103,28 @@ def _load_dataset() -> List[Item]:
 
 
 comptime _DATASET = _Global["httparena.dataset", _load_dataset]
+
+
+def json_arrays(req: Request, res: Response):
+    """POST /json?k=...: reorder every array in the submitted document."""
+    if req.body_len() > 1024 * 1024:
+        res.status(413)
+        return
+    var k = req.query_int("k", -1)
+    if k < 0 or k > 999999999:
+        res.status(400)
+        return
+    try:
+        var doc = JsonDocument(req.body(), max_depth=32)
+        if not doc.is_object() and not doc.is_array():
+            res.status(400)
+            return
+        for i in range(doc.array_count()):
+            doc.reverse_array(i)
+            doc.rotate_array(i, k)
+        send_json(res, doc)
+    except:
+        res.status(400)
 
 
 def json_items(req: Request, res: Response):
@@ -873,6 +895,7 @@ def main() raises:
     router.get("/baseline2", baseline)
     router.get("/pipeline", pipeline)
     router.get("/json/:count", json_items)
+    router.post("/json", json_arrays)
     router.post("/echo", echo_body)
     router.get[delay]("/delay/:ms")
     router.get[async_db]("/async-db")

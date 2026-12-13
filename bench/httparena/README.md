@@ -15,6 +15,9 @@ measure it on our own machines beside HttpArena's other entries.
   - `GET /pipeline` answers `ok`;
   - `GET /delay/{ms}` waits asynchronously;
   - `POST /echo` sends the body back;
+  - `POST /json?k=N` parses a `JsonDocument`, reverses and rotates each
+    array right by N places, then writes the document with `send_json`;
+  - `GET /json/{count}?m=N` returns that many dataset records with totals;
   - `/ws` echoes WebSocket messages;
   - `GET /async-db?min=&max=&limit=` queries PostgreSQL
     ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
@@ -99,7 +102,7 @@ cd ~/httparena
 ./scripts/validate.sh mojo-http
 ./scripts/validate.sh mojo-http_nginx                    # needs Docker Compose
 ./scripts/validate.sh mojo-http_caddy
-./scripts/benchmark-lite.sh mojo-http baseline,pipelined
+./scripts/benchmark-lite.sh mojo-http baseline,limited-conn
 ```
 
 It needs Docker. `benchmark-lite.sh` is HttpArena's driver for small
@@ -116,27 +119,19 @@ compare with each other, not with HttpArena's leaderboard.
 
 ## Profiles
 
-The profiles the three entries subscribe to: all of HttpArena's but
-`connections-5m` (five million held connections: unscored, and run only for
-the entries on HttpArena's allowlist).
+The entries list the profiles they support in their respective `meta.json` files.
 
 `mojo-http`:
-- `baseline`, `pipelined` and `limited-conn` (HTTP/1.1), and `async`
+- `baseline` and `limited-conn` (HTTP/1.1), and `async`
   (`GET /delay/{ms}` over held connections);
 - `latency-1m` and `latency-10k`: baseline's GET at a fixed offered rate,
   ranked on the CPU it cost the server (zrk, below);
-- `connections-1m` and `connections-1m-tls`: the same GET over keep-alive
-  connections held open, a request on each every four seconds, the fleet
-  grown 100,000 a step to a million (plaintext on 8080, TLS 1.3 on 8081).
-  Scored on how many are held and what holding them costs: CPU a request,
-  memory a connection, median and p99 latency. Nothing in the entry is set
-  for them: the listeners are on every address, there is no connection
-  limit, and the server's default idle timeout is the five seconds the
-  profile asks for at least. Run on a 24 GB machine, in a network namespace
-  of their own: the whole million in plaintext, 400,000 over TLS (the
-  generator's and the kernel's share of a million TLS sessions doesn't fit
-  there);
-- `json-comp` (gzip from `Compress`) and `json-tls`;
+- `connections-1m` grows the number of held HTTP/1.1 connections on port
+  8080 by 100,000 per step up to a million. Each sends one GET every four
+  seconds. The default idle timeout is five seconds;
+- `json` uses the POST route above with documents up to 1 MiB and 32
+  levels deep. `json-comp` (gzip from `Compress`) and `json-tls` use the
+  dataset GET route;
 - `8gbit` (a 10 KB echo over TLS, also at a fixed rate) and `static-tls`
   (HTTP/1.1 over TLS);
 - `async-db` and `fortunes` (PostgreSQL; fortunes rendered by
