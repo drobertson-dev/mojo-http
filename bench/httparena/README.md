@@ -129,6 +129,8 @@ The entries list the profiles they support in their respective `meta.json` files
 - `connections-1m` grows the number of held HTTP/1.1 connections on port
   8080 by 100,000 per step up to a million. Each sends one GET every four
   seconds. The default idle timeout is five seconds;
+- `uneven-con` first exercises 64,000 connections and then keeps 1,024
+  busy on just two server CPUs. The same baseline GET runs in both windows;
 - `json` uses the POST route above with documents up to 1 MiB and 32
   levels deep. `json-comp` (gzip from `Compress`) and `json-tls` use the
   dataset GET route;
