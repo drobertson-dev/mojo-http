@@ -707,9 +707,19 @@ def invalid_protocol_offers_refused(port):
 
 @check
 def repeated_key_or_version_refused(port):
-    for extra in ["Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "Sec-WebSocket-Version: 13\r\n"]:
+    key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    for extra in [key, key + "X-Test: t\r\n" + key, "Sec-WebSocket-Version: 13\r\n"]:
         out = raw_request(port, upgrade_text("/echo", extra=extra))
         assert out.startswith("HTTP/1.1 400"), (extra, out)
+
+
+@check
+def key_after_version(port):
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    text = upgrade_text("/echo", key=None, extra="X-Test: t\r\nsEc-WebSocket-kEy: " + key + "\r\n")
+    out = raw_request(port, text)
+    assert out.startswith("HTTP/1.1 101"), out
+    assert "Sec-WebSocket-Accept: " + accept_for(key) in out, out
 
 
 @check

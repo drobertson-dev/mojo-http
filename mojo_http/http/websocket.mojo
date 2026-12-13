@@ -397,15 +397,6 @@ def _same_bytes(a: Int, an: Int, b: Int, bn: Int) -> Bool:
     return True
 
 
-def _field_count(req: Request, name: StringSpan) -> Int:
-    var n = 0
-    for i in range(req.header_count()):
-        var nm = req.header_name(i)
-        if eq_ignore_case(Int(nm.unsafe_ptr()), nm.byte_length(), name):
-            n += 1
-    return n
-
-
 def _protocols(req: Request, found: Int, fn_len: Int, mut offered: List[Int]) -> Bool:
     """Collect the offered subprotocols (address, length) into `offered`.
     False for an invalid offer: an element that isn't a token, a repeated
@@ -454,7 +445,7 @@ def _tunnel(c: ConnPtr) -> Bool:
     return c[].h2_slot >= 0 or c[].h3 != 0
 
 
-def _check(c: ConnPtr, req: Request) -> Int:
+def _check(c: ConnPtr, req: Request, mut key: Int) -> Int:
     """0 if the request is a valid opening handshake, else the status to
     answer: 426 for another protocol version, 400 otherwise (also for a
     repeated key or version field, or an invalid subprotocol offer). Over
@@ -474,16 +465,33 @@ def _check(c: ConnPtr, req: Request) -> Int:
             return 400
     elif not is_upgrade(req) or not c[].body_done:
         return 400
-    if _field_count(req, "sec-websocket-version") != 1:
-        return 400 if _field_count(req, "sec-websocket-version") > 1 else 426
-    var v = req.header("sec-websocket-version")
+    # Find the mandatory singleton fields together. Remember the key's
+    # index for the response. Parse offers only when one is present.
+    var version = -1
+    var protocols = False
+    for i in range(req.header_count()):
+        var name = req.header_name(i)
+        var p = Int(name.unsafe_ptr())
+        var n = name.byte_length()
+        if eq_ignore_case(p, n, "sec-websocket-version"):
+            if version >= 0:
+                return 400
+            version = i
+        elif not tunnel and eq_ignore_case(p, n, "sec-websocket-key"):
+            key = i if key == -1 else -2
+        elif eq_ignore_case(p, n, "sec-websocket-protocol"):
+            protocols = True
+    if version < 0:
+        return 426
+    var v = req.header_value(version)
     if not eq_ignore_case(Int(v.unsafe_ptr()), v.byte_length(), "13"):
         return 426
-    if not tunnel and (_field_count(req, "sec-websocket-key") != 1 or not _key_ok(req.header("sec-websocket-key"))):
+    if not tunnel and (key < 0 or not _key_ok(req.header_value(key))):
         return 400
-    var offered = List[Int]()
-    if not _protocols(req, 0, 0, offered):
-        return 400
+    if protocols:
+        var offered = List[Int]()
+        if not _protocols(req, 0, 0, offered):
+            return 400
     return 0
 
 
@@ -1293,7 +1301,8 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             return 0  # already accepted
         if c[].head_out or c[].send_busy:
             return ERR_BUSY  # the response was already committed
-        var bad = _check(c, Request(h, g))
+        var key = -1
+        var bad = _check(c, Request(h, g), key)
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED
@@ -1332,14 +1341,13 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         c[].head_out = True
         _begin_response(c, 101)
         c[].out.append_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-        c[].out.append_str(accept_value(Request(h, g).header("sec-websocket-key")))
+        c[].out.append_str(accept_value(Request(h, g).header_value(key)))
         c[].out.append_str("\r\n")
         _answer_fields(Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin](), proto, pn, w, offer)
         c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
         c[].out.append_str("\r\n")
         c[].stream_out.clear()
-        c[].stream_out.append(c[].out.read_ptr(), c[].out.readable())
-        c[].out.clear()
+        swap(c[].stream_out, c[].out)
         w[].send_deadline = deadline_after(_now_ns(c), cx[].write_ns)
     c[].deadline = _ws(c)[].send_deadline
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
