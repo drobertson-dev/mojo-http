@@ -26,7 +26,10 @@ the gateway profiles and `production-stack`.
   unmodified, Redis, and the server.
 - The server reads an item through an in-memory cache shared by its
   workers, then Redis, then PostgreSQL. A POST updates the row and drops
-  both cached copies.
+  both cached copies. Each worker pipelines commands on one Redis
+  connection. Set `MOJO_REDIS_POOL` to change the limit per worker.
+  The production proxy retires idle backend connections after three
+  seconds, before the server's five-second idle timeout.
 - The two gateway profiles set the nginx worker count in Compose.
   For `production-stack`, nginx uses `worker_processes auto`. Check the
   running worker count when changing CPU affinity.

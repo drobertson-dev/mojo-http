@@ -79,6 +79,7 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - DATABASE_MAX_CONN=256
       - REDIS_URL=redis://127.0.0.1:6379
+      - MOJO_REDIS_POOL=${MOJO_REDIS_POOL:-1}
     volumes:
       - ${DATA_DIR}/dataset.json:/data/dataset.json:ro
     depends_on:
