@@ -558,6 +558,18 @@ def server_closes(port):
 
 
 @check
+def server_burst_crosses_send_queue(port):
+    # More than twice the send queue in short frames, then a close.
+    # A writer waiting for room must keep every frame in order.
+    ws = Ws(port, "/count?burst=1")
+    for i in range(5000):
+        assert ws.read_message() == (1, b"x" * 120 + str(i).encode()), i
+    ws.expect_close(1000)
+    ws.send_frame(8, struct.pack("!H", 1000))
+    ws.expect_eof()
+
+
+@check
 def handler_return_closes_1000(port):
     ws = Ws(port, "/count")
     for i in range(5):
