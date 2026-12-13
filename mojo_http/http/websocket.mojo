@@ -1674,7 +1674,8 @@ struct WebSocket(TrivialRegisterPassable):
         if a == 0:
             return ERR_CLOSED
         var c = _conn(a)
-        var bad = _check(c, Request(self._h, self._g))
+        var key = -1
+        var bad = _check(c, Request(self._h, self._g), key)
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED
