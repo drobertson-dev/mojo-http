@@ -1,55 +1,56 @@
 # Architecture
 
-How mojo-http is built: what it depends on, how it is layered, and how a
-connection is served. The module docstrings hold the detail; this is the
-map. Several choices here date from the limits of Modular's 1.2.0 compiler
-([the record](ASYNC-ENVELOPE.md)), which this project built with until it
-moved to its own toolchain; where one still shows, it says so.
+A worker owns each connection and runs the tasks that use it. When one
+task waits for a timer or a socket, the worker can pick up another ready
+task. That is how the [first server](GETTING-STARTED.md) answers a
+second request while the first response is still streaming.
+
+## Follow a request
+
+1. **Accept the connection.** A worker takes ownership of the socket and
+   keeps it for the life of the connection. Its executor schedules the
+   work, so ordinary reads and writes stay on that worker.
+2. **Select a protocol.** A TCP connection uses HTTP/1.1 or HTTP/2. An
+   HTTP/3 connection runs over QUIC on UDP. Each protocol has its own
+   driver and presents the same request and response handles to the app.
+3. **Choose a handler.** The router matches the method and path. For a
+   typed endpoint, the [API layer](API.md) checks inputs before calling
+   `handle`. The [ASGI bridge](ASGI.md) can instead hand a request to a
+   Python application.
+4. **Write the response.** The handler can finish in one call or send
+   pieces. If the connection cannot take another piece, awaiting a send
+   gives the worker time to run other tasks. This limits how far a fast
+   producer can get ahead of a slow reader.
 
 ## Dependency rule
 
-> Only Mojo source and Mojo standard-library imports, plus calls to
-> platform-provided operating-system libraries (libc/libSystem) through FFI,
-> plus AWS-LC for cryptographic primitives only.
+The native server uses the Mojo standard library and operating system
+interfaces for networking, clocks, files and threads. The TLS and QUIC
+implementations use AWS-LC for cryptographic primitives. A plain listener
+can still need AWS-LC if the application makes outbound HTTPS requests.
+See [the outbound example](../examples/outbound_app.mojo).
 
-Allowed: `socket`, `recv`, `kevent`, `epoll_*`, `io_uring_*` (as raw
-system calls), `pthread_*`, `clock_gettime` via `external_call`. The Mojo compiler runtime (coroutine frame allocation,
-the bundled allocator) is part of the toolchain, not an added dependency.
-
-Not allowed: CPython, libuv, Tokio, liburing, third-party parsers or
-networking packages, or any TLS library's protocol layer. The only Pixi
-dependencies are Python (for the checkers and the ASGI bridge) and
-`aws-lc`, installed as `libcrypto-awslc`, so it doesn't collide with the
-OpenSSL that Python brings along; the compiler is this project's own
-toolchain ([toolchain/](../toolchain/README.md)). A program that never
-calls `start_tls` doesn't link AWS-LC.
+The optional ASGI bridge loads CPython. Its launcher normally starts a
+process per worker. In threaded mode, a free-threaded Python interpreter
+can run event loops on several threads.
 
 ## Layering
 
-```text
-mojo_http/platform/   OS bindings: sockets, kqueue and epoll, threads, clock, files
-mojo_http/runtime/    coroutine bridge, tasks, executor, timers, channels,
-                      I/O driver, worker groups
-mojo_http/net/        nonblocking TCP; byte transports under connections
-mojo_http/tls/        TLS 1.3: messages, key schedule, records, sessions,
-                      tickets (primitives from AWS-LC)
-mojo_http/http/       HTTP/1.1 connections, the application interface, router,
-                      static files, access log, WebSockets
-mojo_http/h2/         HTTP/2: frames, HPACK, the connection driver
-mojo_http/api/        the FastAPI-shaped layer: endpoint structs, JSON and
-                      OpenAPI by reflection (an application on http/)
-mojo_http/asgi/       the ASGI bridge: a Python application in CPython on
-                      the main thread, fed by the workers
-http_app/             the portable application facade (APP-CONTRACT.md)
-```
+| Responsibility | Packages |
+| --- | --- |
+| Portable application and client interfaces | `http_app` and `http_client` |
+| Routing, application state, streaming, static files | `mojo_http.http` |
+| Typed endpoints, templates, middleware and Python integration | `api`, `template`, `middleware`, `asgi` |
+| HTTP/2, HTTP/3 and gRPC | `h2`, `h3`, `grpc` |
+| Outbound calls, data access and shared cache | `client`, `pg`, `redis`, `cache` |
+| TCP, TLS and QUIC | `net`, `tls`, `quic` |
+| Task scheduling, timers and I/O | `runtime`, `platform` |
 
-HTTP never reaches into the scheduler: `runtime/` knows nothing about it,
-and HTTP uses only the runtime's public awaitables and handles. Python
-enters no layer except the optional ASGI bridge, and there only on the main
-thread. All private coroutine imports live in one module,
-`mojo_http/runtime/_coro.mojo`, so a toolchain change should only touch it.
-[Modularity](MODULARITY.md) covers what is already separate and what isn't
-yet.
+Short package names in the table are under `mojo_http`. Applications
+can target the [portable contract](APP-CONTRACT.md). Internally, the
+HTTP connection drivers use scheduler and I/O primitives directly.
+The scheduler can also run [a TCP server](../examples/echo_server.mojo)
+without HTTP.
 
 ## The runtime
 
@@ -189,8 +190,11 @@ the entries in it.
 
 ## Serving a connection
 
-1. **Accepting.** The worker that accepts a connection owns it, and runs it
-   as one task.
+The following sequence covers TCP. For HTTP/3, see the
+[QUIC driver](../mojo_http/quic/conn.mojo) and the
+[HTTP/3 server](../mojo_http/h3/server.mojo).
+
+1. **Accepting.** The worker that accepts a TCP connection owns its task.
    - **On Linux with several workers,** each worker has its own listening
      socket on the port, bound with SO_REUSEPORT. The kernel spreads new
      connections between them by their addresses.
@@ -213,18 +217,11 @@ the entries in it.
    bytes in cleartext, hands the connection to the HTTP/2 driver
    (`mojo_http/h2/server.mojo`). Everything else stays HTTP/1.1 on the same
    port.
-4. **HTTP/1.1** is a synchronous state machine (`_conn_step` in
-   `mojo_http/http/server.mojo`), driven by a three-line step/suspend
-   coroutine:
-   1. read the head;
-   2. answer 100-continue if it was asked for;
-   3. read the body;
-   4. run the handler;
-   5. write the response;
-   6. go on to the next request, or close.
-
-   Requests are parsed in place: views point into the input buffer.
-   Responses to pipelined requests are coalesced into one write.
+4. **HTTP/1.1.** The connection parses the request head in place and
+   selects an endpoint. The handler can read the body incrementally or
+   use a buffered body. Once the response finishes, the connection
+   continues with the next request or closes. The server can combine
+   several pipelined responses into one write.
 5. **HTTP/2** is one task per connection, with a single wait registered on
    everything it needs at once: the socket in either direction, its
    deadline, the streams' notifications, and each running producer. Stream
@@ -241,23 +238,10 @@ the entries in it.
      and a WebSocket get a task each. It can await, read the body as it
      arrives, and stream the response.
 
-   Modular's 1.2.0 compiler shaped this interface, and two of its marks
-   remain as the handler contract:
-   - awaits of raising functions didn't lower there (rule 2), so handlers
-     return status codes rather than raising;
-   - owned arguments to async functions didn't compile, so handlers get
-     handles rather than owned requests.
+   A typed `AsyncRoute` waits for input collection and validation
+   before its `handle` method runs. For incremental reads as data
+   arrives, use a lower-level [async handler](../examples/portable_app.mojo).
 
-   Others are gone with it: an async request was a task of its own
-   (awaiting a child coroutine was broken, rule 3), and endpoints and
-   streamed responses held synchronous spawn thunks (an async function
-   could not be called through a pointer). An endpoint now holds the async
-   handler itself, and a connection its response's producer.
-
-   This project's toolchain lifts each of these limits
-   ([toolchain/](../toolchain/README.md)); the two marks above stay
-   because they are the interface, which code written against it relies
-   on.
 7. **Handles.** `Request`, `Response`, `Context` and `WebSocket` are a
    control record from a per-worker pool, plus its generation. When a
    request ends, its generation moves on. A handle kept too long then gets

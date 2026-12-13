@@ -16,12 +16,12 @@ pip install mojo-http-asgi                    # once, into the application's env
 mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
 ```
 
-The wheel carries the server and the libraries it loads, so it needs no
-Mojo or Pixi: one per platform (Linux x86-64 so far: glibc 2.35 or later,
-a CPU with AVX2), for any CPython 3.12+, free-threaded too. From a
-checkout, `pixi run package-wheel` builds it for this platform into
-`build/wheel/`
-([building](BUILDING.md#depending-on-it-without-the-source)).
+The wheel includes the server and its runtime libraries. It needs Linux
+x86-64-v3, glibc 2.35 or later and CPython 3.12 or later with a shared
+`libpython`. Free-threaded builds are supported. The launcher loads
+Python from the current environment. See [the package guide](../python/README.md)
+for interpreter requirements and [Building](BUILDING.md#depending-on-it-without-the-source)
+to build a wheel locally.
 
 The application's own middleware (Starlette's sessions, CORS, gzip and
 trusted hosts, a function under `@app.middleware("http")`) is part of the
@@ -76,10 +76,10 @@ options:
 - **`--timeout-graceful-shutdown SECONDS`:** how long a stop lets
   requests in progress finish before cancelling them: 10 by default
   (uvicorn's option of that name waits without end unless set).
-- **`--config FILE`:** a settings file for the server's other limits and
-  timeouts, a line each (`ws_message_timeout_ms = 600000`): every field
-  of `ServerConfig`, as [DEPLOYING.md](DEPLOYING.md#settings) lists them.
-  The options given on the command line come on top of the file.
+- **`--config FILE`** loads [server settings](DEPLOYING.md#settings).
+  In the 0.0.7 launcher, `--no-http2` can disable HTTP/2 and
+  `--ws-per-message-deflate` can enable compression. For the reverse
+  changes, set `h2 = true` or `ws_deflate = false` in the file.
 - **`--proxy-headers` / `--no-proxy-headers`, `--forwarded-allow-ips
   LIST`:** take the client and scheme from a trusted proxy. On by default
   for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
@@ -249,10 +249,11 @@ own thread, driven from the event loop.
 With `inline=0` the HTTP side has worker threads of its own instead.
 Free-threaded CPython's several event loops need that, one worker each;
 there the two sides meet across threads, also in plain memory:
-1. **A worker** reads a request's whole body and copies the request into a
-   record. It queues the record, and waits for the record's `Notice`
-   (`mojo_http/runtime/notice.mojo`). The first record into an empty queue
-   writes a byte to a pipe the event loop watches.
+1. **A worker** queues the request for Python. Bodies that have already
+   arrived and bodies with a known length of at most 64 KiB can be
+   delivered in one message. Larger or unknown-length bodies can stream
+   in pieces. The configured body limit applies in both cases. The first
+   record in an empty queue wakes the event loop through a pipe.
 2. **The event loops** run the application on asyncio (uvloop if it is
    installed): the main thread's loop, plus one per further worker on a
    free-threaded CPython. Each worker queues to one loop. The loop takes

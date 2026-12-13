@@ -1422,6 +1422,9 @@ UNAVAILABLE for an upstream that isn't there). Both under ASAN.
 
 ## Static files
 
+To serve generated HTML with directory indexes, follow the
+[static site guide](STATIC-SITES.md).
+
 `Static(app, root, prefix, cache_control, precompressed, cache_bytes,
 cache_file_max)` serves files from under a root for GET and HEAD, and
 passes everything else to the wrapped application.

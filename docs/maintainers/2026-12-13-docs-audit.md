@@ -134,16 +134,14 @@ Keep worker-local pools, deadlines, URL handling, trust and current limits. Dist
 
 ## Can examples use plain async and await?
 
-**Yes, with a compiler warning.** The [pinned upstream revision](https://github.com/drobertson-dev/mojo-http/blob/b4101f1f9b166764b32b6d2eee43c626b96692ee/toolchain/toolchain.lock.json#L3-L6) already maps [`async` and `await` to the same tokens as the underscored forms](https://github.com/modular/modular/blob/527d069ee11a41ac5320af1f9402db0a66b2b868/Mojo/lib/MojoParser/Lexer.cpp#L434-L443). The underscores acknowledge the experimental feature and suppress the diagnostic. They convey no access restriction or stability guarantee.
+**Yes.** Use `async def` and `await` in guides and runnable examples. The
+[pinned upstream lexer](https://github.com/modular/modular/blob/527d069ee11a41ac5320af1f9402db0a66b2b868/Mojo/lib/MojoParser/Lexer.cpp#L434-L443)
+maps both spellings to the same tokens. No syntax proxy is needed.
 
-| Source spelling | Normal build with the project's compiler | `--Werror` |
-| --- | --- | --- |
-| `async def` and `await` | Warned, ran and returned 7 | Failed on the experimental diagnostic |
-| `__async def` and `__await` | Ran and returned 7 without that warning | Passed |
-
-The test used `Runtime.block_on` with a coroutine awaiting `sleep_ms(1)`. A temporary copy of the full hello server using plain spellings also built and passed the one-worker streaming check. [The test runner](https://github.com/drobertson-dev/mojo-http/blob/b4101f1f9b166764b32b6d2eee43c626b96692ee/tests/run.sh#L99-L116) treats library warnings as failures.
-
-**Example style.** Use `async def` and `await` in the guides and runnable examples. The [build guide](../BUILDING.md#building) explains the experimental warning and the effect of `--Werror`. No syntax proxy is needed.
+At the audited revision, the plain spellings emitted an experimental
+warning that failed a build with `--Werror`. The compiler change for the
+next release removes this specific diagnostic. The original streaming
+check passed using plain spellings.
 
 ## Benchmarks and changelog
 

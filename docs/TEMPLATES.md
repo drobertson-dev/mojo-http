@@ -1,31 +1,38 @@
 # Templates
 
-`mojo_http.template` renders HTML on the server from templates in Vue's
-template syntax, over data that is an ordinary Mojo struct.
+Render HTML from Mojo structs with a subset of Vue template syntax.
+The template runs on the server and produces ordinary HTML.
+
+Save this as `page.mojo` in the [starter project](GETTING-STARTED.md).
+It renders a heading and escapes the ampersand in the title.
 
 ```mojo
 from mojo_http.template import Template
 
-@fieldwise_init
-struct Fortune(Copyable):
-    var id: Int
-    var message: String
 
 @fieldwise_init
 struct Page(Copyable):
-    var fortunes: List[Fortune]
+    var title: String
 
-var page = Template[Page].load("templates/fortunes.html")    # once, at startup
-...
-res.header("Content-Type", "text/html; charset=utf-8")
-res.text(page.render(Page(fortunes^)))                       # per request
+
+def main() raises:
+    var page = Template[Page].parse("<h1>{{ title }}</h1>", "page.html")
+    print(page.render(Page("Docs & examples")))
+```
+
+```sh
+pixi run mojo-patched build page.mojo
+./page
 ```
 
 ```html
-<table>
-  <tr v-for="f in fortunes"><td>{{ f.id }}</td><td>{{ f.message }}</td></tr>
-</table>
+<h1>Docs &amp; examples</h1>
 ```
+
+For a larger page, use `Template[Page].load("page.html")` at startup.
+Set `Content-Type` to `text/html; charset=utf-8` and pass the result of
+`render` to `res.text` in your handler. The [fortunes template](../bench/httparena/fortunes.html)
+shows how to render a list of rows.
 
 ## Checked when loaded
 
@@ -131,8 +138,9 @@ An expression may use:
 **At load time:**
 - An unknown field is refused.
 - Member access on something that isn't a struct is refused.
-- Indexing anything but a list is refused, and so is a `v-for` over
-  anything but a list or a count.
+- An integer index selects a list item. A literal field name such as
+  `item['name']` selects the same struct field as `item.name`.
+- `v-for` accepts a list or an integer count.
 
 **At render time:**
 - An index past the end, or a path through `null`, is `null`.

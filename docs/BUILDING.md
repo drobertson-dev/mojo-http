@@ -2,11 +2,9 @@
 
 ## Hosts
 
-Linux x86-64 (Ubuntu 24.04 is what the lanes run on). That is the one
-platform the project's compiler is built for so far
-([the toolchain](#the-toolchain)); Linux ARM64 and macOS (Apple silicon)
-built and passed every lane with Modular's own compiler up to 0.0.3, and
-come back when the toolchain is built for them.
+This guide covers building the server from a checkout on Linux x86-64.
+CI runs on Ubuntu 24.04. To use the library in your own project, follow
+[Getting started](GETTING-STARTED.md).
 
 glibc 2.35 and GCC 12's libstdc++ or later are needed (Ubuntu 22.04,
 Debian 12 or later): this code uses nothing newer than glibc 2.34, but the
@@ -23,9 +21,8 @@ AddressSanitizer; and any of these when started by hand.
 
 - **[Pixi](https://pixi.sh/latest/installation/).** It installs Python and
   AWS-LC 5.12.0 (`pixi.toml`, `pixi.lock`).
-- **The compiler,** which is not a conda package: Mojo 1.2 with this
-  project's patches, installed into the checkout by `pixi run
-  toolchain-install` ([the toolchain](#the-toolchain)).
+- **The compiler.** `pixi run toolchain-install` installs the
+  [pinned toolchain](#the-toolchain) in the checkout.
 - **The system C toolchain** (`build-essential` on Ubuntu), which Mojo
   links through.
 - **Only for some lanes:**
@@ -48,13 +45,9 @@ AddressSanitizer; and any of these when started by hand.
 ```sh
 pixi install --locked
 pixi run toolchain-install   # once: the compiler, into build/toolchain/installed
-pixi run build-examples      # build/hello_server, echo_server, app_server, portable_app
+pixi run build-examples      # compile the example servers into build/
 ./build/app_server 8080 2    # then open http://127.0.0.1:8080/
 ```
-
-The examples use `async def` and `await`. Mojo 1.2 warns that coroutine
-support is experimental. The default build continues after these warnings.
-If you compile an example with `--Werror`, they become errors.
 
 `mojo` in the pixi environment is the project's compiler
 (`toolchain/bin/mojo` runs the installed one, and says what to do when
@@ -90,18 +83,8 @@ and `http_app`, as precompiled `.mojoc` files in that toolchain's own
 `.mojoc` works only with the compiler that built it, so `mojo-http`
 depends on exactly the toolchain that built it, and on `aws-lc`.
 
-A release's packages are in the prefix.dev channel
-`drobertson-dev/mojo-http`, for Linux x86-64. A project depends on them
-with the channel ahead of conda-forge:
-
-```toml
-[workspace]
-channels = ["https://prefix.dev/drobertson-dev/mojo-http", "conda-forge"]
-platforms = ["linux-64"]
-
-[dependencies]
-mojo-http = "*"
-```
+See [Install the package](GETTING-STARTED.md#install-the-package) for
+the channel order, a complete Pixi manifest and a working program.
 
 `pixi run package-conda` builds both for this platform into `build/conda/`
 with rattler-build ([recipe/](../recipe/recipe.yaml)), then tests each: the
@@ -111,8 +94,7 @@ against the installed packages alone, the first serving a request. Nothing
 is uploaded; that directory is a channel too
 (`file:///path/to/mojo-http/build/conda` in place of the address above).
 
-`pixi run mojo-patched build main.mojo` then builds it. A program that
-serves TLS links AWS-LC, as above. The package also puts `mojo-http-lint`
+A program that serves TLS links AWS-LC, as above. The package also puts `mojo-http-lint`
 on the environment's path: `mojo-http-lint src/`, run in the environment,
 reports in the application's own sources an address taken where its value
 is last mentioned ([the lint](ASYNC-ENVELOPE.md#the-rule-that-remains)).
