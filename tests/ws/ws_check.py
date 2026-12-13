@@ -294,10 +294,13 @@ def subprotocol(port):
 
 @check
 def cookie_and_views(port):
-    ws = Ws(port, "/info", extra="X-Probe: still here\r\n")
-    assert ws.field("set-cookie") == "ws=1", ws.fields
-    assert ws.read_message() == (1, b"/info still here")
-    ws.close()
+    # Cross pool size boundaries, then reuse a small buffer. The request
+    # view must still point at the right value after the 101 is sent.
+    for probe in ("still here", "a" * 3900, "b" * 5000, "again"):
+        ws = Ws(port, "/info", extra="X-Probe: " + probe + "\r\n")
+        assert ws.field("set-cookie") == "ws=1", ws.fields
+        assert ws.read_message() == (1, b"/info " + probe.encode())
+        ws.close()
 
 
 # ------------------------------------------------------------------- messages

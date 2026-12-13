@@ -1940,8 +1940,15 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         # A WebSocket's handshake (`_head_arrived`): the same, for its frames.
         # Its reads are UPGRADE_READ bytes at most, behind what isn't decoded
         # yet, which is never more than a frame's header (websocket.mojo).
-        # With 32 KiB asked for, every WebSocket's buffer was 64.
-        c[].inbuf.reserve(UPGRADE_READ + 64)
+        # Match the size we give back at close. Growing a small head in
+        # place left a full pool of frame buffers that no upgrade took.
+        if c[].inbuf.writable() < UPGRADE_READ + 64:
+            ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+            var frames = ByteBuf(0)
+            pool.take(frames, c[].inbuf.readable() + UPGRADE_READ + 64, reach=0)
+            frames.append(c[].inbuf.read_ptr(), c[].inbuf.readable())
+            swap(c[].inbuf, frames)
+            pool.give(frames)
     if c[].body_done:
         c[].req_end = end
     else:
