@@ -344,7 +344,7 @@ escaped request handle becomes inactive immediately after the hook returns.
 `req.context()` provides runtime services on the request's own worker,
 without exposing a worker, executor or task ID:
 - `now_ns()`;
-- `__await sleep_ms(ms)` and `__await sleep_until(ns)`, which return
+- `await sleep_ms(ms)` and `await sleep_until(ns)`, which return
   `Status.OK`, or `Status.CANCELLED` if the task was cancelled or the
   request is (or gets) over;
 - `cancelled()`.

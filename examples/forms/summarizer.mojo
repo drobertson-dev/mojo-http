@@ -124,14 +124,14 @@ def end(job: Int, how: Int) -> Int:
     return 0 if how == FINISHED else 1  # (1: the server cuts the response short)
 
 
-__async def summarize(req: Request, res: Response) -> Int:
-    if __await req.read_body() != 0:
+async def summarize(req: Request, res: Response) -> Int:
+    if await req.read_body() != 0:
         return 1
     var job = begin(req, res)
     var how = GO_ON
     while how == GO_ON:
-        var sent = __await res.send(next_event(job))
-        var st = __await req.context().sleep_ms(pause(job))
+        var sent = await res.send(next_event(job))
+        var st = await req.context().sleep_ms(pause(job))
         how = after(job, sent, st.code, req)
     return end(job, how)
 

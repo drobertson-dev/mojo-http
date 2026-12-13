@@ -47,12 +47,12 @@ def grpc_api() -> Pointer[Upstream, MutUntrackedOrigin]:
         abort("forms gateway: no upstream")
 
 
-__async def forward(req: Request, res: Response) -> Int:
-    return __await api()[].forward(req, res)
+async def forward(req: Request, res: Response) -> Int:
+    return await api()[].forward(req, res)
 
 
-__async def forward_grpc(req: Request, res: Response) -> Int:
-    return __await grpc_api()[].forward(req, res)
+async def forward_grpc(req: Request, res: Response) -> Int:
+    return await grpc_api()[].forward(req, res)
 
 
 def main() raises:

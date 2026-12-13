@@ -602,7 +602,7 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
 
 - **Over HTTP/1.1 (in cleartext and over TLS), HTTP/2 (RFC 8441) and
   HTTP/3 (RFC 9220).** Any async handler accepts with `res.websocket()`
-  and `__await ws.accept(protocol)`, or refuses by answering normally. The
+  and `await ws.accept(protocol)`, or refuses by answering normally. The
   same handler serves all three ([below](#over-http2-and-http3-rfc-8441-rfc-9220)).
   - An invalid handshake gets a 400, or a 426 for a protocol version other
     than 13. Invalid includes a repeated key or version field, and an
@@ -810,10 +810,10 @@ route a method (`POST /package.Service/Method`), with no generated code.
   answers Trailers-Only, the message %-encoded. An unrouted method is
   HTTP 404, which clients read as UNIMPLEMENTED.
 - **`GrpcStream(req, res)`** (server, client and bidirectional streaming,
-  in an `__async def` handler): `__await call.recv()` gives the client's
+  in an `async def` handler): `await call.recv()` gives the client's
   messages as they arrive (1 a message, 0 the last was sent, negative
   when the client went away or its messages were wrong, which fails the
-  call), `__await call.send(w)` frames and sends a reply, `finish()` or
+  call), `await call.send(w)` frames and sends a reply, `finish()` or
   `fail(code, message)` puts the status in the trailers.
 - **Compression:** request messages coded with gzip or deflate (zlib's
   format, its Adler-32 checked) are decoded, by this repository's
@@ -866,12 +866,12 @@ route a method (`POST /package.Service/Method`), with no generated code.
     struct Greeter(GreeterService):
         @staticmethod
         @always_inline
-        __async def say_hello(request: HelloRequest, mut reply: HelloReply, mut call: GrpcCall) -> Int:
+        async def say_hello(request: HelloRequest, mut reply: HelloReply, mut call: GrpcCall) -> Int:
             reply.message = String("Hello, ", request.name)
             return GRPC_OK
     ```
 
-    The methods are `@always_inline __async def`s.
+    The methods are `@always_inline async def`s.
   - **Not generated for:** proto2, imports, groups, extensions (each
     reported).
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
@@ -881,7 +881,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
   ([OUTBOUND.md](OUTBOUND.md)): a handle any worker calls through, each
   with its own connections (`http://` with prior knowledge, `https://`
   by ALPN `h2`).
-  - `__await channel.unary(path, message, deadline_ns)` gives the reply
+  - `await channel.unary(path, message, deadline_ns)` gives the reply
     (`GrpcReply`), or fails with the call's status: `ERR_GRPC + status`
     as the outcome's code (`grpc_status` takes it back out), the
     server's message, %-decoded, as its text.
@@ -890,7 +890,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
     (False, and nothing added, for a name that isn't the caller's to set:
     one beginning `:` or `grpc-`, `te`, `content-type` and the other
     fields HTTP/2 and gRPC use themselves, or bytes a field can't hold),
-    `__await send(message)`, `finish()`, `__await recv()` (1: a message; 0: over
+    `await send(message)`, `finish()`, `await recv()` (1: a message; 0: over
     with OK; -1: over with `status()`), `header` and `trailer` for the
     server's metadata. Sending and receiving don't wait for each other.
     A call dropped before it is over is cancelled (RST_STREAM), so the
@@ -1102,7 +1102,7 @@ the startup message it would end the value and begin another parameter.
 - **LISTEN/NOTIFY:** `listen(channels)` gives a `Listener` with a
   connection of its own on the calling worker, outside the pool (LISTEN
   is the session's), which runs `LISTEN "channel"` (the name quoted as an
-  identifier) for each once it's up. `__await l.next(deadline)` takes the
+  identifier) for each once it's up. `await l.next(deadline)` takes the
   next notification (1: `channel`, `payload`, the sender's `pid`), or 0
   at the deadline, `ERR_PG_LOST` once after the connection went (it
   listens again on a new one, at most once a second; what was sent
@@ -1180,7 +1180,7 @@ what's queued on each.
   `Subscription` with a connection of its own on the calling worker,
   outside the pool (a subscribed connection takes no other commands): it
   begins as any (AUTH, SELECT), then subscribes; what it's pushed is kept,
-  confirmations dropped. `__await sub.next(deadline)` takes the next
+  confirmations dropped. `await sub.next(deadline)` takes the next
   message (1: `channel`, `pattern`, `payload`, until the next call), or 0
   at the deadline, `ERR_REDIS_LOST` once after the connection went (it
   subscribes again on a new one, at most once a second; what was
@@ -1193,13 +1193,13 @@ what's queued on each.
   the pool.
 
 - **Transactions:** `redis.multi()` gives a `RedisTransaction`: `add`
-  queues a command in it, and `__await tx.exec()` sends `MULTI`, the
+  queues a command in it, and `await tx.exec()` sends `MULTI`, the
   commands and `EXEC` as one piece (nothing of another task's comes
   between them, even on a shared connection) and gives the array of
   their replies. A command that fails while running is an error element,
   and the rest run, as Redis does it; one Redis refuses to queue fails
   the `EXEC` (`ERR_REDIS`, with both reasons) and nothing runs.
-  `__await tx.watch(key)` is optimistic locking: from the first one the
+  `await tx.watch(key)` is optimistic locking: from the first one the
   transaction has a connection of its own (apart from the pool, kept
   for the next, at most `max_conns` held at once on a worker; a `watch`
   past that waits its turn, within its deadline), `tx.run(cmd)` reads on
@@ -1254,7 +1254,7 @@ once on the same keys).
 ## Reverse proxy (an upstream)
 
 `Upstream(url)` forwards requests from an async handler
-(`__await up.forward(req, res)`) to an HTTP/1.1 server, over each
+(`await up.forward(req, res)`) to an HTTP/1.1 server, over each
 worker's pool of pipelined connections, as the PostgreSQL client pools.
 - **Up:** the method, and the target in origin-form (an absolute-form
   target's path and query: its authority is not sent, since the upstream

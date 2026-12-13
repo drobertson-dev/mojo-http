@@ -22,6 +22,10 @@ says.
 
 ## Proposing a change
 
+Use `async def` and `await` in [examples](examples/) and documentation
+snippets. The [build guide](docs/BUILDING.md#building) explains the
+compiler warning.
+
 Explain the problem and resulting behavior. Run `pixi run check` and the
 relevant protocol tests. Run `pixi run sanitize` for lifetime, ownership or
 wait-registration changes. For performance claims, include raw before/after

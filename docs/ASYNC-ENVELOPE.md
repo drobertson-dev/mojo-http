@@ -210,7 +210,7 @@ rule was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    temporary, a local moved in with `^` or a default, doesn't build ("use
    of uninitialized value"; crasher c10), inlined or not. Pass it borrowed,
    or as an address and a length, as the runtime's awaitables do.
-   The toolchain's patches make owned `__async` arguments build. Patch
+   The toolchain's patches make owned `async` arguments build. Patch
    0025 then fixes the lifetime bug that came with that: the await
    fold moved the callee's start, and so its reads of the argument, past
    the end of the caller's storage. A release that builds c10 has to be
@@ -220,7 +220,7 @@ rule was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    raising coroutine (found 2026-11-01). A raising call has two results,
    its error flag and its value, and the release spills only the first
    into the value's frame slot. An `Int` kept from such a call past a later
-   `__await` doesn't build (`'pop.store' op failed to verify that pointer
+   `await` doesn't build (`'pop.store' op failed to verify that pointer
    element type`, crasher c11); bound in a `try` that re-raises, it builds,
    but a struct's field can come back wrong (probe p22: a `Bool` reads
    False). Memory values (`String`, `List`) are right. Make the call after
@@ -231,24 +231,24 @@ rule was rechecked on 1.2.0. Details and reproductions: `probes/README.md`.
    changes a struct of plain values (`mut self`, a `mut` argument) hands
    every field back as a result of its own, and those kept across a later
    suspension get the first one's slot (the same `'pop.store'` failure:
-   a message of three `Int`s parsed, then read after an `__await`; crasher
+   a message of three `Int`s parsed, then read after an `await`; crasher
    c15, which the patched toolchain builds). Keep
    such a struct on the heap and hold its address, as the handlers
    `tools/proto_to_mojo.py` generates do, or do the reading in a
    `@no_inline` helper. (A loop's counter reassigned under an `if` whose
-   condition was awaited, `if __await send(...) != 0: i = last`, was
+   condition was awaited, `if await send(...) != 0: i = last`, was
    blamed with it at first. That was this same failure: with the struct
    on the heap the loop builds and runs as written.)
 
 13. No loop whose condition reads a field of a struct an await returned
-   (found 2026-11-19): `var st = __await box.next()` then `while st.code
-   == 0: ...; st = __await box.next()` never finishes compiling (the
+   (found 2026-11-19): `var st = await box.next()` then `while st.code
+   == 0: ...; st = await box.next()` never finishes compiling (the
    compiler runs until it is killed, with no message; crasher c14). Read the field
    where the value is made and loop on a plain one:
 
        var more = True
        while more:
-           var st = __await box.next()
+           var st = await box.next()
            more = st.code == 0
            if more:
                ...
@@ -381,7 +381,7 @@ the patched toolchain before and after its fixes for them, and every one
 gives the same code.
 
 **Status on Mojo 1.2.0** (every probe and crasher rerun on 2026-10-25): rule
-1 is partly fixed (`for i in range(n)` around an `__await` now works;
+1 is partly fixed (`for i in range(n)` around an `await` now works;
 `range(a, b)` and iterating a `List` are still miscompiled, so the rule
 stands); rules 2-7 and 9 are unchanged, with p14 now reading garbage instead
 of 0 in one case. 1.2.0 also inlines fewer awaited children by itself:
@@ -399,7 +399,7 @@ suspending (0012, crashers/c02) are fixed. Rule 9 is fixed (0013). Rule 4:
 this whole suite builds and passes at `-O0` and `-O2`, but the toolchain's
 own lifetime suite still failed at those levels, so it was not fixed in
 general. Rule 2 (raising helpers) is fixed since the build of 2026-10-25
-(`owned12-frozen-75bbbb42`, which also accepts owned `__async` arguments).
+(`owned12-frozen-75bbbb42`, which also accepts owned `async` arguments).
 Rule 10 is fixed by patch 0017 (builds `lifetime17-*`, 2026-10-25).
 Rule 12 is fixed by patch 0005, in the series since the first build.
 

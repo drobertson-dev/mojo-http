@@ -17,13 +17,13 @@ from http_app import (
 from http_app.observe import ResponseMetrics, log_response
 
 
-__async def hello(req: Request, res: Response) -> Int:
+async def hello(req: Request, res: Response) -> Int:
     res.content_length(17)
     res.header("Content-Type", "text/plain")
-    var code = __await res.send("Hello from ")
+    var code = await res.send("Hello from ")
     if code:
         return code
-    return __await res.send("Mojo.\n")
+    return await res.send("Mojo.\n")
 
 
 def metrics(req: Request, res: Response):

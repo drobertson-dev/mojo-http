@@ -41,14 +41,14 @@ struct FetchUpstream(AsyncRoute):
     var req: Request
     var state: State[Services]
 
-    __async def handle(self) raises -> UpstreamResult:
+    async def handle(self) raises -> UpstreamResult:
         if not self.state[].client:
             var trust = ClientTlsConfig(self.state[].ca_file)
             self.state[].client = Client(self.req.context(), trust)
         # Retain the client before awaiting; never borrow the whole App across I/O.
         var client = self.state[].client.value()
         var request = OutboundRequest(self.state[].upstream)
-        var result = __await client.request(self.req.context(), request)
+        var result = await client.request(self.req.context(), request)
         if not result.is_success():
             raise HTTPException(502, "upstream request failed")
         var response = result.take_value()

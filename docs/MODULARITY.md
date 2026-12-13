@@ -90,8 +90,8 @@ runtime today, and the runtime can be used without HTTP.
 
 | Feature | What it would allow |
 |---|---|
-| Calling an `__async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on this project's toolchain (patch 0019); not in Modular's 1.2.0 |
-| Owned (`var`) arguments to `__async` functions | Tasks that own their buffers and requests, instead of integer handles |
+| Calling an `async` function through a runtime pointer | Handler and route tables built at runtime; no compile-time thunks for streaming. Works on this project's toolchain (patch 0019); not in Modular's 1.2.0 |
+| Owned (`var`) arguments to `async` functions | Tasks that own their buffers and requests, instead of integer handles |
 | Awaiting raising functions | Handlers and middleware using ordinary `raises` |
 | Async methods in traits, and type erasure for coroutines | Runtime-swappable applications and middleware stacks |
 | A thread-safety model (`Send`/`Sync`-like) | Checked handoff of values between worker threads |

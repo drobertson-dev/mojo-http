@@ -143,7 +143,7 @@ Keep worker-local pools, deadlines, URL handling, trust and current limits. Dist
 
 The test used `Runtime.block_on` with a coroutine awaiting `sleep_ms(1)`. A temporary copy of the full hello server using plain spellings also built and passed the one-worker streaming check. [The test runner](https://github.com/drobertson-dev/mojo-http/blob/b4101f1f9b166764b32b6d2eee43c626b96692ee/tests/run.sh#L99-L116) treats library warnings as failures.
 
-Use “async” and “await” in explanations and keep warning-free spellings in runnable Mojo examples for now. A proxy, macro or text substitution adds no value. If the toolchain team wants the shorter spelling without warnings, consider a narrowly scoped opt-in for this diagnostic. Keep the upstream default and verify that unrelated warnings still fail under `--Werror`.
+**Example style.** Use `async def` and `await` in the guides and runnable examples. The [build guide](../BUILDING.md#building) explains the experimental warning and the effect of `--Werror`. No syntax proxy is needed.
 
 ## Benchmarks and changelog
 

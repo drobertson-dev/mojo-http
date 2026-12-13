@@ -15,12 +15,12 @@ struct FetchUpstream(AsyncRoute):
     var req: Request
     var state: State[Services]
 
-    __async def handle(self) raises -> UpstreamResult:
+    async def handle(self) raises -> UpstreamResult:
         if not self.state[].client:
             self.state[].client = Client(self.req.context(), ClientTlsConfig())
         var client = self.state[].client.value()
         var request = OutboundRequest(self.state[].upstream)
-        var result = __await client.request(self.req.context(), request)
+        var result = await client.request(self.req.context(), request)
         if not result.is_success():
             raise HTTPException(502, "upstream request failed")
         var response = result.take_value()
@@ -65,14 +65,14 @@ struct FetchUpstream(AsyncRoute):
 that is large, or that comes over time, is read as a stream instead:
 
 ```mojo
-var o = __await client.open(self.req.context(), request)   # back once the head is in
+var o = await client.open(self.req.context(), request)     # back once the head is in
 if not o.is_success():
     raise HTTPException(502, "upstream request failed")
 var stream = o.take_value()                                 # .status(), .header("content-type"), .length()
-var code = __await stream.next()
+var code = await stream.next()
 while code == 1:                                            # 1: a piece; 0: the end; else what stopped it
     use(stream.piece())                                     # bytes (or `stream.text()`), until the next `next`
-    code = __await stream.next()
+    code = await stream.next()
 ```
 
 - **Backpressure is the reader's pace.** `next` reads the socket only
@@ -95,10 +95,10 @@ while code == 1:                                            # 1: a piece; 0: the
 
   ```mojo
   var events = ServerEvents(o.take_value())               # max_event=1 MiB unless said
-  var code = __await events.next()
+  var code = await events.next()
   while code == 1:
       use(events.event(), events.data(), events.id())     # and events.retry_ms()
-      code = __await events.next()
+      code = await events.next()
   ```
 
   It reads as a browser's `EventSource` does (the HTML standard's event
@@ -111,10 +111,10 @@ while code == 1:                                            # 1: a piece; 0: the
 - **A request body in pieces:**
 
   ```mojo
-  var o = __await client.send(self.req.context(), request)  # the head; `request.body` stays empty
+  var o = await client.send(self.req.context(), request)  # the head; `request.body` stays empty
   var upload = o.take_value()
-  if __await upload.write(piece) != 0: ...                   # waits while the connection can't take it
-  var result = __await upload.finish()                       # the last chunk, then the response
+  if await upload.write(piece) != 0: ...                     # waits while the connection can't take it
+  var result = await upload.finish()                         # the last chunk, then the response
   ```
 
   The body goes with chunked transfer coding, or, if `send` is given
@@ -133,14 +133,14 @@ from mojo_http.client.websocket import connect_websocket
 
 var request = OutboundRequest("wss://feeds.example.test/prices")   # ws://, wss://, http://, https://
 request.header("Sec-WebSocket-Protocol", "v2, v1")                # to offer subprotocols
-var o = __await connect_websocket(client, request)
+var o = await connect_websocket(client, request)
 if not o.is_success(): ...                                         # error.message says why
 var ws = o.take_value()                                            # ws.protocol(): the one chosen
-_ = __await ws.send_text("subscribe")
-var kind = __await ws.receive()                                    # WS_TEXT, WS_BINARY, or a negative status
+_ = await ws.send_text("subscribe")
+var kind = await ws.receive()                                      # WS_TEXT, WS_BINARY, or a negative status
 while kind > 0:
     use(ws.message())                                              # or ws.message_bytes(); until the next receive
-    kind = __await ws.receive()
+    kind = await ws.receive()
 ```
 
 - **It runs on the client's transport:** its pool's limits, its lookups,
@@ -183,8 +183,8 @@ fields.add(":scheme", "http")
 fields.add(":authority", "127.0.0.1:50051")
 fields.add(":path", "/echo")
 var s = h2_request(pool, fields, body_addr, body_len, True)   # (in a helper: see the async envelope)
-var code = __await H2Wait(s, H2_HEAD, deadline)   # 0: h2_status(s), h2_head(s)
-var n = __await H2Wait(s, H2_NEXT, deadline)      # > 0: h2_piece(s), n bytes; 0: the end, h2_trailers(s)
+var code = await H2Wait(s, H2_HEAD, deadline)     # 0: h2_status(s), h2_head(s)
+var n = await H2Wait(s, H2_NEXT, deadline)        # > 0: h2_piece(s), n bytes; 0: the end, h2_trailers(s)
 h2_release(s)
 ```
 
@@ -254,7 +254,7 @@ grpcio's HTTP/2 by `pixi run grpc-proxy-check`. Clean under ASAN.
 `fetch` follows them when asked to:
 
 ```mojo
-var result = __await client.fetch(self.req.context(), request, max_redirects=5)
+var result = await client.fetch(self.req.context(), request, max_redirects=5)
 ```
 
 - **Followed:** 301, 302, 303, 307 and 308 with a `Location`, which may

@@ -594,7 +594,7 @@ struct ListItems(Route):
 - **The three kinds:**
   - **`Inputs`:** the value is the struct, filled.
   - **`Resolver`:** the value is `resolve()`'s, typed `Out`.
-  - **`AsyncResolver`:** the same, but `__async def resolve(self)` may
+  - **`AsyncResolver`:** the same, but `async def resolve(self)` may
     wait.
 - **Order:** a route's dependencies resolve depth-first, in field order,
   before the route's own inputs are read.
@@ -650,8 +650,8 @@ struct Session(Resolver, Cleanup):
 struct Upstream(Resolver, AsyncCleanup):           # a cleanup that waits
     comptime Out = Int
     ...
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
-        _ = __await client.request(context.context(), goodbye)
+    async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+        _ = await client.request(context.context(), goodbye)
 
 
 struct Transfer(Route):
@@ -705,7 +705,7 @@ struct Transfer(Route):
   - The context, and every copy of it, goes stale when its call returns.
   - A route with an async cleanup is served async.
   - The conformance takes `ref value`:
-    `__async def cleanup(self, ref value: Int, ...)`. (On Modular's 1.2.0
+    `async def cleanup(self, ref value: Int, ...)`. (On Modular's 1.2.0
     a plain borrowed value fails to build when its type is
     register-passable: `probes/crashers/c13`.)
 - **Lifetimes:** a request-scope cleanup can't depend, directly or through
@@ -867,9 +867,9 @@ struct Caller(AsyncDependency):
     var name: String
 
     @staticmethod
-    __async def resolve(req: Request) raises -> Self:
+    async def resolve(req: Request) raises -> Self:
         var name = String(req.header("x-caller"))
-        _ = __await req.context().sleep_ms(1)  # a lookup, say
+        _ = await req.context().sleep_ms(1)  # a lookup, say
         if name.byte_length() == 0:
             raise HTTPException(401, "Not authenticated")
         return Self(name^)
@@ -902,8 +902,8 @@ struct Later(AsyncRoute):
     var n: Path[Int]
     var req: Request
 
-    __async def handle(self) raises -> Doubled:
-        _ = __await self.req.context().sleep_ms(10)
+    async def handle(self) raises -> Doubled:
+        _ = await self.req.context().sleep_ms(10)
         if self.n.value < 0:
             raise HTTPException(400, "n must not be negative")
         return Doubled(self.n.value, 2 * self.n.value)
@@ -1081,9 +1081,9 @@ struct Maintenance(Copyable, Middleware):
 
 
 struct Timed(AsyncMiddleware, Copyable):
-    __async def call(mut self, req: Request, res: Response, next: Next) -> Int:
+    async def call(mut self, req: Request, res: Response, next: Next) -> Int:
         var began = req.context().now_ns()
-        var code = __await next.run()            # the rest, and the route
+        var code = await next.run()              # the rest, and the route
         record(req.context().now_ns() - began)
         return code
 ```

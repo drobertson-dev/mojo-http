@@ -46,6 +46,9 @@ pixi run build-examples
 ./build/hello_server 8080 4
 ```
 
+Expect [warnings about experimental coroutine support](docs/BUILDING.md#building)
+when Mojo 1.2 compiles the examples with `async` and `await`.
+
 From another terminal:
 
 ```sh

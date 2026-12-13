@@ -52,6 +52,10 @@ pixi run build-examples      # build/hello_server, echo_server, app_server, port
 ./build/app_server 8080 2    # then open http://127.0.0.1:8080/
 ```
 
+The examples use `async def` and `await`. Mojo 1.2 warns that coroutine
+support is experimental. The default build continues after these warnings.
+If you compile an example with `--Werror`, they become errors.
+
 `mojo` in the pixi environment is the project's compiler
 (`toolchain/bin/mojo` runs the installed one, and says what to do when
 there is none). To build your own program against the library, pass the
