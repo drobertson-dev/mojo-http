@@ -228,8 +228,7 @@ struct Static[A: App](App):
                 # the Cache-Control from parameters (the request holds the
                 # block until `on_response`; the string is this instance's).
                 req.add_param(_BLOCK_PARAM, _block_view(block))
-                if self.cache_control.byte_length() > 0:
-                    req.add_param("*static-cache", self.cache_control)
+                req.add_param("*static-cache", self.cache_control)
                 return Endpoint.task[_serve_file]()
         return self.app.endpoint(req)
 
