@@ -157,7 +157,6 @@ from .server import (
     Request,
     S_CLOSE,
     S_WS_CLOSE,
-    UPGRADE_READ,
     _ack_partial,
     _begin_response,
     _conn,
@@ -1043,27 +1042,9 @@ def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
     return ERR_CLOSED
 
 
-comptime _REFILL_MIN = 512
 comptime _KEEP_MAX = 16 * 1024
 """A message buffer larger than this is freed once its message is done with,
 not kept for the next."""
-
-
-@always_inline
-def _refill(c: ConnPtr) -> Int:
-    """How much a read for more frames asks for: UPGRADE_READ at most, and never
-    more than the input buffer has room for. That buffer keeps the handshake's
-    head for the whole session, with views of it in the handler's hands, so it
-    is given its room once (`_begin_task`) and a read must not grow it. With
-    every frame so far decoded, the read asks for what the transport has in
-    hand, when it can say (io_uring)."""
-    var room = min(UPGRADE_READ, c[].inbuf.writable())
-    if c[].raw_pos < c[].inbuf.end:
-        return room
-    var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
-    if queued < 0:
-        return room
-    return min(room, max(queued, _REFILL_MIN))
 
 
 def _compact(c: ConnPtr):
@@ -1446,7 +1427,7 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
             if not c[].send_busy:
                 _try_flush(c, w)
             return ERR_CLOSED
-        var r = _take(c, w, False)
+        var r = _take(c, w, False) if c[].raw_pos < c[].inbuf.end else 0
         if c[].stream_out.readable() > 0 and not c[].send_busy:
             if r == 0 or _tunnel(c):
                 _try_flush(c, w)  # before reading again: replies, pongs, our close
@@ -1470,7 +1451,9 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
         elif c[].h3 != 0:
             got = h3_ws_input(Int(c), w[].msg_deadline)
         else:
-            got = _recv(c, _refill(c))
+            # _compact left space behind the handshake. _recv uses the
+            # whole free tail, so the bytes queued need no separate probe.
+            got = _recv(c, c[].inbuf.writable())
             if got == IO_PENDING and w[].msg_deadline > 0:
                 _ack_partial(c)
             if got == IO_PENDING and c[].stream_out.readable() > 0 and not c[].send_busy:
@@ -1601,7 +1584,7 @@ def ws_closing_step(c: ConnPtr) -> Int:
             # connection and lose our close frame.
             c[].inbuf.end = c[].head.head_len
             c[].raw_pos = c[].head.head_len
-        var got = _recv(c, _refill(c))
+        var got = _recv(c, c[].inbuf.writable())
         if got == IO_PENDING:
             return got
         if got <= 0:

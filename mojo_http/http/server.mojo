@@ -606,9 +606,8 @@ comptime EXT_OTHER = 2
 """`Conn.ext_connect`: an extended CONNECT for another protocol."""
 
 comptime UPGRADE_READ = 4096
-"""The most a WebSocket reads at once: its connection's input buffer has room for
-this behind the handshake's head from the start (`_begin_task`), and is never
-grown, because the handler's views of that head must stay where they are."""
+"""Room to reserve for frames behind the handshake. Reads stay in this
+buffer so the handler can keep its views of the request head."""
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
 comptime _COALESCE_MAX = 64 * 1024
@@ -1938,8 +1937,8 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         c[].inbuf.reserve(32 * 1024)
     elif c[].watch_off:
         # A WebSocket's handshake (`_head_arrived`): the same, for its frames.
-        # Its reads are UPGRADE_READ bytes at most, behind what isn't decoded
-        # yet, which is never more than a frame's header (websocket.mojo).
+        # _take consumes the payload as it arrives, keeping at most a
+        # partial frame header behind the request before the next read.
         # Match the size we give back at close. Growing a small head in
         # place left a full pool of frame buffers that no upgrade took.
         if c[].inbuf.writable() < UPGRADE_READ + 64:
