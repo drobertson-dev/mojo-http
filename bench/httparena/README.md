@@ -2,9 +2,9 @@
 
 [HttpArena](https://github.com/http-arena/HttpArena) is an HTTP benchmark with
 standard workloads ("profiles"), a validation suite, and entries for a few
-hundred servers and frameworks. This directory holds mojo-http's three
-entries: `mojo-http` here, and two that put its image behind a proxy for
-the profiles that want one (`caddy/` and `nginx/`). `prepare.sh` stages
+hundred servers and frameworks. This directory holds mojo-http's two
+entries: `mojo-http` here, and one that puts its image behind a proxy for
+the profiles that want one (`nginx/`). `prepare.sh` stages
 them into an HttpArena checkout in either of two forms: as they go into a
 pull request to HttpArena, or built from any commit of this checkout, to
 measure it on our own machines beside HttpArena's other entries.
@@ -56,23 +56,23 @@ measure it on our own machines beside HttpArena's other entries.
 - `Dockerfile.staged` is the same with the source and the compiler taken
   from the build context, for a commit that need not be published.
 - `meta.json` subscribes to the profiles that pass validation.
-- `ENTRY.md` is the entry's README in HttpArena (`nginx/README.md` and
-  `caddy/README.md` are the two stacks').
+- `ENTRY.md` is the entry's README in HttpArena (`nginx/README.md` is the
+  stack's).
 - `nginx/` is a second entry, `mojo-http_nginx`, for the gateway profiles and
   production-stack: stock nginx at the edge (`proxy/`, `proxy-h3/`: TLS with
   h2, and h3 through its http_v3_module, on 8443, the static files with
   their `.gz` twins) and this entry's image, unchanged, behind it on 8080
   over pooled HTTP/1.1 (`compose.gateway.yml`, `compose.gateway-h3.yml`).
   The standard tier wants a production proxy at the edge.
-- `caddy/` is a third, `mojo-http_caddy`: the gateway profiles with Caddy at
-  the edge instead, a quarter of nginx's rate on gateway-64 on the 32-core
-  box (39k against 142k). `compose.gateway-mojo.yml` (not a profile's file)
-  puts mojo-http there instead (`arena-server gateway`, through
-  `mojo_http.http.upstream`), to compare.
-- `prepare.sh` stages the three into an HttpArena checkout as
-  `frameworks/mojo-http`, `frameworks/mojo-http_caddy` and
-  `frameworks/mojo-http_nginx`. The two stacks build their server from
-  `../mojo-http`.
+  `nginx/compose.gateway-mojo.yml` (not a profile's file) puts mojo-http
+  at the edge instead (`arena-server gateway`, through
+  `mojo_http.http.upstream`), to compare. An entry with Caddy at the edge,
+  `mojo-http_caddy`, ran the two gateway profiles at first, at about a
+  quarter of nginx's rate (HttpArena's run of 0.0.5: 92k against 328k
+  requests a second on gateway-64): it covered nothing nginx's doesn't.
+- `prepare.sh` stages the two into an HttpArena checkout as
+  `frameworks/mojo-http` and `frameworks/mojo-http_nginx`. The stack builds
+  its server from `../mojo-http`.
   - `prepare.sh --upstream ARENA`: the entries as a pull request holds
     them, text files only. It refuses unless the commit the Dockerfile pins
     is on a branch of the remote and the library here is that commit's.
@@ -82,7 +82,7 @@ measure it on our own machines beside HttpArena's other entries.
 - `tools/zrk.Dockerfile` builds the `zrk:local` image the fixed-rate
   profiles need, on x86-64 or ARM64 (below).
 
-**Why three entries.** `validate.sh` runs everything an entry subscribes
+**Why two entries.** `validate.sh` runs everything an entry subscribes
 to in one process, and for an entry with both kinds it keeps the entry's
 own container on the host's 8080 and 8443 while each stack comes up. The
 stack's edge and server then can't bind, and the checks reach the entry's
@@ -101,7 +101,6 @@ sh bench/httparena/prepare.sh --upstream ~/httparena     # or: as a pull request
 cd ~/httparena
 ./scripts/validate.sh mojo-http
 ./scripts/validate.sh mojo-http_nginx                    # needs Docker Compose
-./scripts/validate.sh mojo-http_caddy
 ./scripts/benchmark-lite.sh mojo-http baseline,limited-conn
 ```
 

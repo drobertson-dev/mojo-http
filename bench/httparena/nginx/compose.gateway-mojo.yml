@@ -1,7 +1,7 @@
 # Not an HttpArena profile's file: the gateway stack with mojo-http as its
 # own edge (`arena-server gateway`: TLS, h2 and h3 on 8443, /static/*
 # from disk, the rest to the server on 8080 over pipelined HTTP/1.1), to
-# compare with compose.gateway.yml's Caddy. Both services run the mojo-http
+# compare with compose.gateway.yml's nginx. Both services run the mojo-http
 # entry's image. The standard tier wants a production proxy at the edge; a
 # custom one is the engine tier's.
 services:

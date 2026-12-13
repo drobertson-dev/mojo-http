@@ -57,4 +57,4 @@ driver. This entry is an application on its `Router`.
 - The framework's defaults throughout: the listeners differ only in the
   protocols they speak, and no setting is changed for a profile.
 - The gateway profiles and `production-stack` run this image behind a
-  proxy: `mojo-http_nginx` and `mojo-http_caddy`.
+  proxy: `mojo-http_nginx`.
