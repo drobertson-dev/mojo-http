@@ -44,7 +44,7 @@ from mojo_http.tls.client import (
     tls_why,
 )
 from mojo_http.tls.keys import MAX_HASH
-from mojo_http.tls.record import CT_APPLICATION_DATA, sealed_len
+from mojo_http.tls.record import CT_APPLICATION_DATA, HEADER_LEN, sealed_len
 from mojo_http.tls.session import (
     TlsConfig,
     TlsTransport,
@@ -246,6 +246,63 @@ def copy_at(at: Int, n: Int) -> List[UInt8]:
     var out = List[UInt8](length=n, fill=0)
     unsafe_memcpy(dest=out.unsafe_ptr(), src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=at), count=n)
     return out^
+
+
+def test_the_last_record_lends_its_storage_until_the_reader_finishes() raises:
+    var cfg = config()
+    var roots = store()
+    var p = pair(cfg, roots)
+    var t = _tls(p.server)
+    var data = message(8193)
+    assert_true(p.seals(data))
+    var n = p.takes()
+    t[].rx.append(p.taken(), n)
+    tls_taken_sent(p.client)
+    var start = t[].rx.read_ptr()
+    assert_equal(_process_record(t), 1)
+    assert_equal(t[].plain.read_ptr(), start + HEADER_LEN)
+    assert_equal(t[].plain.readable(), len(data))
+    var output = List[UInt8](length=len(data), fill=0)
+    var ptr = Int(output.unsafe_ptr())
+    assert_equal(TlsTransport.recv(0, 0, p.server, ptr, len(data)), len(data))
+    assert_true(output == data)
+    assert_equal(t[].rx.read_ptr(), start)
+    assert_equal(t[].rx.readable(), 0)
+
+
+def test_buffered_application_data_across_partial_reads_and_coalesced_records() raises:
+    var cfg = config()
+    var roots = store()
+    var p = pair(cfg, roots)
+    var t = _tls(p.server)
+    var first = message(91)
+    var last = message(4109)
+    for size in [91, 4109]:
+        var body = message(size)
+        assert_true(p.seals(body))
+        var n = p.takes()
+        assert_equal(n, sealed_len(size))
+        t[].rx.append(p.taken(), n)
+        tls_taken_sent(p.client)
+
+    # Never touch a socket. The second encrypted record must stay in rx
+    # while the first is consumed, including across a partial read.
+    assert_equal(TlsTransport.queued(0, 0, p.server), -1)
+    assert_equal(_process_record(t), 1)
+    assert_equal(t[].rx.readable(), sealed_len(len(last)))
+    var output = List[UInt8](length=len(last), fill=0)
+    var ptr = Int(output.unsafe_ptr())
+    assert_equal(TlsTransport.recv(0, 0, p.server, ptr, 1), 1)
+    assert_equal(TlsTransport.queued(0, 0, p.server), len(first) - 1)
+    assert_equal(TlsTransport.recv(0, 0, p.server, ptr + 1, len(last) - 1), len(first) - 1)
+    assert_true(copy_at(ptr, len(first)) == first)
+    assert_equal(_process_record(t), 1)
+    assert_equal(t[].rx.readable(), 0)
+    assert_equal(TlsTransport.queued(0, 0, p.server), len(last))
+    assert_equal(TlsTransport.recv(0, 0, p.server, ptr, 512), 512)
+    assert_equal(TlsTransport.recv(0, 0, p.server, ptr + 512, len(last) - 512), len(last) - 512)
+    assert_true(output == last)
+    assert_equal(t[].plain.readable(), 0)
 
 
 def test_records_set_aside_for_a_write_stay_while_the_server_asks_for_new_keys() raises:
