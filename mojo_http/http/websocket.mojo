@@ -158,6 +158,7 @@ from .server import (
     S_CLOSE,
     S_WS_CLOSE,
     UPGRADE_READ,
+    _ack_partial,
     _begin_response,
     _conn,
     _ctl,
@@ -1466,6 +1467,8 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
             got = h3_ws_input(Int(c), w[].msg_deadline)
         else:
             got = _recv(c, _refill(c))
+            if got == IO_PENDING and w[].msg_deadline > 0:
+                _ack_partial(c)
             if got == IO_PENDING and c[].stream_out.readable() > 0 and not c[].send_busy:
                 _wake_for_room(c)  # what the socket didn't take goes once it can
         if got == IO_PENDING:

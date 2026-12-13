@@ -45,6 +45,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.platform.clock import NEVER_NS, deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
+from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_setsockopt_int
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
@@ -304,6 +305,13 @@ def _ctx_new(args: Int, worker: Int) -> Int:
         ServerCtx(app, a[].resolve, a[].config, Int(current_executor()), a[].tx, a[].tx_config, args)
     )
     var cx = _ctx(Int(mem.unsafe_ptr()))
+    comptime if CompilationTarget.is_linux():
+        cx[].delay_ack = (
+            a[].tx_config == 0
+            and a[].unix_path.byte_length() == 0
+            and getenv(LISTEN_FD_ENV).byte_length() == 0
+            and getenv("MOJO_HTTP_DELAY_ACK") == "1"
+        )
     cx[].app_drop = a[].app_drop
     cx[].ctl_pool = a[].pools + worker * size_of[_CtlPool]()
     cx[].stats = a[].stats + worker * size_of[_Stats]()
@@ -521,6 +529,11 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
             return 0
         var a = __await l.accept()
         if a.ok():
+            comptime if CompilationTarget.is_linux():
+                # Let the first response acknowledge its request. A split
+                # request asks for an immediate ACK before waiting for more.
+                if _ctx(ctx)[].delay_ack:
+                    _ = sys_setsockopt_int(c_int(a.stream.fd()), IPPROTO_TCP, TCP_QUICKACK, 0)
             _admit(ctx)
             spawn(_serve_conn(a.stream.src, a.stream.gen, ctx)).detach()
         elif a.err == ERR_CANCELLED:

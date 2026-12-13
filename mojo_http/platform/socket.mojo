@@ -21,6 +21,7 @@ comptime SOCK_STREAM = c_int(1)
 comptime SOCK_DGRAM = c_int(2)
 comptime IPPROTO_TCP = c_int(6)
 comptime TCP_NODELAY = c_int(1)
+comptime TCP_QUICKACK = c_int(12)  # Linux only
 comptime SOL_SOCKET = c_int(platform_map["SOL_SOCKET", linux=1, macos=0xFFFF]())
 comptime SO_REUSEADDR = c_int(platform_map["SO_REUSEADDR", linux=2, macos=4]())
 comptime SO_REUSEPORT = c_int(platform_map["SO_REUSEPORT", linux=15, macos=0x200]())

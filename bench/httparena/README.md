@@ -37,7 +37,12 @@ measure it on our own machines beside HttpArena's other entries.
     file again when something has happened), so a replaced file is served
     on the next response (HttpArena's staleness probe).
 
-  One program per listener, a worker per CPU.
+  One program per listener, a worker per CPU. Both image definitions set
+  `MOJO_HTTP_DELAY_ACK=1` for short plaintext TCP connections on Linux.
+  Set it to `0` to compare the default ACK policy. The TLS listeners
+  are unaffected. To measure split writes with Nagle enabled, run
+  `python3 bench/httparena/tools/ack-latency.py --port 8080` against
+  a local server, once with each setting.
 - `entrypoint.sh` starts four of them:
   - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
   - 8082: the same, for the h2c profiles;

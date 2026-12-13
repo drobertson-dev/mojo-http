@@ -29,5 +29,6 @@ RUN pixi run mojo build --align-functions=64 -D MOJO_HTTP_AWSLC_SHA1=1 -I /src \
         /src/arena/server.mojo -o /usr/local/bin/arena-server
 # After the build, so changing how it's started doesn't rebuild it.
 COPY entrypoint.sh /src/arena/
+ENV MOJO_HTTP_DELAY_ACK=1
 EXPOSE 8080 8081 8082 8443
 CMD ["bash", "/src/arena/entrypoint.sh"]
