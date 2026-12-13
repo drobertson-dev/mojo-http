@@ -37,7 +37,7 @@ measure it on our own machines beside HttpArena's other entries.
     file again when something has happened), so a replaced file is served
     on the next response (HttpArena's staleness probe).
 
-  One program per listener, a worker per CPU. Both image definitions set
+  One program per listener. Both image definitions set
   `MOJO_HTTP_DELAY_ACK=1` for short plaintext TCP connections on Linux.
   Set it to `0` to compare the default ACK policy. The TLS listeners
   are unaffected. To measure split writes with Nagle enabled, run
@@ -49,8 +49,16 @@ measure it on our own machines beside HttpArena's other entries.
   - 8081: TLS 1.3, ALPN `http/1.1` only;
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 
-  Each has a worker per CPU, so each worker stays on its own, by default. Only one
-  listener is busy in a profile. They stand or fall together: when one
+  Each listener normally has one worker per available CPU. On an
+  automatically detected eight-CPU budget the HTTP/1 TLS listener uses
+  five workers. This improved JSON and file throughput on a four-core
+  SMT partition while keeping the eight-CPU allocation. Set `WORKERS`
+  to use a fixed count on all listeners. `H1_TLS_WORKERS` overrides
+  that count on 8081 only. In the same local test, `H1_TLS_WORKERS=6`
+  traded some peak JSON throughput for lower p99 latency. Only one
+  listener is busy in a profile.
+
+  The servers stand or fall together. When one
   exits without being asked to, the launcher stops the others and the
   container ends with a failure
   (`bash bench/httparena/tools/entrypoint-check.sh` checks that, with a

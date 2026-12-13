@@ -16,7 +16,7 @@ cat > "$WORK/bin/arena-server" <<'EOF'
 #!/bin/bash
 plan_var="FAKE_$1_$2"
 plan=${!plan_var:-}
-echo "$1 $2" >> "$FAKE_STARTED"
+echo "$1 $2 $3" >> "$FAKE_STARTED"
 me="$1 $2"
 napper=
 trap 'echo "$me" >> "$FAKE_STOPPED"; kill "$napper" 2>/dev/null; exit 0' TERM
@@ -31,7 +31,11 @@ sleep 600 &
 napper=$!
 wait "$napper"
 EOF
-chmod +x "$WORK/bin/arena-server"
+cat > "$WORK/bin/nproc" <<'EOF'
+#!/bin/bash
+echo "${FAKE_CPUS:-8}"
+EOF
+chmod +x "$WORK/bin/arena-server" "$WORK/bin/nproc"
 : > "$WORK/cert"
 : > "$WORK/key"
 failed=0
@@ -42,7 +46,7 @@ check() {
     shift 5
     : > "$WORK/started"
     : > "$WORK/stopped"
-    env "$@" PATH="$WORK/bin:$PATH" WORKERS=1 TLS_CERT="$WORK/cert" TLS_KEY="$WORK/key" \
+    env WORKERS=1 H1_TLS_WORKERS= "$@" PATH="$WORK/bin:$PATH" TLS_CERT="$WORK/cert" TLS_KEY="$WORK/key" \
         FAKE_STARTED="$WORK/started" FAKE_STOPPED="$WORK/stopped" \
         bash "$HERE/entrypoint.sh" 2> "$WORK/err" &
     local pid=$!
@@ -65,6 +69,21 @@ check() {
     fi
 }
 check "stopped from outside" 0 4 4 1
+check_workers() {
+    local workers=$1 tls=$2
+    if ! diff -u <(printf 'h2 8443 %s\nplain 8080 %s\nplain 8082 %s\ntls 8081 %s\n' "$workers" "$workers" "$workers" "$tls") <(LC_ALL=C sort "$WORK/started"); then
+        failed=1
+    fi
+}
+check_workers 1 1
+check "HTTP/1 TLS worker override" 0 4 4 1 WORKERS=4 H1_TLS_WORKERS=3
+check_workers 4 3
+check "automatic eight-CPU budget" 0 4 4 1 WORKERS=
+check_workers 8 5
+check "automatic small budget" 0 4 4 1 WORKERS= FAKE_CPUS=4
+check_workers 4 4
+check "explicit global count" 0 4 4 1 WORKERS=8
+check_workers 8 8
 check "one server fails at once" 42 4 3 - FAKE_tls_8081="exit 42"
 check "one server fails later" 7 4 3 - FAKE_plain_8082="exit 7 after 1"
 check "one server leaves with status 0" 1 4 3 - FAKE_h2_8443="exit 0 after 1"
