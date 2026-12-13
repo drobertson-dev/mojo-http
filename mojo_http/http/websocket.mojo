@@ -1084,6 +1084,34 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
             var op = b0 & 0x0F
             var fin = (b0 & 0x80) != 0
             var n7 = b1 & 0x7F
+            # A whole short message is already here. The first byte checks
+            # FIN, RSV and opcode together. Copy into the message buffer
+            # while unmasking, without setting up a partial frame.
+            if (
+                not discard
+                and (b0 == 0x81 or b0 == 0x82)
+                and b1 >= 128
+                and n7 <= 125
+                and avail >= 6 + n7
+                and w[].opcode == 0
+                and n7 <= w[].max_message
+                and not w[].deflate
+            ):
+                var key_at = base + pos + 2
+                var src = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=key_at + 4)
+                var key = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=key_at)
+                w[].msg.clear()
+                w[].msg.reserve(n7)
+                var dst = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w[].msg.write_ptr())
+                for j in range(n7):
+                    dst[unsafe_offset=j] = src[unsafe_offset=j] ^ key[unsafe_offset=j & 3]
+                w[].msg.commit(n7)
+                pos += 6 + n7
+                if op == WS_TEXT and not utf8_valid(w[].msg.read_ptr(), n7):
+                    r = _fail(c, w, 1007)
+                else:
+                    r = op
+                break
             var rsv = b0 & 0x70
             # RSV1 marks a compressed message, on its first frame only
             # (RFC 7692, 6): never on a continuation or a control frame.
@@ -1184,7 +1212,11 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
         r = kind
         break
     c[].raw_pos = pos
-    _compact(c)
+    # A burst of messages can share a read. Leave the tail where the
+    # next receive will find it instead of moving it after every message.
+    # Make room before refilling. Tunnels can get DATA between receives.
+    if r <= 0 or _tunnel(c) or pos == end:
+        _compact(c)
     return r
 
 

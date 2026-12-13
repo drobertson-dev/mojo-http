@@ -338,6 +338,23 @@ def a_burst_in_one_write(port):
 
 
 @check
+def burst_with_partial_header_and_fragment(port):
+    # The next short frame starts in the unread tail of the same read.
+    # Split its mask across the refill, then switch to the fragment path.
+    ws = Ws(port)
+    first = Ws.encode(1, b"one") + Ws.encode(2, b"")
+    second = Ws.encode(2, bytes(range(125)))
+    ws.s.sendall(first + second[:4])
+    assert ws.read_message() == (1, b"one")
+    assert ws.read_message() == (2, b"")
+    ws.s.sendall(second[4:] + Ws.encode(1, b"thr", fin=False) + Ws.encode(0, b"ee") + Ws.encode(1, b"four"))
+    assert ws.read_message() == (2, bytes(range(125)))
+    assert ws.read_message() == (1, b"three")
+    assert ws.read_message() == (1, b"four")
+    ws.close()
+
+
+@check
 def fragments_with_ping_between(port):
     ws = Ws(port)
     ws.send_frame(1, b"frag", fin=False)
