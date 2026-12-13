@@ -1427,7 +1427,14 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
             if not c[].send_busy:
                 _try_flush(c, w)
             return ERR_CLOSED
-        var r = _take(c, w, False) if c[].raw_pos < c[].inbuf.end else 0
+        var r = 0
+        if c[].raw_pos < c[].inbuf.end:
+            r = _take(c, w, False)
+        else:
+            # Nothing to decode, but the read below still needs the room `_take`
+            # leaves: a handshake that came with a body its handler read in pieces
+            # can reach here with the buffer full to its end.
+            _compact(c)
         if c[].stream_out.readable() > 0 and not c[].send_busy:
             if r == 0 or _tunnel(c):
                 _try_flush(c, w)  # before reading again: replies, pongs, our close
