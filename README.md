@@ -1,5 +1,7 @@
 # mojo-http
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/drobertson-dev/mojo-http)
+
 A native Mojo HTTP server and runtime built around compiler-generated
 coroutines, its own cooperative scheduler, and nonblocking I/O on io_uring
 (epoll and kqueue where it is not available). Each worker owns its executor
