@@ -12,6 +12,7 @@
 W=${WORKERS:-$(nproc)}
 # The local eight-CPU run saturated the TLS client with workers to
 # spare. Keep the other CPU budgets and explicit WORKERS untouched.
+H1=${H1_WORKERS:-$W}
 H1_TLS=$W
 if [ -z "${WORKERS:-}" ] && [ "$W" = 8 ]; then
     H1_TLS=5
@@ -26,7 +27,7 @@ start() {
     pids+=($!)
     names[$!]="$1 $2"
 }
-start plain 8080 "$W"
+start plain 8080 "$H1"
 start plain 8082 "$W"
 if [ -r "$CERT" ] && [ -r "$KEY" ]; then
     start tls 8081 "$H1_TLS" "$CERT" "$KEY"

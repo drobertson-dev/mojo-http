@@ -53,10 +53,16 @@ measure it on our own machines beside HttpArena's other entries.
   automatically detected eight-CPU budget the HTTP/1 TLS listener uses
   five workers. This improved JSON and file throughput on a four-core
   SMT partition while keeping the eight-CPU allocation. Set `WORKERS`
-  to use a fixed count on all listeners. `H1_TLS_WORKERS` overrides
-  that count on 8081 only. In the same local test, `H1_TLS_WORKERS=6`
-  traded some peak JSON throughput for lower p99 latency. Only one
-  listener is busy in a profile.
+  to use a fixed count on all listeners. `H1_WORKERS` and
+  `H1_TLS_WORKERS` override the count on 8080 and 8081 respectively.
+  In the same test, `H1_TLS_WORKERS=6` traded some peak JSON throughput
+  for lower p99 latency.
+
+  On 8080, `H1_WORKERS=7` helped short-lived WebSockets, limited
+  connections and the paced million-request workload on eight logical
+  CPUs. It also cost sustained throughput on persistent connections.
+  Keep the default for mixed traffic and measure the override with the
+  expected connection lifetime and request rate.
 
   The servers stand or fall together. When one
   exits without being asked to, the launcher stops the others and the

@@ -46,7 +46,7 @@ check() {
     shift 5
     : > "$WORK/started"
     : > "$WORK/stopped"
-    env WORKERS=1 H1_TLS_WORKERS= "$@" PATH="$WORK/bin:$PATH" TLS_CERT="$WORK/cert" TLS_KEY="$WORK/key" \
+    env WORKERS=1 H1_WORKERS= H1_TLS_WORKERS= "$@" PATH="$WORK/bin:$PATH" TLS_CERT="$WORK/cert" TLS_KEY="$WORK/key" \
         FAKE_STARTED="$WORK/started" FAKE_STOPPED="$WORK/stopped" \
         bash "$HERE/entrypoint.sh" 2> "$WORK/err" &
     local pid=$!
@@ -70,8 +70,8 @@ check() {
 }
 check "stopped from outside" 0 4 4 1
 check_workers() {
-    local workers=$1 tls=$2
-    if ! diff -u <(printf 'h2 8443 %s\nplain 8080 %s\nplain 8082 %s\ntls 8081 %s\n' "$workers" "$workers" "$workers" "$tls") <(LC_ALL=C sort "$WORK/started"); then
+    local workers=$1 tls=$2 plain=${3:-$1}
+    if ! diff -u <(printf 'h2 8443 %s\nplain 8080 %s\nplain 8082 %s\ntls 8081 %s\n' "$workers" "$plain" "$workers" "$tls") <(LC_ALL=C sort "$WORK/started"); then
         failed=1
     fi
 }
@@ -80,6 +80,8 @@ check "HTTP/1 TLS worker override" 0 4 4 1 WORKERS=4 H1_TLS_WORKERS=3
 check_workers 4 3
 check "automatic eight-CPU budget" 0 4 4 1 WORKERS=
 check_workers 8 5
+check "plain HTTP worker override" 0 4 4 1 WORKERS= H1_WORKERS=4
+check_workers 8 5 4
 check "automatic small budget" 0 4 4 1 WORKERS= FAKE_CPUS=4
 check_workers 4 4
 check "explicit global count" 0 4 4 1 WORKERS=8
