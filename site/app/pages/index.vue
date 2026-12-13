@@ -1,7 +1,6 @@
 <script setup>
 import { ArrowRight, Check, Copy, Pause, Play, RotateCcw } from '@lucide/vue'
-import { lines, start, end } from '../generated/ticker.json'
-import { source } from '../generated/navigation.json'
+import { lines, source } from '../generated/ticker.json'
 
 definePageMeta({ alias: ['/docs'] })
 useSeoMeta({
@@ -30,9 +29,11 @@ const status = [
   'The timer is still running.',
   'Resume the stream and send the next line.',
 ]
-const sendLine = lines.find(l => l.code.includes('await s.send'))?.number
-const sleepLine = lines.find(l => l.code.includes('await sleep_ms'))?.number
-const active = computed(() => elapsed.value === 0 ? sleepLine : [sendLine,sleepLine,-1,sleepLine,sendLine][stage.value])
+const sendLine = lines.find((l) => l.code.includes('await s.send'))?.number
+const sleepLine = lines.find((l) => l.code.includes('await sleep_ms'))?.number
+const active = computed(() =>
+  elapsed.value === 0 ? sleepLine : [sendLine, sleepLine, -1, sleepLine, sendLine][stage.value],
+)
 const trail = ref()
 const dot = ref()
 let last, frame
@@ -87,8 +88,8 @@ async function copy() {
     </p>
     <div class="example">
       <div class="bar">
-        <a :href="source + 'examples/hello_server.mojo#L' + start + '-L' + end"
-          ><img src="/mark.svg" width="16" height="15" alt="" />examples/hello_server.mojo</a
+        <NuxtLink :to="source"
+          ><img src="/mark.svg" width="16" height="15" alt="" />examples/hello_server.mojo</NuxtLink
         ><span class="language">Mojo</span>
         <button aria-label="Copy snippet" @click="copy">
           <Check v-if="copied" :size="16" /><Copy v-else :size="16" />

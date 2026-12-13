@@ -497,8 +497,8 @@ struct Search(Route):
 **Patterns.** `pattern="^[a-z0-9_-]{3,16}$"` is Pydantic's: Rust's `regex`
 crate, as pydantic-core 2.50.2 bundles it (regex-syntax 0.8.11). The
 engine is [mojo_http/regex/engine.mojo](../mojo_http/regex/engine.mojo), checked
-against Pydantic by a corpus ([tests/regex](../tests/regex)) and a fuzz
-target.
+against Pydantic by a [corpus test](../tests/regex/check.py) and a
+fuzz target.
 - **A search, not a full match.** `abc` matches `xabcx`. `$` is the end of
   the text, so `^abc$` doesn't match `"abc\n"` (unlike Python's `re`).
 - **Unicode by default.** `\d` is any decimal digit (`٣` too), `\w` and
@@ -1214,7 +1214,8 @@ tests the routes of `examples/api_server.mojo` this way.
 ## Compatibility with FastAPI
 
 Mojo HTTP checks status codes, headers, JSON, validation errors and the
-OpenAPI document against the [FastAPI reference apps](../tests/api).
+OpenAPI document against FastAPI reference applications such as
+[fastapi_app.py](../tests/api/fastapi_app.py).
 The comparison treats JSON object keys as unordered. The table lists
 behaviours where clients can see a difference.
 

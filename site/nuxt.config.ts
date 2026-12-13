@@ -12,7 +12,7 @@ export default defineNuxtConfig({
     head: {
       htmlAttrs: { lang: 'en' },
       link: [{ rel: 'icon', href: '/mark.svg', type: 'image/svg+xml' }],
-      meta: [{ name: 'theme-color', content: '#111210' }],
+      meta: [{ name: 'theme-color', content: '#0b0b0b' }],
     },
   },
   nitro: {

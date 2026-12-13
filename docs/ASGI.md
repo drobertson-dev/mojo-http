@@ -1,120 +1,105 @@
 # The ASGI bridge
 
-`mojo_http.asgi` serves a Python ASGI application with mojo-http:
-- **Frameworks:** FastAPI, Starlette, or Django with its ASGI handler.
-- **HTTP** runs in mojo-http's workers: HTTP/1.1, HTTP/2, TLS 1.3,
-  timeouts, limits, graceful shutdown.
-- **The application** runs in CPython, unchanged.
-- **The protocol subset** is ASGI's HTTP, with request and response
-  bodies streamed under flow control, WebSockets, and lifespan
-  ([below](#what-the-application-sees)).
+Serve a FastAPI, Starlette or Django ASGI app with Mojo HTTP. Your Python
+code and middleware stay in CPython. Mojo HTTP handles the connections,
+HTTP/1.1, HTTP/2, TLS 1.3, timeouts and graceful shutdown. The bridge
+supports streaming requests and responses, WebSockets and lifespan events.
 
-From the application's own Python environment, as uvicorn is run:
+Run these commands in the Python environment that contains your app.
+Here, `main:app` means the object named `app` in `main.py`.
 
 ```sh
-pip install mojo-http-asgi                    # once, into the application's environment
-mojo-http main:app --port 8000 --workers 4    # instead of: uvicorn main:app --port 8000 --workers 4
+pip install mojo-http-asgi
+mojo-http main:app --port 8000 --workers 4
 ```
 
-The wheel includes the server and its runtime libraries. It needs Linux
-x86-64-v3, glibc 2.35 or later and CPython 3.12 or later with a shared
-`libpython`. Free-threaded builds are supported. The launcher loads
-Python from the current environment. See [the package guide](../python/README.md)
-for interpreter requirements and [Building](BUILDING.md#depending-on-it-without-the-source)
-to build a wheel locally.
+The wheel includes the server and its runtime libraries. It requires
+Linux x86-64-v3, glibc 2.35 or later and CPython 3.12 or later with a shared
+`libpython`. See the [package guide](../python/README.md) for interpreter
+requirements or [build a wheel locally](BUILDING.md#depending-on-it-without-the-source).
 
-The application's own middleware (Starlette's sessions, CORS, gzip and
-trusted hosts, a function under `@app.middleware("http")`) is part of the
-application and runs in Python as it does under uvicorn: the bridge
-carries what it says. `pixi run asgi-check` serves a FastAPI application
-with all of those
-([tests/asgi/middleware_app.py](../tests/asgi/middleware_app.py)) and
-checks 21 answers against what uvicorn gave. `mojo_http.middleware`
-(sessions, rate limits, CORS in Mojo) is for applications written in Mojo
-and has no part in this.
-From a checkout instead: `pixi run build-examples`, then
-`pip install -e /path/to/mojo-http/python`.
-
-The application, its packages and its environment stay as they are
-([the launcher](#the-launcher)). Or from Mojo:
-`serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.
+Starlette sessions, CORS, gzip, trusted hosts and `@app.middleware("http")`
+run in Python. The [middleware example](../tests/asgi/middleware_app.py)
+shows them together. Use `mojo_http.middleware` for native Mojo applications.
 
 ## The launcher
 
-`python/` is a small Python package, `mojo-http-asgi`, with the
-`mojo-http` command (standard library only). It takes uvicorn's common
-options:
-- **`APP`**, `--host` (default 127.0.0.1), `--port` (8000), `--app-dir`.
-  The host is IPv4 or IPv6 (`::1`, brackets optional); `::` takes IPv4
-  clients too, whose `client` is then their IPv4 address.
-- **`--uds PATH`:** a Unix-domain socket instead, as uvicorn's: mode 0666,
-  replacing a stale socket file, removed at the stop. While it serves,
-  the server holds `PATH.lock` beside it (an `flock`, removed at the stop
-  too), so a second server on the same path is refused even while the
-  first is still starting. The scope's
-  `client` is None and its `server` `(PATH, None)`; proxy headers count
-  from it only with `--forwarded-allow-ips '*'`, as in uvicorn. With
-  `--workers N`, the supervisor binds it and every process shares it.
-- **`--workers N`:** N processes, each with its own interpreter and
-  application, as in uvicorn.
-- **`--worker-mode thread`:** N event loops on threads of one
-  free-threaded interpreter instead ([below](#free-threaded-cpython)). It
-  implies `--require-free-threaded`.
-- **`--require-free-threaded`:** refuse to serve unless the GIL is off
-  ([the GIL check](#the-gil-check)).
-- **`--ssl-certfile FILE --ssl-keyfile FILE`:** HTTPS
-  ([below](#https-http2-proxies-and-the-access-log)).
-- **`--http2` / `--no-http2`:** HTTP/2, on by default.
-- **`--root-path PATH`:** where a proxy mounts the application, as in
-  uvicorn.
-- **`--max-body BYTES`:** the largest request body the application may
-  receive, 1 MiB by default ([below](#what-the-application-sees)).
-  uvicorn has no such limit: an application that takes large uploads
-  needs it raised.
-- **`--ws-max-size BYTES`:** the largest WebSocket message, received or
-  sent: 16 MiB by default, as uvicorn's option of that name.
-- **`--timeout-graceful-shutdown SECONDS`:** how long a stop lets
-  requests in progress finish before cancelling them: 10 by default
-  (uvicorn's option of that name waits without end unless set).
-- **`--config FILE`** loads [server settings](DEPLOYING.md#settings).
+The `mojo-http` command loads the application from your active Python
+environment. Run `mojo-http --help` to see all options for the installed version.
+
+### Workers
+
+- **`--workers N`** Start N processes by default. Each gets its own
+  interpreter and application instance. The default is one worker.
+- **`--worker-mode thread`** Run N event loops on separate threads of one
+  [free-threaded interpreter](#free-threaded-cpython). This mode implies
+  `--require-free-threaded`. Use `--worker-mode process` for separate processes.
+- **`--require-free-threaded`** Refuse to serve if the
+  [GIL is enabled](#the-gil-check) after the application starts.
+- **`--loop auto|asyncio|uvloop`** Select the event loop. The default,
+  `auto`, uses uvloop when installed and asyncio otherwise. The server
+  reports the selected loop on standard error.
+
+### Application and listener
+
+- **`--app-dir PATH`** Import the application from this directory. The
+  default is the current directory.
+- **`--host ADDRESS` `--port PORT`** Listen on `127.0.0.1:8000` by default.
+  Use `::1` for IPv6 loopback or `::` for both IPv4 and IPv6.
+- **`--uds PATH`** Listen on a Unix socket with mode 0666. The supervisor
+  shares the socket across processes. The server replaces stale sockets,
+  holds `PATH.lock` while running and removes both files on shutdown.
+  The ASGI scope has `client = None` and `server = (PATH, None)`. Proxy
+  headers on this socket require `--forwarded-allow-ips '*'`.
+- **`--server PATH`** Choose the `asgi_server` executable. The launcher
+  checks `$MOJO_HTTP_ASGI_SERVER` first, then the wheel, then
+  `build/asgi_server` in an editable checkout.
+
+### HTTPS and proxies
+
+- **`--ssl-certfile FILE` `--ssl-keyfile FILE`** Enable
+  [HTTPS](#https-http2-proxies-and-the-access-log) with a PEM certificate
+  chain and its unencrypted PEM key.
+- **`--http2` `--no-http2`** Offer HTTP/2 by default. Use `--no-http2` to disable it.
+- **`--root-path PATH`** Set the path prefix that a reverse proxy removes
+  before forwarding requests to your application.
+- **`--proxy-headers` `--no-proxy-headers`** Read the client address and
+  scheme from trusted proxies. Enabled by default.
+- **`--forwarded-allow-ips LIST`** Trust a comma-separated list of
+  proxy addresses or networks. The default is `$FORWARDED_ALLOW_IPS`
+  when set, otherwise `127.0.0.1`.
+- **`--access-log` `--no-access-log`** Write a line per request to
+  standard output. Disabled by default.
+
+### Limits and timeouts
+
+- **`--max-body BYTES`** Limit the request body to 1 MiB by default.
+  Increase this for [larger uploads](#what-the-application-sees).
+- **`--ws-max-size BYTES`** Limit each WebSocket message in either
+  direction to 16 MiB by default.
+- **`--ws-per-message-deflate` `--no-ws-per-message-deflate`** Accept
+  [WebSocket compression](PROTOCOLS.md#compression-permessage-deflate-rfc-7692)
+  when the client offers it. Disabled by default.
+- **`--timeout-graceful-shutdown SECONDS`** Give active requests 10 seconds
+  by default to finish before cancelling them.
+- **`--config FILE`** Load [server settings](DEPLOYING.md#settings).
   In the 0.0.7 launcher, `--no-http2` can disable HTTP/2 and
   `--ws-per-message-deflate` can enable compression. For the reverse
   changes, set `h2 = true` or `ws_deflate = false` in the file.
-- **`--proxy-headers` / `--no-proxy-headers`, `--forwarded-allow-ips
-  LIST`:** take the client and scheme from a trusted proxy. On by default
-  for 127.0.0.1 (or `$FORWARDED_ALLOW_IPS`), as in uvicorn.
-- **`--access-log`:** a line per request on standard output. Off by default;
-  uvicorn's is on.
-- **`--ws-per-message-deflate`:** accept a WebSocket client's
-  permessage-deflate offer (`ServerConfig.ws_deflate`; [the
-  protocol](PROTOCOLS.md#compression-permessage-deflate-rfc-7692)). Off by
-  default; uvicorn's is on.
-- **`--loop auto|asyncio|uvloop`:** the event loop, as uvicorn's; `auto`,
-  the default, is uvloop if it is installed. The server names the loop it
-  runs on stderr.
-- **`--server PATH`:** the `asgi_server` program. The default is
-  `$MOJO_HTTP_ASGI_SERVER`, else the wheel's own, else `build/asgi_server`
-  in the checkout the launcher was installed from (editable).
 
-Options it doesn't have (`--reload`, `--log-level`, ...) are refused.
+The launcher rejects unsupported options such as `--reload` and `--log-level`.
 
-What it does:
-1. **It finds the running interpreter's shared libpython**, which the
-   server loads (Mojo's Python interoperability is CPython as a library).
-   Python from uv, Homebrew, python.org, pyenv built with `--enable-shared`,
-   or a Linux distribution's libpython package all have one.
-2. **It replaces itself with the server**, so signals reach the server
-   directly.
-3. **The server's bridge becomes that interpreter** before it imports the
-   application:
-   - its `sys.executable`, prefixes and `sys.path` (a venv's packages);
-   - its site directories' `.pth` files, such as editable installs' import
-     hooks;
-   - the environment as it was, so the application's own subprocesses see
-     nothing of the launch.
+### How startup works
 
-`tests/asgi/launch_check.py` checks all of this from inside an
-application served from a venv.
+1. The launcher locates the current interpreter’s shared `libpython`.
+   Most Python distributions include it. With pyenv, use `--enable-shared`.
+2. The launcher replaces its own process with the server so that
+   signals reach the server directly.
+3. The bridge restores the Python executable, prefixes, import paths,
+   `.pth` files and environment before importing the application.
+
+For an editable install, run `pip install -e /path/to/mojo-http/python`.
+To start from Mojo, call `serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.
 
 ## Using every core
 

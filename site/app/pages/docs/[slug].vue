@@ -1,24 +1,24 @@
 <script setup>
-import { ArrowRight, ArrowUpRight } from '@lucide/vue'
-import { guides, source } from '../../generated/navigation.json'
+import { ArrowRight, ArrowUp, ChevronDown } from '@lucide/vue'
+import { guides } from '../../generated/navigation.json'
 
 definePageMeta({ key: (route) => route.path })
 const route = useRoute()
 const index = guides.findIndex((g) => g.slug === route.params.slug)
 if (index === -1) throw createError({ statusCode: 404, statusMessage: 'Page not found' })
 const guide = guides[index]
-const next = guides[index + 1]
-const modules = import.meta.glob('../../generated/*.json')
-const { data: article } = await useAsyncData(
-  guide.slug,
-  async () => (await modules['../../generated/' + guide.slug + '.json']()).default,
-)
+const isSource = guide.group === 'Source'
+const next = ['Source', 'Further reading'].includes(guide.group) ? null : guides[index + 1]
+const { data: article } = await readPage(guide.slug)
+const toc = ref()
 const active = ref('')
 const area = ref()
 let headings
 useSeoMeta({
   title: guide.title,
-  description: article.value.html.replace(/<[^>]*>/g, '').slice(0, 148),
+  description: isSource
+    ? 'Read ' + guide.file + ' in the Mojo HTTP source.'
+    : article.value.blocks[0].body.replace(/<[^>]*>/g, '').slice(0, 148),
 })
 function scroll() {
   const best = headings.filter((h) => h.getBoundingClientRect().top <= 132).pop() || headings[0]
@@ -30,48 +30,38 @@ onMounted(() => {
   window.addEventListener('scroll', scroll, { passive: true })
 })
 onBeforeUnmount(() => window.removeEventListener('scroll', scroll))
-async function act(e) {
-  const copy = e.target.closest('button[data-copy]')
-  if (copy) {
-    try {
-      await navigator.clipboard.writeText(
-        copy.closest('.snippet').querySelector('code').textContent,
-      )
-      copy.textContent = 'Copied'
-    } catch {
-      copy.textContent = 'Select text to copy'
-    }
-    setTimeout(() => (copy.textContent = 'Copy'), 1900)
-  }
-  const a = e.target.closest('a')
-  if (
-    !a ||
-    a.origin !== location.origin ||
-    e.metaKey ||
-    e.ctrlKey ||
-    e.altKey ||
-    e.shiftKey ||
-    e.button !== 0
-  )
-    return
-  e.preventDefault()
-  await navigateTo(a.pathname + a.search + a.hash)
-}
 </script>
 <template>
-  <div class="reader">
+  <div class="reader" :class="{ file: !article.contents.length, 'source-page': isSource }">
     <article>
-      <div class="eyebrow">{{ guide.group }} <i>/</i> {{ guide.title }}</div>
+      <div class="eyebrow">
+        {{ guide.group }} <i>/</i> {{ isSource ? 'Mojo HTTP' : guide.title }}
+      </div>
       <h1>{{ article.title }}</h1>
-      <div class="prose" ref="area" @click="act" v-html="article.html" />
+      <details v-if="article.contents.length" ref="toc" class="jump">
+        <summary>On this page <ChevronDown :size="16" /></summary>
+        <a
+          v-for="item in article.contents"
+          :key="item.id"
+          :href="'#' + item.id"
+          @click="toc.open = false"
+          >{{ item.label }}</a
+        >
+      </details>
+      <div ref="area" @click="contentClick">
+        <template v-for="(block, i) in article.blocks" :key="i">
+          <div class="prose" :class="{ opening: i === 0 }" v-html="block.body" />
+          <GuideVisual v-if="block.figure" :figure="block.figure" />
+        </template>
+      </div>
       <div class="actions">
-        <NuxtLink v-if="next" :to="next.path"
+        <NuxtLink v-if="next && next.group !== 'Further reading'" :to="next.path"
           >Next · {{ next.title }} <ArrowRight :size="16"
         /></NuxtLink>
-        <a :href="source + guide.file">View Markdown <ArrowUpRight :size="16" /></a>
+        <a href="#main">Back to top <ArrowUp :size="15" /></a>
       </div>
     </article>
-    <nav class="toc" aria-label="On this page">
+    <nav v-if="article.contents.length" class="toc" aria-label="On this page">
       <div class="label">On this page</div>
       <a
         v-for="item in article.contents"

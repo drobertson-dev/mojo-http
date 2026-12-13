@@ -1,8 +1,8 @@
 # Deploying
 
-How to run a mojo-http application on a server: in a container, or as a
-systemd service. Either way, put a mature reverse proxy in front of it if it
-faces a network you don't control ([security](../SECURITY.md)).
+Run a Mojo HTTP application in a container or as a systemd service.
+For networks outside your control, put a mature reverse proxy in front
+of the server and review the [security guidance](../SECURITY.md).
 
 ## Workers and CPUs
 
@@ -38,7 +38,7 @@ It has a line for each field of `ServerConfig` to change, and the rest keep thei
 defaults:
 
 ```toml
-# Behind Caddy, which adds its own.
+# The reverse proxy supplies the Date header.
 date_header = false
 max_body = 10_485_760
 ```
@@ -50,7 +50,7 @@ The defaults are what to run unless there's a reason. These are the reasons:
 
 | Setting | When | What it does |
 |---|---|---|
-| `date_header = false` | Behind a proxy that adds its own (nginx and Caddy do). Leave it on if clients reach the server directly: RFC 9110 asks for it. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
+| `date_header = false` | Use this behind a proxy that adds its own `Date` header. Leave it on for direct connections to meet RFC 9110. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
 | `pin_workers = false` | Other busy work shares the CPUs. | See above. |
 | `share_idle_core = false` | The first two of the server's CPUs have other work that an idle server's workers shouldn't crowd. | See above. |
 | `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
