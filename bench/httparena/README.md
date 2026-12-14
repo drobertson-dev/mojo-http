@@ -15,6 +15,10 @@ measure it on our own machines beside HttpArena's other entries.
   - `GET /pipeline` answers `ok`;
   - `GET /delay/{ms}` waits asynchronously;
   - `POST /echo` sends the body back;
+  - `/spec` and `/spec/headers` are what HttpArena's compliance suites
+    call (Http11Probe on 8080, h2spec on 8443 and 8082): a fixed body
+    for GET and HEAD, the request body back for POST, `Allow` for OPTIONS,
+    and the request's fields a line each;
   - `POST /json?k=N` parses a `JsonDocument`, reverses and rotates each
     array right by N places, then writes the document with `send_json`;
   - `GET /json/{count}?m=N` returns that many dataset records with totals;

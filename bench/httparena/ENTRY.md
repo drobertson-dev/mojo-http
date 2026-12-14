@@ -34,6 +34,8 @@ driver. This entry is an application on its `Router`.
 | `/static/*` | GET | `/data/static` through the framework's `Static`: cached by each worker, a `.br` or `.gz` twin for a client that takes it |
 | `/benchmark.BenchmarkService/GetSum` | POST | gRPC's unary call, through the framework's gRPC layer |
 | `/ws` | GET | WebSocket echo |
+| `/spec` | GET, HEAD, POST, OPTIONS | For the compliance suites: a fixed body, the request body back, the route's methods |
+| `/spec/headers` | GET, POST | The request's fields, a line each |
 | `/public/*`, `/api/items/{id}`, `/api/me` | GET, POST | What `production-stack` calls, for the entry that puts this image behind nginx |
 
 ## Notes

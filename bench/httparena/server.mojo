@@ -56,6 +56,28 @@ def echo_body(req: Request, res: Response):
     res.write_bytes(req.body_bytes())
 
 
+def spec(req: Request, res: Response):
+    """GET and HEAD /spec, for HttpArena's compliance suites: a fixed body
+    (h2spec's flow-control test wants five bytes or more)."""
+    res.header("Content-Type", "text/plain")
+    res.text("spec ok")
+
+
+def spec_options(req: Request, res: Response):
+    """OPTIONS /spec: the route's methods. A body sent with it has been read."""
+    res.header("Allow", "GET, HEAD, POST, OPTIONS")
+
+
+def spec_headers(req: Request, res: Response):
+    """GET and POST /spec/headers: the request's fields as the server holds
+    them, a line each."""
+    var lines = String()
+    for i in range(req.header_count()):
+        lines += String(req.header_name(i), ": ", req.header_value(i), "\n")
+    res.header("Content-Type", "text/plain")
+    res.text(lines)
+
+
 @fieldwise_init
 struct Rating(Copyable, Movable):
     var score: Int
@@ -897,6 +919,11 @@ def main() raises:
     router.get("/json/:count", json_items)
     router.post("/json", json_arrays)
     router.post("/echo", echo_body)
+    router.get("/spec", spec)
+    router.post("/spec", echo_body)
+    router.route("OPTIONS", "/spec", spec_options)
+    router.get("/spec/headers", spec_headers)
+    router.post("/spec/headers", spec_headers)
     router.get[delay]("/delay/:ms")
     router.get[async_db]("/async-db")
     router.get[fortunes]("/fortunes")
