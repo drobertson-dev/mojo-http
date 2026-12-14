@@ -328,6 +328,9 @@ def src_at(addr: Int) -> SrcPtr:
     return SrcPtr(unsafe_from_address=addr)
 
 
+comptime _OP_ORPHAN = 8
+"""One last send on a closed source. gen is its deadline, or -1 once cancelled.
+The operation keeps its original sequence and buffer until completion."""
 comptime _OP_RECV = 1
 comptime _OP_SEND = 2
 comptime _OP_CANCEL = 3
@@ -1097,15 +1100,19 @@ struct IoDriver(Movable):
             self.now_ok = False
 
     def _cancel_op(mut self, target: Int):
+        _ = self._try_cancel_op(target)
+
+    def _try_cancel_op(mut self, target: Int) -> Bool:
         """Cancel the operation `target` (an op index); its last completion
         says when it's over."""
         var e = self._sqe()
         if e == 0:
-            return
+            return False
         var i = self._op_new(_OP_CANCEL, 0)
         # The target's user data goes in addr (liburing's prep_cancel64).
         sqe_set(e, OP_ASYNC_CANCEL, -1, 0, 0, self._op_data(i))
         Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=e + 16)[] = self._op_data(target)
+        return True
 
     def _linger_send(mut self, fd: Int, mut bytes: ByteBuf) -> Bool:
         """A send of `bytes` on a closed source's lingering fd; False if no
@@ -1211,6 +1218,15 @@ struct IoDriver(Movable):
             lingering = True
         if s[].tx_op != 0 and not lingering:
             self.orphans += 1
+            var i = s[].tx_op - 1
+            if self.ops[i].kind == _OP_SEND:
+                # Close the fd as before. If the last write still hasn't
+                # completed by the deadline, cancel by operation, never fd.
+                var due = monotonic_ns() + _LINGER_NS
+                self.ops[i].kind = _OP_ORPHAN
+                self.ops[i].src = 0
+                self.ops[i].gen = due
+                self.linger_next = min(self.linger_next, due)
         s[].tx_op = 0
         self.bufs.give(s[].tx_pend)
         s[].tx_err = 0
@@ -1257,7 +1273,7 @@ struct IoDriver(Movable):
             return False
         var before = len(woken)
         var r = _ring_at(self.ring)
-        if len(self.lingers) > 0 and monotonic_ns() >= self.linger_next:
+        if (len(self.lingers) > 0 or self.orphans > 0) and monotonic_ns() >= self.linger_next:
             self._linger_check()
         self._rx_sweep()
         var rounds = 0
@@ -1380,12 +1396,22 @@ struct IoDriver(Movable):
             elif self.lingers[k + 1] >= 0:
                 next = min(next, self.lingers[k + 1])
             k += 2
+        if self.orphans > 0:
+            for j in range(len(self.ops)):
+                if self.ops[j].kind != _OP_ORPHAN or self.ops[j].gen < 0:
+                    continue
+                if self.ops[j].gen > now:
+                    next = min(next, self.ops[j].gen)
+                elif self._try_cancel_op(j):
+                    self.ops[j].gen = -1
+                else:
+                    return  # no submission slot, retry next turn
         self.linger_next = next
 
     def poll_timeout(self, timeout_ns: Int) -> Int:
         """A wait's `timeout_ns` (< 0: none), cut short if a lingering send
         comes due first: nothing else need wake a quiet worker to cancel it."""
-        if len(self.lingers) == 0 or self.linger_next == _NO_LINGER:
+        if (len(self.lingers) == 0 and self.orphans == 0) or self.linger_next == _NO_LINGER:
             return timeout_ns
         var left = max(self.linger_next - monotonic_ns(), 0)
         return left if timeout_ns < 0 else min(timeout_ns, left)
@@ -1417,6 +1443,9 @@ struct IoDriver(Movable):
                     self._reap_recv(i, op, res, flags, more, woken)
                 elif op.kind == _OP_SEND:
                     self._reap_send(i, op, res, woken)
+                elif op.kind == _OP_ORPHAN:
+                    self.orphans -= 1
+                    self._op_buf_back(i)
                 elif op.kind == _OP_SEND_NOW:
                     self.now_live -= 1
                     self._reap_send(i, op, res, woken)
