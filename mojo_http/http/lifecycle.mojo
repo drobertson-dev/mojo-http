@@ -216,6 +216,10 @@ struct _ServeArgs(Movable):
     """The workers' `CoreShare` (runtime/share.mojo) when each has a CPU of its
     own (`ServerConfig.pin_workers`), else 0: where each is kept, and the
     cores they share while the server has next to nothing to do."""
+    var budget_base: Atomic[Int]
+    """What the container held just before the server's first connection, which an
+    automatic memory budget is worked out from (`_budget_base`); -1 until there is
+    one. One figure for every worker, so that all hold to the same budget."""
 
     def __init__(
         out self,
@@ -266,6 +270,7 @@ struct _ServeArgs(Movable):
         self.client_cert = no_client_certificate
         self.tls_held = no_tls_held
         self.share = 0
+        self.budget_base = Atomic[Int](-1)
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
 
@@ -663,6 +668,10 @@ struct _Budget(Movable):
     var gauge: MemoryGauge
     var watch: BudgetWatch
     var budget: Int
+    var idle: Int
+    """While an automatic budget waits for the server's first connection
+    (`_budget_base`): what this worker's last look without one found held. -1 once
+    the budget is settled, and for one that was given."""
     var due: Int
     """When this worker next looks, by its executor's clock."""
     var said: Int
@@ -676,6 +685,7 @@ struct _Budget(Movable):
         self.gauge = MemoryGauge()
         self.budget = self.gauge.budget(configured)
         self.watch = BudgetWatch(self.budget, self.gauge.limit, workers)
+        self.idle = self.gauge.held() if configured == 0 and self.budget > 0 else -1
         self.due = 0
         self.said = 0
         self.pacer = RawTask(0, 0)
@@ -762,19 +772,53 @@ def _budget_ticks(ex_addr: Int):
     ex[].tick_every = _TASKS_NEAR if near else 0
 
 
+def _budget_base(b: _BudgetPtr, active: Bool):
+    """Settles an automatic budget (`automatic_budget`) once the server has a
+    connection: the reserve it keeps under the limit is taken from what the
+    application leaves, and what the application holds is what the container held
+    just before that connection. Later than at the start of the server, so that what
+    an application loads as it starts (an ASGI application's lifespan startup, a
+    model, a cache) is the application's.
+
+    Until some worker has had a connection each notes what it finds held, at looks
+    made on turns of its loop: the look of the turn a first connection arrives on is
+    made before that connection's task has run. The first worker to have had one
+    (it may be gone again by the look) gives its last figure for all of them.
+
+    The figure is the container's, so it is one server's guess at what no connection
+    holds: a server whose first connection comes while another server in the
+    container holds much for its own takes that for the application's too, and keeps
+    its reserve out of what is left. Less room than its neighbour keeps, never none."""
+    var cx = _ctx(b[].ctx)
+    var a = _ArgsPtr(unsafe_from_address=cx[].args)
+    var base = a[].budget_base.load()
+    if base < 0:
+        if not active and _StatsPtr(unsafe_from_address=cx[].stats)[].accepted.load() == 0:
+            b[].idle = b[].gauge.held()
+            return
+        var none = -1
+        _ = a[].budget_base.compare_exchange(none, b[].idle)
+        base = a[].budget_base.load()
+    b[].budget = b[].gauge.budget(0, base)
+    b[].watch = BudgetWatch(b[].budget, b[].gauge.limit, b[].watch.workers, base)
+    b[].idle = -1
+
+
 @no_inline
 def _budget_look(b: _BudgetPtr):
     """Holds this worker to the server's memory budget: when what the container holds
     (`MemoryGauge`: the kernel's count, its own socket buffers included) is past the
-    budget, this worker's share of the excess over seven eighths of it is shed, and
-    after that what `BudgetWatch` decides. Every worker of every server process in
-    the container reads the same figure and does the same, each among its own
-    connections."""
+    budget, this worker's share of the excess over the budget's target
+    (`BudgetWatch.target`) is shed, and after that what `BudgetWatch` decides. Every
+    worker of every server process in the container reads the same figure and does
+    the same, each among its own connections."""
     var cx = _ctx(b[].ctx)
     var ex = exec_at(cx[].executor)
     var now = ex[].now()
     # HTTP/3's connections are QUIC's: `connections` counts the TCP ones alone.
     var active = cx[].connections > 0 or (cx[].h3_env != 0 and not cx[].h3_draining and h3_active(cx[].h3_env))
+    if b[].idle >= 0:
+        _budget_base(b, active)
     var used = b[].gauge.used() if active else 0
     var held = b[].gauge.held() if used > b[].budget else 0
     if held <= b[].budget:

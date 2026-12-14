@@ -118,24 +118,41 @@ threshold. Keep a separate container limit.
 
 **With a finite Linux cgroup v2 limit**, the server counts memory across
 the group, including other processes, socket buffers and tmpfs. It
-excludes reclaimable file cache. The automatic budget reserves a quarter
-of the limit for headroom. In smaller containers it reserves at least
-256 MiB where possible, up to half the limit.
+excludes reclaimable file cache.
 
-| Container limit | Automatic budget | Headroom |
-|---|---|---|
-| 4 GiB | 3 GiB | 1 GiB |
-| 768 MiB | 512 MiB | 256 MiB |
-| 256 MiB | 128 MiB | 128 MiB |
+The automatic budget keeps headroom under the limit, and takes it from
+the memory the application leaves free. The server measures what the
+group holds just before its first connection and treats that as the
+application’s. It reserves a quarter of the rest. Where the rest is
+small it reserves at least 256 MiB where possible, up to half of it.
+
+| Container limit | Held before the first connection | Automatic budget | Headroom |
+|---|---|---|---|
+| 4 GiB | Next to nothing | 3 GiB | 1 GiB |
+| 4 GiB | 3.2 GiB | 3.75 GiB | 256 MiB |
+| 768 MiB | Next to nothing | 512 MiB | 256 MiB |
+| 512 MiB | 300 MiB | 406 MiB | 106 MiB |
+| 256 MiB | Next to nothing | 128 MiB | 128 MiB |
+
+An application that is large when it starts, with a model or a dataset
+in memory, keeps its uploads and downloads. Memory it takes later counts
+against the budget. If a cache or a model loaded on first use can carry
+the application past the automatic budget on its own, set `memory_budget`
+in bytes. Otherwise the server closes large requests for memory the
+application holds.
 
 **Without a finite cgroup limit**, the server compares its own resident
-memory, less shared pages, with half the machine’s RAM by default.
+memory, less shared pages, with the machine’s RAM. The automatic budget
+is halfway between what the process held before its first connection and
+all of that RAM: half the machine for a small application.
 An explicit budget changes the threshold while keeping the same scope.
 If neither source is available, the server cannot enforce a budget.
 
 **When usage crosses the threshold**, workers close the connections
-holding the most memory first, aiming to get back to seven eighths of the
-budget. They skip connections holding less than 16 KiB. If the candidates
+holding the most memory first. They aim to free an eighth of the budget.
+With an automatic budget that is an eighth of the connections’ part: the
+budget less what the application held before the first connection.
+They skip connections holding less than 16 KiB. If the candidates
 together hold less than an eighth of the memory to recover, the server
 leaves them open. In that case, check application caches and other processes.
 

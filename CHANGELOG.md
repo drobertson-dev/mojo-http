@@ -8,9 +8,11 @@
   The new [`memory_budget` setting](docs/DEPLOYING.md#memory) defaults
   to 3 GiB in a 4 GiB container. The threshold adjusts to smaller
   containers. Without a finite cgroup limit, the default is half the
-  machine’s memory for this process. Set a positive byte count to override
-  the threshold or `-1` to disable it. Large uploads can be interrupted.
-  Monitor `HttpServer.stats().shed` to count closed connections.
+  machine’s memory for this process. Either default moves up for an
+  application that already holds much memory when the first connection
+  arrives. Set a positive byte count to override the threshold or `-1`
+  to disable it. Large uploads can be interrupted. Monitor
+  `HttpServer.stats().shed` to count closed connections.
 - **JSON models now accept `Dict[String, T]` directly.** Use a
   [standard dictionary](docs/API.md#dictionaries) for JSON objects.
   `to_json`, `from_json` and OpenAPI treat it the same way as `Map[T]`,

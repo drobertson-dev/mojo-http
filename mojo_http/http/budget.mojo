@@ -8,7 +8,8 @@ comptime WATCH_MS = 50
 fills two gigabytes a second through two workers, a hundred megabytes in this. (A worker
 that sleeps is not looked at, and has no timer for it: nothing of its grows.)"""
 comptime WATCH_NEAR_MS = 10
-"""The same close to the budget, or with half of it held that cannot be given back."""
+"""The same close to the budget, or with half of the connections' share of it held that
+cannot be given back."""
 comptime WATCH_PACE_MS = 1000
 """Past the budget, a worker with nothing else to wake it looks this often: for what is
 decided by time (a fruitless walk's retry, the worker's own sum after a shed)."""
@@ -22,6 +23,12 @@ it is what an ordinary request looks like."""
 
 struct BudgetWatch(Copyable):
     var budget: Int
+    var base: Int
+    """Of the budget, what no connection holds: what an automatic budget was worked
+    out from (`automatic_budget` in platform/memory.mojo), the application's own
+    memory as the server took its first connection. 0 for a budget that was given.
+    The rest of the budget is the connections' share of it, and it is that share a
+    shed gives an eighth of back and a look is close to."""
     var ceiling: Int
     """Past this, a walk is made at every look whatever happened before: a quarter
     of the way from the budget to the limit. (A flood of small buffers, HTTP/2
@@ -52,8 +59,9 @@ struct BudgetWatch(Copyable):
     """No walk before this: the last one closed nothing because connections already
     told to go covered what was asked, and they need a moment to be gone."""
 
-    def __init__(out self, budget: Int, limit: Int = 0, workers: Int = 1):
+    def __init__(out self, budget: Int, limit: Int = 0, workers: Int = 1, base: Int = 0):
         self.budget = budget
+        self.base = min(max(base, 0), max(budget, 0))
         self.ceiling = budget + max(limit - budget, 0) // 4
         self.quiet = -1
         self.quiet_at = 0
@@ -65,6 +73,14 @@ struct BudgetWatch(Copyable):
         self.live_at = 0
         self.workers = max(workers, 1)
         self.hold = 0
+
+    def target(self) -> Int:
+        """What a shed brings what is held back towards: the budget less an eighth of
+        the connections' share of it. Seven eighths of a budget with no base. (Counted
+        from the whole budget, the target of an application that holds most of its
+        container would be under what the application holds alone, and one crossing
+        would close every connection at the floor.)"""
+        return self.base + (self.budget - self.base) // 8 * 7
 
     def slack(self) -> Int:
         """How much more must be held than at the last walk, or than a shed left, for
@@ -78,9 +94,9 @@ struct BudgetWatch(Copyable):
         give back, which is read only once `used` is past the budget (else 0)."""
         if self.quiet >= 0:
             return WATCH_MS  # past the budget with nothing to close: no hurry, and each look reads two files
-        if held > self.budget // 2:
+        if held > self.base + (self.budget - self.base) // 2:
             return WATCH_NEAR_MS
-        if held == 0 and used > self.budget // 8 * 7:
+        if held == 0 and used > self.target():
             return WATCH_NEAR_MS  # close to it by the only count there is under it
         return WATCH_MS
 
@@ -174,6 +190,5 @@ struct BudgetWatch(Copyable):
         self.live_at = now
 
     def need(self, held: Int) -> Int:
-        """What this worker is to free: its share of the excess over seven eighths of
-        the budget."""
-        return max((held - self.budget // 8 * 7) // self.workers, SHED_FLOOR)
+        """What this worker is to free: its share of the excess over the target."""
+        return max((held - self.target()) // self.workers, SHED_FLOOR)

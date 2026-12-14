@@ -108,6 +108,30 @@ def _cgroup_dir(mut buf: List[UInt8]) -> String:
     return String(_ROOT)
 
 
+def automatic_budget(limit: Int, machine: Bool, base: Int = 0) -> Int:
+    """The budget of a server that was given none, under a limit of `limit` bytes of which
+    `base` were held before it had a connection: the limit less a reserve, taken from the
+    rest. A cgroup's reserve is a quarter of that rest (the comparison is with everything
+    in the cgroup, the kernel's share included); the machine's is half of it (the
+    comparison is with this process alone, and the machine has other uses).
+
+    The quarter is room for what arrives between one look and the next and for what a
+    shed takes to give back: a flood fills a gigabyte a second through each worker. Where
+    the rest is small a quarter of it is too little room for that, so the room is 256 MiB
+    there, and never more than half of the rest.
+
+    `base` is what no connection holds, and closing none gives back: the application's
+    code and data as it began to serve, a model it loaded, other processes in the
+    container. The rest is what the server's connections can come to hold, and the
+    reserve is kept out of that. Worked out from the limit alone, the budget of an
+    application that fills three quarters of its container would be passed before its
+    first request, and every large request after it closed for memory it does not hold."""
+    var rest = max(limit - max(base, 0), 0)
+    if machine:
+        return limit - rest + rest // 2
+    return limit - max(rest // 4, min(256 * 1024 * 1024, rest // 2))
+
+
 struct MemoryGauge(Movable):
     var limit: Int
     """The cgroup's limit, or the machine's physical memory, in bytes; 0 if unknown."""
@@ -188,23 +212,15 @@ struct MemoryGauge(Movable):
             if fd >= 0:
                 close_file(fd)
 
-    def budget(self, configured: Int) -> Int:
-        """The bytes a server may let `held()` reach: `configured` if it is one, else a
-        cgroup's limit less a quarter of it (the comparison is with everything in the
-        cgroup, the kernel's share included), or half of the machine's memory (the
-        comparison is with this process alone). 0: no budget.
-
-        The quarter is room for what arrives between one look and the next and for what
-        a shed takes to give back: a flood fills a gigabyte a second through each
-        worker. In a small cgroup a quarter is too little room for that, so the room is
-        256 MiB there, and never more than half the limit."""
+    def budget(self, configured: Int, base: Int = 0) -> Int:
+        """The bytes a server may let `held()` reach: `configured` if it is one, else what
+        `automatic_budget` makes of the limit and of `base`, what was held before the
+        server had a connection. 0: no budget."""
         if configured > 0:
             return configured
         if configured < 0 or self.limit <= 0:
             return 0
-        if self.machine:
-            return self.limit // 2
-        return self.limit - max(self.limit // 4, min(256 * 1024 * 1024, self.limit // 2))
+        return automatic_budget(self.limit, self.machine, base)
 
     def _own(mut self) -> Int:
         """Resident less shared pages of this process (/proc/self/statm: size, resident,

@@ -326,21 +326,25 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     8441). HTTP/3 is `h3`'s business either way."""
     var memory_budget: Int
     """How much memory the server's container may hold before the server sheds
-    connections, in bytes. 0, the default, works it out: the container's memory limit
-    (a cgroup's `memory.max`) less a quarter of it (less 256 MiB in a small one), or,
-    with no limit, half of the machine's memory for this process alone. Less than 0 is
-    no budget.
+    connections, in bytes. 0, the default, works it out as the server takes its first
+    connection, from what the application holds by then: the container's memory limit
+    (a cgroup's `memory.max`) less a quarter of what the application leaves of it (less
+    256 MiB where that is little), or, with no limit, the machine's memory less half of
+    what this process leaves of it. Less than 0 is no budget.
 
     Every other limit here is one connection's. This one is for their sum: twenty
     thousand connections each within its limits hold more than most machines have, and
     the kernel's own buffers for their sockets are charged to the same container. While
     what is held stays under the budget nothing changes. Past it, each worker closes the
     connections holding the most, heaviest first (its share of what is held over seven
-    eighths of the budget), and again when more is held than that left; a connection
+    eighths of the budget; of an automatic budget, over the budget less an eighth of what
+    it leaves the connections), and again when more is held than that left; a connection
     holding less than 16 KiB is never one of them, so ordinary requests go on being
     answered (`mojo_http/http/budget.mojo` has the rules, docs/DEPLOYING.md the account). What is compared is the kernel's own count
     (`mojo_http/platform/memory.mojo`), so a budget given in bytes is for everything in
-    the container: other processes, and this one's memory that is nobody's buffer."""
+    the container: other processes, and this one's memory that is nobody's buffer. So is
+    the automatic one for what an application comes to hold after the first connection:
+    one that grows far past what it started with is given a budget in bytes."""
 
     @staticmethod
     def default() -> Self:

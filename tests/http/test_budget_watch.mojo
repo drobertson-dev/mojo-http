@@ -223,5 +223,37 @@ def test_the_hold_only_applies_to_the_same_episode() raises:
     assert_true(w.walk(3150 * _MIB, 20_000_000))
 
 
+def test_a_budget_with_a_base_counts_from_the_connections_share_of_it() raises:
+    # 4 GiB, the application holding 3.2 GiB before the first connection: an automatic
+    # budget of 3840 MiB, 640 of it the connections'. A shed gives an eighth of that
+    # share back, not an eighth of the budget, which the connections do not hold.
+    var w = BudgetWatch(3840 * _MIB, _LIMIT, 8, 3200 * _MIB)
+    assert_equal(w.target(), 3760 * _MIB)
+    assert_equal(w.need(3848 * _MIB), 11 * _MIB)
+    assert_equal(BudgetWatch(3840 * _MIB, _LIMIT, 8).need(3848 * _MIB), 61 * _MIB)
+    # A look is close to the budget when the count is near the target, not whenever
+    # the application is in memory.
+    assert_equal(w.period(3300 * _MIB, 0), WATCH_MS)
+    assert_equal(w.period(3760 * _MIB, 0), WATCH_MS)
+    assert_equal(w.period(3761 * _MIB, 0), WATCH_NEAR_MS)
+    # Past it by the cheap count: half of the connections' share truly held, every 10.
+    assert_equal(w.period(3900 * _MIB, 3300 * _MIB), WATCH_MS)
+    assert_equal(w.period(3900 * _MIB, 3520 * _MIB), WATCH_MS)
+    assert_equal(w.period(3900 * _MIB, 3521 * _MIB), WATCH_NEAR_MS)
+    # The budget itself, the ceiling and the slack are the budget's, base or none.
+    assert_false(w.walk(3840 * _MIB, 0))
+    assert_true(w.walk(3840 * _MIB + 1, 0))
+    assert_equal(w.ceiling, 3904 * _MIB)
+    assert_equal(w.slack(), 30 * _MIB)
+    # With no base, and with one that is no figure: seven eighths of the budget.
+    assert_equal(BudgetWatch(_BUDGET).target(), 2688 * _MIB)
+    assert_equal(BudgetWatch(_BUDGET, _LIMIT, 1, -5).target(), 2688 * _MIB)
+    # A base is never more than the budget: nothing is the connections' then, and any
+    # excess is asked of them whole.
+    var full = BudgetWatch(100 * _MIB, 128 * _MIB, 1, 500 * _MIB)
+    assert_equal(full.target(), 100 * _MIB)
+    assert_equal(full.need(110 * _MIB), 10 * _MIB)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
