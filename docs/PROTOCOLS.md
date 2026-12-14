@@ -773,8 +773,9 @@ nothing different: messages arrive decoded and are coded as they're sent.
     failed while a message was held to 4096 fragments; its size and its
     timeout bound it now.)
   - In the 117 cases where the server fails the connection (1002, 1007),
-    Autobahn marks the close FAILED BY CLIENT. The server then waits for
-    the client to close TCP, and Autobahn would rather it closed first.
+    it ends its side of the TCP connection as soon as its close frame is
+    out, and drops what still arrives until the client closes. Autobahn
+    judges every close OK.
 - `pixi run proto-fuzz`'s `inflate-message` and `message-roundtrip`
   targets, under ASAN.
 - `tests/http/test_websocket.mojo` (with the offer parser and a compressed

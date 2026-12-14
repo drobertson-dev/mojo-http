@@ -35,6 +35,14 @@
   4,096 connections (167 to 125 MiB); connections of ten messages each at
   the same rate with 41% and 30% less (108 to 64 MiB at 512, 202 to 140 at
   4,096).
+- **WebSockets: the server closes a connection it has failed.** After a
+  protocol error (a reserved bit, an oversized control frame, text that
+  isn't UTF-8, a message past its limit) the server sent its close frame
+  and then waited, up to two seconds, for the client to close the TCP
+  connection. It now ends its own side as soon as the close frame is out
+  (RFC 6455 7.1.1: the server closes first) and drops what still arrives
+  until the client closes. The Autobahn testsuite judged those closes
+  "failed by client" in 117 cases; it judges every one OK.
 - **HTTP/2: a connection remembers the coded headers of responses that
   alternate.** It kept one coded header block, the last response's, and
   used it again when the next response's fields were the same. Responses

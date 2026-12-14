@@ -156,7 +156,7 @@ from .parser import (
 )
 from .response import DateCache, reason_phrase
 from .settings import load_settings
-from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
+from .websocket import WS_LINGER, WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 from .handles import (
     Context,
@@ -2086,6 +2086,12 @@ def _begin_linger(c: ConnPtr):
     if c[].peer_eof or not maybe_unread:
         c[].state = S_CLOSE
         return
+    _linger(c)
+
+
+def _linger(c: ConnPtr):
+    """S_LINGER from here: our side ends, and input is dropped until the
+    peer closes, a second passes or a megabyte has come."""
     _req_end(Int(c))  # its views are in the buffer the lingering reuses
     c[].inbuf.clear()
     c[].linger_left = LINGER_BYTES
@@ -2447,9 +2453,13 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
         elif st == S_LINGER:
             r = _in_linger(c)
         elif st == S_WS_CLOSE:
-            if ws_closing_step(c) == IO_PENDING:
+            var step = ws_closing_step(c)
+            if step == IO_PENDING:
                 return IO_PENDING
-            c[].state = S_CLOSE
+            if step == WS_LINGER and not c[].peer_eof:
+                _linger(c)  # (the request ends here, and its WebSocket state with it)
+            else:
+                c[].state = S_CLOSE
         elif st == S_H2:
             return h2_step(ca, False)  # the preface just arrived
         else:
