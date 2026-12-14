@@ -403,7 +403,11 @@ def test_chunked_errors() raises:
     assert_equal(decode("\r\nhello\r\n", 100), "ERR400")  # missing size
     assert_equal(decode("5\nhello\r\n0\r\n\r\n", 100), "ERR400")  # bare LF
     assert_equal(decode("z\r\n", 100), "ERR400")
-    assert_equal(decode("ffffffffffffffff\r\n", 100), "ERR413")
+    assert_equal(decode("ffffffffffffffff\r\n", 100), "ERR400")  # more digits than a size has
+    assert_equal(decode("0000000000000001\r\n", 100), "ERR400")
+    assert_equal(decode("fffffffffffffff\r\n", 100), "ERR413")  # a size, past the body's limit
+    assert_equal(decode("100001\r\n", 100), "ERR413")  # one byte past the megabyte `decode` allows
+    assert_equal(decode("100000\r\n", 100), "INCOMPLETE")
     assert_equal(decode("5\r\nhel", 100), "INCOMPLETE")
 
 

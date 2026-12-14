@@ -1017,7 +1017,10 @@ struct ChunkedDecoder(Movable):
                 if v >= 0:
                     self.size_line += 1
                     if self.size_line > _MAX_SIZE_DIGITS:
-                        return -413
+                        # Sixteen hex digits name no chunk anyone sends (an
+                        # exabyte and up): the line is malformed. A size that
+                        # fits and passes the body's limit is the 413, below.
+                        return -400
                     self.remaining = self.remaining * 16 + v
                     i += 1
                 elif self.size_line == 0:
