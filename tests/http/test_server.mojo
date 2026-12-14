@@ -98,6 +98,8 @@ def handler(req: Request, res: Response):
         res.text(req.method())
     elif path == "/host":
         res.text(req.host())
+    elif path == "/host-field":
+        res.text(req.header("host"))
     elif path == "/big":
         var i = 0
         while i < 10_000:
@@ -718,7 +720,8 @@ def test_empty_lines_before_a_request_line_are_skipped() raises:
     var server = start_server()
     var p = server.port()
     var one = run_exchange(p, "\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-    var three = run_exchange(p, "\r\n\r\n\r\nGET /method HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    # One line, not a run of them: a second is no request, as it never was.
+    var two = run_exchange(p, "\r\n\r\nGET /method HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     # After a body, between two requests of one connection, in one write.
     var between = run_exchange(
         p,
@@ -726,16 +729,19 @@ def test_empty_lines_before_a_request_line_are_skipped() raises:
     )
     var bare_lf = run_exchange(p, "\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
     var bare_cr = run_exchange(p, "\r\rGET / HTTP/1.1\r\nHost: t\r\n\r\n")
-    var only = run_exchange(p, "\r\n\r\n", 300)  # no request: nothing to answer
+    var then_lf = run_exchange(p, "\r\n\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    # The cleartext HTTP/2 preface is the connection's first bytes or it is not one.
+    var preface = run_exchange(p, "\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     server.stop()
     _ = server.join()
     assert_equal(body_of(one), "Hello")
-    assert_equal(body_of(three), "GET")
+    assert_true(two.startswith("HTTP/1.1 400 "), two)
     assert_true(between.find("\r\n\r\nhiHTTP/1.1 200 OK") != -1, between)
     assert_true(between.endswith("Hello"), between)
     assert_true(bare_lf.startswith("HTTP/1.1 400 "), bare_lf)
     assert_true(bare_cr.startswith("HTTP/1.1 400 "), bare_cr)
-    assert_equal(only, "")
+    assert_true(then_lf.startswith("HTTP/1.1 400 "), then_lf)
+    assert_true(preface.startswith("HTTP/1.1 "), preface)  # an HTTP/1.1 refusal, not HTTP/2 frames
 
 
 def test_the_host_of_a_request() raises:
@@ -744,6 +750,16 @@ def test_the_host_of_a_request() raises:
     var plain = run_exchange(p, "GET /host HTTP/1.1\r\nHost: c.example:81\r\nConnection: close\r\n\r\n")
     # An absolute-form target carries the host, and the Host field gives way to it.
     var absolute = run_exchange(p, "GET http://a.example:8080/host HTTP/1.1\r\nHost: b.example\r\nConnection: close\r\n\r\n")
+    # The Host field beside such a target is ignored for it, whatever it holds: the field
+    # itself reads as the target's authority, so nothing is told a host that went unjudged.
+    var field = run_exchange(p, "GET http://a.example:8080/host-field HTTP/1.1\r\nHost: b.example\r\nConnection: close\r\n\r\n")
+    var field_empty = run_exchange(p, "GET http://a.example/host-field HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n")
+    var field_plain = run_exchange(p, "GET /host-field HTTP/1.1\r\nHost: c.example\r\nConnection: close\r\n\r\n")
+    # The target's authority is a host and a port, as a Host field is.
+    var two_ports = run_exchange(p, "GET http://a.example:80:b.example/host HTTP/1.1\r\nHost: \r\n\r\n")
+    var no_name = run_exchange(p, "GET http://:80/host HTTP/1.1\r\nHost: \r\n\r\n")
+    var bad_literal = run_exchange(p, "GET http://[zz]/host HTTP/1.1\r\nHost: \r\n\r\n")
+    var literal = run_exchange(p, "GET http://[::1]:8080/host HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n")
     var empty_beside = run_exchange(p, "GET https://a.example/host?x=1 HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n")
     var no_path = run_exchange(p, "GET http://a.example HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")
     # Elsewhere an empty Host names nothing, and one that isn't a host is refused wherever it is.
@@ -754,6 +770,13 @@ def test_the_host_of_a_request() raises:
     _ = server.join()
     assert_equal(body_of(plain), "c.example:81")
     assert_equal(body_of(absolute), "a.example:8080")
+    assert_equal(body_of(field), "a.example:8080")
+    assert_equal(body_of(field_empty), "a.example")
+    assert_equal(body_of(field_plain), "c.example")
+    assert_true(two_ports.startswith("HTTP/1.1 400 "), two_ports)
+    assert_true(no_name.startswith("HTTP/1.1 400 "), no_name)
+    assert_true(bad_literal.startswith("HTTP/1.1 400 "), bad_literal)
+    assert_equal(body_of(literal), "[::1]:8080")
     assert_equal(body_of(empty_beside), "a.example")
     assert_equal(body_of(no_path), "Hello")
     assert_true(empty_alone.startswith("HTTP/1.1 400 "), empty_alone)

@@ -756,6 +756,25 @@ def test_head_of_streamed_response() raises:
     assert_true(resp.endswith("index"), resp)
 
 
+def name_only(req: Request, res: Response):
+    res.text(String("name ", req.param("name")))
+
+
+def test_options_star_asks_no_route() raises:
+    # "*" is no path: a pattern one segment long is not matched against it.
+    var r = Router()
+    r.get("/:name", name_only)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var star = run_exchange(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var named = run_exchange(p, "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_true(star.startswith("HTTP/1.1 204 "), star)
+    assert_true(star.find("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n") != -1, star)
+    assert_equal(body_of(named), "name x")
+
+
 def test_router() raises:
     var server = start_app()
     var p = server.port()
@@ -775,6 +794,7 @@ def test_router() raises:
     var trace = run_exchange(p, "TRACE /users/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     var star = run_exchange(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     var options = run_exchange(p, "OPTIONS /users/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var connect_star = run_exchange(p, "CONNECT * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
     assert_true(unknown.startswith("HTTP/1.1 501 "), unknown)
@@ -784,6 +804,7 @@ def test_router() raises:
     assert_true(star.startswith("HTTP/1.1 204 "), star)
     assert_true(star.find("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n") != -1, star)
     assert_true(options.startswith("HTTP/1.1 405 "), options)
+    assert_true(connect_star.find(" 204 ") == -1 and connect_star.find(" 200 ") == -1, connect_star)  # never a 2xx to CONNECT
     assert_equal(body_of(user), "user 42")
     assert_equal(body_of(post), "user 42 post 7")
     assert_equal(body_of(rest), "rest=a/b/c.txt")

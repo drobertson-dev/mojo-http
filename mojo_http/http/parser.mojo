@@ -252,8 +252,8 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     var a = skip
     while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
         a += 1
-    if a == skip or not _uri_bytes(p + skip, a - skip, _HOST):
-        return False
+    if a == skip or not host_valid(p + skip, a - skip):
+        return False  # (a host and perhaps a port, as a Host field: `Request.host` hands it on)
     return path_query_valid(p + a, n - a)
 
 
@@ -848,12 +848,27 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
         # fields are none of these.
         if word_is(p + n0, name_len, "host"):
             host_count += 1
-            if not host_valid(p + v_off, v_len):
-                # An absolute-form target carries the authority, and the Host
-                # field gives way to it (RFC 9112 3.2.2): beside one it may be
-                # empty. Anything else that isn't a host is refused there too.
-                if v_len != 0 or path_start(p + h[].target_off, h[].target_len, p + h[].method_off, h[].method_len) <= 0:
+            var t = p + h[].target_off
+            var after = 0
+            if _byte(t, 0) != byte["/"]():  # (nearly never: one byte's test for the rest)
+                after = path_start(t, h[].target_len, p + h[].method_off, h[].method_len)
+            if after > 0:
+                # An absolute-form target carries the authority, and a server
+                # ignores the Host field it came with for it (RFC 9112
+                # 3.2.2): the field reads as the target's authority from
+                # here on, whichever host it named (none, often: it may be
+                # empty here). So what reads the field, a handler or an
+                # application behind the ASGI bridge, is told the host that
+                # `TrustedHost` and the rest judged, never another. A value
+                # that is no host at all is still an invalid field (3.2).
+                if v_len != 0 and not host_valid(p + v_off, v_len):
                     return -400
+                var scheme = 7 if _byte(t, 4) == byte[":"]() else 8
+                var last = len(h[].headers)
+                h[].headers[last - 2] = h[].target_off + scheme
+                h[].headers[last - 1] = after - scheme
+            elif not host_valid(p + v_off, v_len):
+                return -400
         elif word_is(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
             if v < 0 or (cl_seen and v != h[].content_length):
@@ -963,6 +978,11 @@ comptime _X_QPAIR = 18
 """In a quoted string, after a backslash."""
 comptime _X_AFTER = 19
 """After a quoted string's closing quote."""
+comptime _X_LOOSE = 20
+"""A response's extension (`unfold`: the client's and the proxy's decoder):
+dropped up to the line's end whatever it holds but a control character. A
+request's is held to the grammar because another server may read the same
+bytes; a response is read by this code alone, and servers are not all strict."""
 
 
 @always_inline
@@ -1076,7 +1096,10 @@ struct ChunkedDecoder(Movable):
                 elif self.size_line == 0:
                     return -400
                 elif c == byte[";"]() or c == SP or c == HTAB:
-                    self.state = _X_NAME0 if c == byte[";"]() else _X_BWS
+                    if self.unfold:
+                        self.state = _X_LOOSE
+                    else:
+                        self.state = _X_NAME0 if c == byte[";"]() else _X_BWS
                     self.size_line = _MAX_SIZE_DIGITS
                     i += 1
                 elif c == CR:
@@ -1089,8 +1112,11 @@ struct ChunkedDecoder(Movable):
                 # it may not go on for ever.
                 var x = self.state
                 var ws = c == SP or c == HTAB
-                if c == CR and (x == _X_NAME or x == _X_VAL or x == _X_AFTER):
+                if c == CR and (x == _X_NAME or x == _X_VAL or x == _X_AFTER or x == _X_LOOSE):
                     self.state = _CH_SIZE_LF  # after a name, a value or a quoted string
+                elif x == _X_LOOSE:
+                    if (c < SP and c != HTAB) or c == UInt8(127):
+                        return -400
                 elif x == _X_BWS:
                     if c == byte[";"]():
                         self.state = _X_NAME0

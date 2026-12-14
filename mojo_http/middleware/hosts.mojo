@@ -15,6 +15,14 @@ TrustedHostMiddleware does.
 from mojo_http.http import Middleware, Request, Response
 
 
+def _path_and_query(req: Request) -> String:
+    """The target as origin-form has it: an absolute-form target without
+    its scheme and authority, which the redirect names itself."""
+    var query = req.query()
+    if query.byte_length() == 0:
+        return String(req.path())  # ("/" where the target stops at its authority)
+    return String(req.path(), "?", query)
+
 struct TrustedHost(Copyable, Middleware):
     """See the module docs."""
 
@@ -41,7 +49,7 @@ struct TrustedHost(Copyable, Middleware):
                 www = True
         if www and self._www:
             res.status(307)
-            res.header("Location", String("https://" if req.is_secure() else "http://", "www.", field, req.target()))
+            res.header("Location", String("https://" if req.is_secure() else "http://", "www.", field, _path_and_query(req)))
         else:
             res.status(400)
             res.header("Content-Type", "text/plain; charset=utf-8")

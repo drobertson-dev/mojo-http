@@ -59,9 +59,10 @@ comptime _METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
 
 
 def _not_found(req: Request, res: Response):
-    if req.target() == "*":
-        # `OPTIONS *` asks about the server, not about a resource (the
-        # parser lets "*" through for OPTIONS alone).
+    if req.target() == "*" and req.method() == "OPTIONS":
+        # `OPTIONS *` asks about the server, not about a resource. (CONNECT
+        # may name "*" too, as an authority: that is no question, and a 2xx
+        # to a CONNECT would say a tunnel is open.)
         res.status(204)
         res.header("Allow", _METHODS)
         return
@@ -404,6 +405,11 @@ struct Router(App):
         var method = req.method()
         var mp = Int(method.unsafe_ptr())
         var mn = method.byte_length()
+        if n == 1 and _byte(p, 0) == byte["*"]():
+            # `OPTIONS *` names no path: a pattern such as "/:name" is not
+            # asked about it. The fallback answers.
+            self.last_match = -1
+            return self._tb()[].fallback
         var slot = 3 * mn + n
         if mn > 0:
             slot += Int(_byte(mp, 0))

@@ -2014,7 +2014,16 @@ def _start_next_request(c: ConnPtr):
     c[].inbuf.consume(c[].req_end)
     c[].inbuf.compact()
     reset_request(c)
-    c[].request_started = c[].inbuf.readable() > 0
+    # (An empty line a client sent after its body is not the next request's
+    # start: on its own it waits out the idle timeout as an empty buffer
+    # does, and the connection then closes without a 408 for the client to
+    # take as its next request's answer. `_in_head` skips it.)
+    var left = c[].inbuf.readable()
+    if left == 2:
+        var first = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=c[].inbuf.read_ptr())
+        if first[] == UInt8(13) and first[unsafe_offset=1] == UInt8(10):
+            left = 0
+    c[].request_started = left > 0
     c[].head_since = _now_ns(c)
     _set_read_deadline(c)
     c[].state = S_HEAD
@@ -2202,20 +2211,6 @@ comptime _CRLF_CRLF = UInt32(0x0A0D0A0D)
 def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
     var p = c[].inbuf.read_ptr()
     var avail = c[].inbuf.readable()
-    if c[].scan == 0 and avail > 0:
-        var first = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-        if first[] == UInt8(13):
-            # Empty lines before a request line are skipped (RFC 9112 2.2):
-            # some clients send one after a body. CR LF only, and the head
-            # still starts the buffer, for what points into it.
-            var skip = 0
-            while skip + 1 < avail and first[unsafe_offset=skip] == UInt8(13) and first[unsafe_offset=skip + 1] == UInt8(10):
-                skip += 2
-            if skip > 0:
-                c[].inbuf.consume(skip)
-                c[].inbuf.compact()
-                p = c[].inbuf.read_ptr()
-                avail = c[].inbuf.readable()
     var undecided = False
     if c[].h2_probe:
         var proto = _h2_probe(c)
@@ -2225,6 +2220,18 @@ def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
             return _RUN_ON
         undecided = proto == 0
         c[].h2_probe = undecided
+    if c[].scan == 0 and avail >= 3 and not undecided:
+        var first = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+        if first[] == UInt8(13) and first[unsafe_offset=1] == UInt8(10) and first[unsafe_offset=2] != UInt8(13):
+            # One empty line before a request line is skipped (RFC 9112 2.2:
+            # some clients send one after a body), CR LF only, and once the
+            # line it precedes has begun to arrive. Until then it is the
+            # head's first two bytes, with the head's limits and timeout; a
+            # second empty line is no request, as before.
+            c[].inbuf.consume(2)
+            c[].inbuf.compact()  # the head starts the buffer, for what points into it
+            p = c[].inbuf.read_ptr()
+            avail = c[].inbuf.readable()
     var end = -1
     if not undecided:
         if c[].scan == 0 and avail >= 16 and avail <= cfg.max_head and load4(p + avail - 4) == _CRLF_CRLF:

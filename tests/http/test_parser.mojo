@@ -414,6 +414,28 @@ def test_chunk_extensions() raises:
         assert_equal(decode(String("5", ext, "\r\nhello\r\n0\r\n\r\n"), 1), "ERR400", ext)
 
 
+def decode_response(s: String) -> String:
+    """As `decode`, with the decoder a client or the proxy reads a response with."""
+    var buf = List[UInt8](capacity=s.byte_length())
+    for b in s.as_bytes():
+        buf.append(b)
+    var d = ChunkedDecoder(unfold=True)
+    var r = d.feed(Int(buf.unsafe_ptr()), 0, 0, len(buf), 1 << 20)
+    if r < 0:
+        return String("ERR", -r)
+    if not d.done():
+        return "INCOMPLETE"
+    return String(unsafe_from_utf8=Span(unsafe_ptr=buf.unsafe_ptr(), length=d.body_len))
+
+
+def test_a_responses_chunk_extensions_are_dropped_whatever_they_hold() raises:
+    # A server's reply is read by this code alone: what a request is refused for is let pass.
+    for ext in [";", " ", ";bad[=x", ";a b", ';a="q', " a", ";a=b ", ";a=b;c"]:
+        assert_equal(decode_response(String("5", ext, "\r\nhello\r\n0\r\n\r\n")), "hello", ext)
+    assert_equal(decode_response("5;a\x01\r\nhello\r\n0\r\n\r\n"), "ERR400")
+    assert_equal(decode_response(String("5;") + "e" * 8193 + "\r\nhello\r\n0\r\n\r\n"), "ERR400")
+
+
 def test_chunked_errors() raises:
     assert_equal(decode("5\r\nhelloX\r\n0\r\n\r\n", 100), "ERR400")  # missing CRLF after data
     assert_equal(decode("\r\nhello\r\n", 100), "ERR400")  # missing size
