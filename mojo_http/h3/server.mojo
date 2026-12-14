@@ -78,6 +78,7 @@ from mojo_http.http.server import (
     _res,
     _resolve_endpoint,
     _stream_result,
+    conn_buffers,
 )
 from mojo_http.http.shared import shared_bytes
 from mojo_http.platform.fs import pread
@@ -1327,6 +1328,70 @@ def _goaway(h: H3Ptr, q: QuicPtr):
     put_goaway(b, h[].goaway_id)
     q[].stream_write(c, b.read_ptr(), b.readable())
     _ = b^
+
+
+def h3_active(env_addr: Int) -> Bool:
+    """Whether this worker has an HTTP/3 connection: they are QUIC's, and not among the
+    connections the worker itself counts."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    if env[].server == 0:
+        return False
+    return len(Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].conns) > 0
+
+
+def h3_shed(env_addr: Int, need: Int, floor: Int, mut worth: Int, mut left: Int) -> Int:
+    """Close this worker's HTTP/3 connections that hold the most, heaviest first,
+    until those closed held `need` bytes between them or none is left at `floor` or
+    above: the memory budget's shed (`_memory_watch` in http/lifecycle.mojo), for the
+    connections that are QUIC's and not in the worker's list. A connection's weight is
+    what its streams hold in QUIC (responses not yet acknowledged, input not yet read)
+    and what its requests hold here (a field block being collected, a body being
+    received, a response not yet handed over). Each is closed with H3_EXCESSIVE_LOAD
+    and freed at once. How many went; `worth` gains the number at or above the floor,
+    and `left` what those not closed hold between them (with a `need` of 0, what all
+    of them hold, and no list is made: the watcher's own sum)."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    if env[].server == 0:
+        return 0
+    # What requests of connections already gone still hold is let go of once their
+    # handlers have returned: here too, since after a shed there may be no HTTP/3
+    # connection left to take a turn and do it.
+    _collect_orphans(env)
+    var server = Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)
+    var heavy = List[Int]()
+    var total = 0
+    for i in range(len(server[].conns)):
+        var q = QuicPtr(unsafe_from_address=server[].conns[i])
+        var held = q[].held()
+        if q[].app_state != 0:
+            var h = H3Ptr(unsafe_from_address=q[].app_state)
+            for k in range(len(h[].streams)):
+                var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
+                held += hs[].block.readable()
+                if hs[].ctx != 0:
+                    held += conn_buffers(_conn(hs[].ctx))
+        if held >= floor:
+            worth += 1
+            total += held
+            if need > 0:
+                heavy.append((held << 24) | i)
+    var going = List[Int]()
+    var freed = 0
+    if need > 0:
+        sort(heavy)
+        var k = len(heavy) - 1
+        while k >= 0 and freed < need:
+            going.append(heavy[k] & 0xFFFFFF)
+            freed += heavy[k] >> 24
+            k -= 1
+    left += total - freed
+    # From the highest index down: closing one moves those after it.
+    sort(going)
+    var j = len(going) - 1
+    while j >= 0:
+        server[].shed(going[j], H3_EXCESSIVE_LOAD)
+        j -= 1
+    return len(going)
 
 
 def h3_drain(env: Int):

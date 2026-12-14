@@ -29,6 +29,15 @@ def test_lines_set_their_fields_and_only_those() raises:
     assert_true(c.h2)
     assert_true(c.h1)
     assert_false(parse_settings("h1 = false\n").h1)  # a listener for HTTP/2 alone
+    # The memory budget: worked out (0) unless given, in bytes; -1 is none, and the one
+    # negative figure a settings file may hold.
+    assert_equal(c.memory_budget, 0)
+    assert_equal(parse_settings("memory_budget = 3_221_225_472\n").memory_budget, 3221225472)
+    assert_equal(parse_settings("memory_budget = -1\n").memory_budget, -1)
+    with assert_raises():
+        _ = parse_settings("memory_budget = -2\n")
+    with assert_raises():
+        _ = parse_settings("max_body = -1\n")
 
 
 def test_what_long_lived_connections_and_uploads_need_is_in_the_file() raises:

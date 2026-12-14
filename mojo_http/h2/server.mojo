@@ -96,6 +96,7 @@ from mojo_http.http.server import (
     _resolve_endpoint,
     _stream_result,
     alt_svc_due,
+    conn_buffers,
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws_unaccepted
@@ -523,6 +524,20 @@ struct H2(Movable):
 
 
 comptime H2Ptr = Pointer[H2, MutUntrackedOrigin]
+
+
+def h2_held(addr: Int) -> Int:
+    """The bytes an HTTP/2 connection's streams hold (their requests, and responses not
+    yet sent: waiting for the client's window, mostly), with a kilobyte a stream for
+    its records. For choosing which connections to shed when memory runs short."""
+    var h = H2Ptr(unsafe_from_address=addr)
+    var n = 0
+    for i in range(h[].fresh):
+        if h[].slots[i].state != _FREE and h[].slots[i].ctx != 0:
+            n += conn_buffers(_conn(h[].slots[i].ctx)) + 1024
+    for k in range(0, len(h[].flushing), 2):
+        n += conn_buffers(_conn(h[].flushing[k])) + 1024
+    return n
 comptime TablesPtr = Pointer[HpackTables, MutUntrackedOrigin]
 
 

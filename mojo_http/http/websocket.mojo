@@ -808,6 +808,15 @@ def _ws(c: ConnPtr) -> _WsPtr:
     return _WsPtr(unsafe_from_address=c[].ws)
 
 
+def ws_held(c: ConnPtr) -> Int:
+    """The bytes a connection's WebSocket holds: the message being joined, above all.
+    For choosing which connections to shed when memory runs short."""
+    if c[].ws == 0:
+        return 0
+    var w = _WsPtr(unsafe_from_address=c[].ws)
+    return w[].msg.readable() + w[].ctl.readable() + w[].reason.readable() + w[].zin.readable() + w[].window.readable()
+
+
 def ws_free(c: ConnPtr):
     """The request is over: drop its WebSocket state."""
     if c[].ws == 0:

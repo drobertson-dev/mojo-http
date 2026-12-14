@@ -40,6 +40,10 @@ comptime F_GETFL = c_int(3)
 comptime F_SETFL = c_int(4)
 comptime O_NONBLOCK = c_int(platform_map["O_NONBLOCK", linux=0o4000, macos=4]())
 comptime SHUT_WR = c_int(1)
+comptime SHUT_RDWR = c_int(2)
+comptime SO_LINGER = c_int(platform_map["SO_LINGER", linux=13, macos=0x0080]())
+comptime _SIOCOUTQ = platform_map["SIOCOUTQ", linux=0x5411, macos=0x40047473]()
+comptime _FIONREAD = platform_map["FIONREAD", linux=0x541B, macos=0x4004667F]()
 
 
 @always_inline
@@ -551,6 +555,33 @@ def sys_send_now(fd: c_int, buf: Int, len: Int) -> Int:
 @always_inline
 def sys_shutdown(fd: c_int, how: c_int) -> c_int:
     return external_call["shutdown", c_int](fd, how)
+
+
+def sys_abort(fd: c_int):
+    """Give a connection up at once: nothing more is sent or read, what the kernel holds
+    for it either way is dropped, and its close, when the descriptor's last user lets go,
+    is a reset and not a wait for the peer to take what was queued. For a connection shed
+    under memory pressure, whose buffers are the point."""
+    var linger = Array[c_int, 2](uninitialized=True)
+    linger[0] = c_int(1)  # l_onoff
+    linger[1] = c_int(0)  # l_linger: none
+    _ = external_call["setsockopt", c_int](fd, SOL_SOCKET, SO_LINGER, linger.unsafe_ptr(), socklen_t(8))
+    _ = sys_shutdown(fd, SHUT_RDWR)
+
+
+def sys_queued(fd: c_int) -> Int:
+    """Bytes the kernel holds for a TCP socket: sent and not yet acknowledged or not yet
+    sent, and received and not yet read. The payload, not the buffers' whole footprint."""
+    var total = 0
+    var n = c_int(0)
+    if not CompilationTarget.is_linux():
+        return 0  # (`ioctl` is variadic: called as written here it is right on Linux)
+    if external_call["ioctl", c_int](fd, UInt(_SIOCOUTQ), Pointer(to=n)) == 0:
+        total += Int(n)
+    n = c_int(0)
+    if external_call["ioctl", c_int](fd, UInt(_FIONREAD), Pointer(to=n)) == 0:
+        total += Int(n)
+    return total
 
 
 def set_nonblocking(fd: c_int) -> Bool:

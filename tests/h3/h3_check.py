@@ -948,6 +948,63 @@ async def main(port):
     print("== all passed")
 
 
+class Mute(Client):
+    """A client that can stop listening: what the server sends it is dropped unread, so
+    nothing is acknowledged and the server goes on holding what it sent."""
+
+    mute = False
+
+    def datagram_received(self, data, addr):
+        if not self.mute:
+            super().datagram_received(data, addr)
+
+
+async def budget_lane(port):
+    """The memory budget (`ServerConfig.memory_budget`) over HTTP/3: 24 connections ask
+    for eight 300 KB responses each and stop listening, which is 57 MiB the server holds
+    for them against a budget with room for 20. The connections holding the most are
+    closed (H3_EXCESSIVE_LOAD) and freed; an ordinary request on a connection of its own
+    is answered all the while."""
+
+    def cfg():
+        c = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        c.verify_mode = ssl.CERT_NONE
+        return c
+
+    async with connect("127.0.0.1", port, configuration=cfg(), create_protocol=Client) as w:
+        r = await w.request(b"GET", b"/shed")
+        if r["body"] == b"-1":
+            print("ok   budget: nothing to measure memory with here, so no budget is kept")
+            print("== all passed")
+            return
+        check(r["body"] == b"0", f"budget: nothing shed before the load: {r['body']}")
+    async with contextlib.AsyncExitStack() as stack:
+        hoarders = []
+        for _ in range(24):
+            hoarders.append(await stack.enter_async_context(connect("127.0.0.1", port, configuration=cfg(), create_protocol=Mute)))
+        for c in hoarders:
+            for _ in range(8):
+                sid = c._quic.get_next_available_stream_id()
+                c.http.send_headers(
+                    sid,
+                    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/big")],
+                    end_stream=True,
+                )
+            c.transmit()
+            c.mute = True
+        answered = 0
+        shed = 0
+        for _ in range(15):
+            async with connect("127.0.0.1", port, configuration=cfg(), create_protocol=Client) as w:
+                r = await w.request(b"GET", b"/hello")
+                answered += r["headers"].get(":status") == "200"
+                shed = int((await w.request(b"GET", b"/shed"))["body"])
+            await asyncio.sleep(0.1)
+        check(answered == 15, f"budget: ordinary requests answered throughout ({answered} of 15)")
+        check(1 <= shed <= 24, f"budget: the connections holding the most were closed ({shed} of 24)")
+    print("== all passed")
+
+
 async def nodate_lane(port):
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
@@ -963,5 +1020,7 @@ if __name__ == "__main__":
         asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
     elif sys.argv[2:] == ["nodate"]:
         asyncio.run(asyncio.wait_for(nodate_lane(int(sys.argv[1])), 60))
+    elif sys.argv[2:] == ["budget"]:
+        asyncio.run(asyncio.wait_for(budget_lane(int(sys.argv[1])), 60))
     else:
         asyncio.run(main(int(sys.argv[1])))

@@ -1740,6 +1740,21 @@ def tls_send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: 
     return n
 
 
+def tls_held(state: Int) -> Int:
+    """Readable bytes in the session's own buffers. Count once on the
+    connection, even when many requests share it. pending is a length
+    within the send already accounted for, with no storage of its own."""
+    if state == 0:
+        return 0
+    var t = _tls(state)
+    var n = t[].rx.readable() + t[].hs.readable() + t[].plain.readable() + t[].tx.readable()
+    if t[].q != 0:
+        var q = _q(t)
+        for k in range(len(q[].out)):
+            n += q[].out[k].readable()
+    return n
+
+
 def tls_alpn(state: Int) -> String:
     """The ALPN protocol a session chose ("" if none)."""
     var t = _tls(state)

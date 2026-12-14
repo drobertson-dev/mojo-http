@@ -96,7 +96,7 @@ from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
 from mojo_http.platform.clock import monotonic_ns
 from mojo_http.platform.poller import Poller
 from mojo_http.platform.readiness import READABLE, WRITABLE, HANGUP, ERROR
-from mojo_http.platform.socket import EINTR, PEEK_EOF, PEEK_ERROR, PEEK_NONE, SHUT_WR, Ipv6, errno, sys_close, sys_peek, sys_send_now, sys_shutdown
+from mojo_http.platform.socket import EINTR, PEEK_EOF, PEEK_ERROR, PEEK_NONE, SHUT_WR, Ipv6, errno, sys_abort, sys_close, sys_peek, sys_send_now, sys_shutdown
 from mojo_http.platform.uring import (
     OP_ASYNC_CANCEL,
     OP_POLL_ADD,
@@ -641,6 +641,34 @@ struct IoDriver(Movable):
         except:
             self.ring = -1
             return False
+
+    def held(self, addr: Int) -> Int:
+        """The bytes this driver keeps for a source: input received and not yet read
+        (in the ring's buffers, a whole buffer each, and moved off them), output queued,
+        and the send in flight. For choosing which connections to shed when memory runs
+        short (`abort`)."""
+        var s = src_at(addr)
+        if not s[].open:
+            return 0
+        var n = s[].rx_hold.readable() + s[].tx_pend.readable() + len(s[].rx_q) * _RING_BUFFER
+        if s[].tx_op != 0:
+            n += self.op_bufs[s[].tx_op - 1].readable()
+        return n
+
+    def abort(mut self, addr: Int):
+        """Give a source's connection up at once, before its `close`: the kernel drops
+        what it holds for it, the send in flight comes back failed (and its buffer with
+        it) where it would have waited for a peer that does not read, nothing queued is
+        sent or lingered for, and the close resets the connection. A task waiting on
+        the source is not woken here: whoever aborts cancels it."""
+        var s = src_at(addr)
+        if not s[].open or s[].borrowed:
+            return  # (a descriptor that is someone else's, a shared listener's, is not shut down)
+        sys_abort(Int32(s[].fd))
+        if s[].uring:
+            self.bufs.give(s[].tx_pend)
+            if s[].tx_err == 0:
+                s[].tx_err = ERR_CLOSED
 
     def close(mut self, addr: Int) -> List[WaitToken]:
         """Close the fd and recycle the source. Returns the tokens of tasks

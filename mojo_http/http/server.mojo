@@ -103,6 +103,7 @@ from mojo_http.runtime.executor import (
     current_executor,
     exec_at,
     raw_cancel,
+    raw_cancel_first,
     raw_done,
     raw_join_step,
     raw_release,
@@ -156,7 +157,7 @@ from .parser import (
 )
 from .response import DateCache, reason_phrase
 from .settings import load_settings
-from .websocket import WS_LINGER, WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
+from .websocket import WS_LINGER, WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free, ws_held
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 from .handles import (
     Context,
@@ -323,6 +324,23 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     answer, since what doesn't is not using HTTP/2 (RFC 9113 3.4) and HTTP/1.1 isn't spoken
     here; over TLS `h2` is the one protocol offered. WebSockets are then HTTP/2's (RFC
     8441). HTTP/3 is `h3`'s business either way."""
+    var memory_budget: Int
+    """How much memory the server's container may hold before the server sheds
+    connections, in bytes. 0, the default, works it out: the container's memory limit
+    (a cgroup's `memory.max`) less a quarter of it (less 256 MiB in a small one), or,
+    with no limit, half of the machine's memory for this process alone. Less than 0 is
+    no budget.
+
+    Every other limit here is one connection's. This one is for their sum: twenty
+    thousand connections each within its limits hold more than most machines have, and
+    the kernel's own buffers for their sockets are charged to the same container. While
+    what is held stays under the budget nothing changes. Past it, each worker closes the
+    connections holding the most, heaviest first (its share of what is held over seven
+    eighths of the budget), and again when more is held than that left; a connection
+    holding less than 16 KiB is never one of them, so ordinary requests go on being
+    answered (`mojo_http/http/budget.mojo` has the rules, docs/DEPLOYING.md the account). What is compared is the kernel's own count
+    (`mojo_http/platform/memory.mojo`), so a budget given in bytes is for everything in
+    the container: other processes, and this one's memory that is nobody's buffer."""
 
     @staticmethod
     def default() -> Self:
@@ -351,6 +369,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             8 * 1024 * 1024,
             10_000,
             True,
+            0,
         )
 
     @staticmethod
@@ -362,6 +381,14 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
 # --------------------------------------------------------------------------
 # Per-worker context and per-connection state
 # --------------------------------------------------------------------------
+
+
+def no_h3_shed(env: Int, need: Int, sums: Int) -> Int:
+    return 0
+
+
+def no_tls_held(state: Int) -> Int:
+    return 0
 
 
 struct _Stats(Movable):
@@ -380,11 +407,13 @@ struct _Stats(Movable):
     var s3xx: Atomic[Int]
     var s4xx: Atomic[Int]
     var s5xx: Atomic[Int]
-    var _pad: Array[Int, 6]
+    var shed: Atomic[Int]
+    var _pad: Array[Int, 5]
 
     def __init__(out self):
         comptime assert size_of[Self]() == 128, "_Stats is padded to 128 bytes"
-        self._pad = Array[Int, 6](fill=0)
+        self._pad = Array[Int, 5](fill=0)
+        self.shed = Atomic[Int](0)
         self.accepted = Atomic[Int](0)
         self.closed = Atomic[Int](0)
         self.requests = Atomic[Int](0)
@@ -425,12 +454,14 @@ struct ServerStats(ImplicitlyCopyable, Writable):
     var s4xx: Int
     var s5xx: Int
     """Complete responses by status class."""
+    var shed: Int
+    """Connections closed to keep within the memory budget (`ServerConfig.memory_budget`)."""
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
             "connections=", self.connections, " accepted=", self.accepted, " requests=", self.requests,
             " 2xx=", self.s2xx, " 3xx=", self.s3xx, " 4xx=", self.s4xx, " 5xx=", self.s5xx,
-            " aborted=", self.aborted, " body_bytes=", self.body_bytes,
+            " aborted=", self.aborted, " body_bytes=", self.body_bytes, " shed=", self.shed,
         )
 
 
@@ -531,6 +562,16 @@ struct ServerCtx(Movable):
     """Response fields written out in the program that this worker has checked
     and may send (`Response.header`): where each one's name is, where its value
     is, and their lengths."""
+    var budget: Int
+    """This worker's hold on the memory budget (`_Budget` in lifecycle.mojo), or 0."""
+    var h3_shed: def(Int, Int, Int) thin -> Int
+    """The memory budget's shed among this worker's HTTP/3 connections (the endpoint,
+    what is asked, and where two Ints are kept: how many were found at the floor and
+    what those not closed hold). Set when the endpoint starts, which only `start_tls`
+    does: a plain server links none of QUIC, nor of the TLS under it."""
+    var tls_held: def(Int) thin -> Int
+    """What a connection's TLS session holds in its buffers, for the same budget.
+    `start_tls` sets a real one; a plain server's connections have no session."""
 
     def __init__(
         out self, app: Int, resolve: Resolver, config: ServerConfig, executor: Int, tx: TransportOps, tx_config: Int, args: Int
@@ -579,6 +620,9 @@ struct ServerCtx(Movable):
         self.background = List[RawTask]()
         self.background_cancelled = False
         self.fields_checked = Array[Int, 3 * FIELD_SLOTS](fill=0)
+        self.budget = 0
+        self.h3_shed = no_h3_shed
+        self.tls_held = no_tls_held
 
 
 comptime CtxPtr = Pointer[ServerCtx, MutUntrackedOrigin]
@@ -1494,6 +1538,22 @@ def _client_left(c: ConnPtr) -> Bool:
     return True
 
 
+def conn_buffers(c: ConnPtr) -> Int:
+    """The bytes a connection (or an HTTP/2 stream's context) holds in its own buffers:
+    what is in them, not their capacity. A buffer from the worker's pool can be several
+    sizes larger than what was asked for, and a small request that drew a large one is
+    no heavier for it: the buffer goes back to the pool when the request is done."""
+    var n = (
+        c[].inbuf.readable() + c[].out.readable() + c[].resp_headers.readable() + c[].resp_body.readable()
+        + c[].resp_trailers.readable() + c[].stream_out.readable()
+    )
+    if c[].body_buf != 0:
+        n += _buf(c[].body_buf)[].readable()
+    # A WebSocket's message, on whichever context the WebSocket is: the connection's
+    # own over HTTP/1.1, a stream's over HTTP/2 and HTTP/3 (extended CONNECT).
+    return n + ws_held(c)
+
+
 def _collect_begin(c: ConnPtr):
     """`read_body` starts: the rest of the body goes into `body_buf`."""
     if c[].body_buf == 0:
@@ -2120,8 +2180,13 @@ def _on_wait_failure(c: ConnPtr, code: Int):
     """A wait ended by timeout, cancellation or an I/O error."""
     if c[].state == S_STREAM_WAIT or c[].state == S_TASK_WAIT:
         # The producer (or handler) task still uses this connection: never
-        # abandon it. Cancel it and keep waiting for it to return.
-        raw_cancel(c[].stream_task)
+        # abandon it. Cancel it and keep waiting for it to return. (At the front
+        # of the queue, if this connection was told to go at the front of it: it
+        # is being shed, and what it holds is freed when the handler has returned.)
+        if rec_at(exec_at(_ctx(c[].ctx)[].executor)[].current)[].urgent:
+            raw_cancel_first(c[].stream_task)
+        else:
+            raw_cancel(c[].stream_task)
         return
     if code == ERR_TIMED_OUT and c[].state == S_HEAD and c[].request_started:
         _head_error(c, 408)

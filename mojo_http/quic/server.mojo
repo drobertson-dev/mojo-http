@@ -595,6 +595,18 @@ struct QuicServer(Movable):
         self.next_deadline = next
         return next
 
+    def shed(mut self, i: Int, code: Int):
+        """Give connection `i` up at once, for the memory it holds: its close goes out,
+        with `code` as the application's, and it is freed now, not kept to answer what
+        arrives late with the close again (a late packet gets a stateless reset, or
+        nothing). From the worker's own thread, between the loop's turns. Indexes after
+        `i` move down by one."""
+        var c = ConnPtr(unsafe_from_address=self.conns[i])
+        c[].close(code, 0, True)
+        self._flush(c, monotonic_ns())
+        c[].state = STATE_CLOSED
+        self._remove(i)
+
     def drain(mut self):
         """Start a graceful shutdown (`draining`), from the worker's own
         thread; `stop` (cancelling the loop's task) still ends it at once."""

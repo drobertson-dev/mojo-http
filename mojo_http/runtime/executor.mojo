@@ -139,6 +139,10 @@ def _on_task_complete(rec_addr: Int):
 # --------------------------------------------------------------------------
 
 
+def _no_tick(ex: Int):
+    pass
+
+
 struct Executor(Movable):
     var _records: List[Int]
     var _free: Int
@@ -209,6 +213,22 @@ struct Executor(Movable):
     """`wind_down` has run: it isn't run again (a worker's thread does it as
     it ends, the runtime's destructor would otherwise do it once more, on
     another thread)."""
+    var tick_due: Int
+    """When `tick_fn` is next called, by this executor's clock; 0: never. It is called
+    between two batches of tasks, on a turn of the loop that comes at or after that
+    time: so only while the executor has work, with no timer and no wake of its own.
+    For what must be looked at while a worker is busy and need not be while it sleeps
+    (a server's memory budget: nothing of a sleeping worker's grows)."""
+    var tick_fn: def(Int) thin -> None
+    """Called with this executor's address; it sets `tick_due` for its next call."""
+    var tick_args: List[Int]
+    """What `tick_fn` looks at: one entry for each user of the hook on this executor."""
+    var tick_every: Int
+    """0, or: `tick_fn` is also called, when due, after every so many tasks of a batch.
+    A task can take milliseconds, and a batch of 256 of them is too long to go without
+    a look when memory is nearly gone. (Within the batch, and not by making batches
+    shorter: each turn of the loop reaps what has arrived, and a worker that did so
+    every four tasks took a flood's input in faster than it could deal with it.)"""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -224,6 +244,10 @@ struct Executor(Movable):
         self.crowd_since = 0
         self.crowd_tasks = 0
         self.wound_down = False
+        self.tick_due = 0
+        self.tick_fn = _no_tick
+        self.tick_args = List[Int]()
+        self.tick_every = 0
         self._now = 0 if manual_clock else self.clock.now()
         self.budget = COOP_BUDGET
         self._next_id = 1
@@ -304,6 +328,7 @@ struct Executor(Movable):
         r[].hint = 0
         r[].wake_reason = WAKE_NONE
         r[].cancel_requested = False
+        r[].urgent = False
         r[].raising = False
         r[].failed = False
         r[].detached = False
@@ -466,12 +491,22 @@ struct Executor(Movable):
             if r[].state != TASK_FREE and r[].state != TASK_DONE:
                 self.cancel(addr, r[].gen)
 
-    def cancel(mut self, rec_addr: Int, gen: Int):
-        """Request cooperative cancellation of a task."""
+    def cancel(mut self, rec_addr: Int, gen: Int, first: Bool = False):
+        """Request cooperative cancellation of a task. `first`: one that is waiting
+        runs before everything already waiting to run, so that what it holds is let
+        go of now (a connection shed for the memory it holds)."""
         var r = rec_at(rec_addr)
         if r[].gen != gen or r[].state == TASK_DONE or r[].state == TASK_FREE:
             return
         r[].cancel_requested = True
+        if first:
+            r[].urgent = True
+            if r[].state == TASK_WAITING:
+                # `wake`, with the front of the queue for the back of it.
+                r[].state = TASK_READY
+                r[].wake_reason = WAKE_CANCEL
+                self.ready.push_front(rec_addr)
+                return
         if r[].state == TASK_WAITING:
             _ = self.wake(
                 WaitToken(rec_addr, r[].gen, r[].wait_seq), WAKE_CANCEL
@@ -619,11 +654,17 @@ def run_executor(ex: ExecPtr) -> Bool:
         if ex[].share != 0:
             core_share_turn(ex[].share, ex[]._now)
         ex[]._fire_timers()
+        if ex[].tick_due != 0 and ex[]._now >= ex[].tick_due:
+            ex[].tick_fn(Int(ex))
         var n = 0
         while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
             _fetch_ahead(ex)
             _run_one(ex, ex[].ready.pop())
             n += 1
+            if ex[].tick_every != 0 and n % ex[].tick_every == 0:
+                ex[].refresh_clock()
+                if ex[]._now >= ex[].tick_due:
+                    ex[].tick_fn(Int(ex))
         if ex[].live == 0:
             break
         var has_io = ex[].io.open_sources > 0
@@ -760,11 +801,17 @@ def drive_executor(ex: ExecPtr) -> Int:
             ex[].drain_waiters.clear()
         ex[].refresh_clock()
         ex[]._fire_timers()
+        if ex[].tick_due != 0 and ex[]._now >= ex[].tick_due:
+            ex[].tick_fn(Int(ex))
         var n = 0
         while not ex[].ready.is_empty() and n < RUN_BATCH and ex[].io.turn_bytes < TURN_SEND_MAX:
             _fetch_ahead(ex)
             _run_one(ex, ex[].ready.pop())
             n += 1
+            if ex[].tick_every != 0 and n % ex[].tick_every == 0:
+                ex[].refresh_clock()
+                if ex[]._now >= ex[].tick_due:
+                    ex[].tick_fn(Int(ex))
         if ex[].live == 0:
             break
         _ = _poll_io(ex, 0, woken)
@@ -1197,6 +1244,13 @@ def raw_cancel(t: RawTask):
     var r = rec_at(t.rec)
     if r[].gen == t.gen:
         exec_at(r[].executor)[].cancel(t.rec, t.gen)
+
+
+def raw_cancel_first(t: RawTask):
+    """`raw_cancel`, the task's turn put ahead of everything already waiting to run."""
+    var r = rec_at(t.rec)
+    if r[].gen == t.gen:
+        exec_at(r[].executor)[].cancel(t.rec, t.gen, True)
 
 
 struct LinkedJoin[T: Deinitable]:

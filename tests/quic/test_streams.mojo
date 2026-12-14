@@ -23,7 +23,7 @@ from mojo_http.quic.frames import (
 )
 from mojo_http.quic.packet import ONE_RTT
 from mojo_http.quic.recovery import APP_SPACE
-from mojo_http.tls.session import QUIC_APP, TlsConfig
+from mojo_http.tls.session import QUIC_APP, TlsConfig, quic_output
 
 comptime _CERT = "tests/tls/data/test_ecdsa_cert.pem"
 comptime _KEY = "tests/tls/data/test_ecdsa_key.pem"
@@ -277,6 +277,26 @@ def test_a_probe_carries_the_response_again() raises:
     assert_true(c.probe_ping)
     assert_true(c.streams[i].send.has_data())
     _ = body^
+    _ = config^
+
+
+def test_held_counts_handshake_output_once_as_it_moves() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var b = quic_output(c.tls, QUIC_APP)
+    assert_equal(c.held(), 0)
+    b[].append_str("abc")
+    _ = _open(c, 0)
+    _ = _open(c, 4)
+    assert_equal(c.held(), 3)
+    c.crypto_tx[QUIC_APP].write(b[].read_ptr(), 3)
+    b[].consume(3)
+    assert_equal(c.held(), 3)
+    assert_equal(c.crypto_rx[QUIC_APP].insert(0, Int("xy".ptr()), 2, False, 64), 0)
+    assert_equal(c.held(), 5)
+    c.crypto_rx[QUIC_APP].consume(2)
+    assert_equal(c.held(), 3)
     _ = config^
 
 

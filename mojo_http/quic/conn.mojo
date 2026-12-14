@@ -86,6 +86,7 @@ from mojo_http.tls.session import (
     quic_peer_params,
     quic_secrets,
     quic_session,
+    tls_held,
 )
 from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256
 
@@ -845,6 +846,18 @@ struct QuicConn(Movable):
 
     def is_closed(self) -> Bool:
         return self.state == STATE_CLOSED
+
+    def held(self) -> Int:
+        """The bytes this connection's streams hold: what was written and is not yet
+        acknowledged (a response the client gives no credit for, or does not
+        acknowledge, stays here whole), and what arrived and was not yet read.
+        Include TLS and its CRYPTO queues once per connection."""
+        var n = tls_held(self.tls)
+        for level in range(len(self.crypto_rx)):
+            n += self.crypto_rx[level].buf.readable() + self.crypto_tx[level].buf.readable()
+        for i in range(len(self.streams)):
+            n += self.streams[i].send.buf.readable() + self.streams[i].recv.buf.readable()
+        return n
 
     # ------------------------------------------------------------ receiving
 

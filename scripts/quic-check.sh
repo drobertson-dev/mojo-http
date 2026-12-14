@@ -99,6 +99,9 @@ MODE=retry run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_ce
 echo "== HTTP/3 without the Date header (date_header)"
 MODE=nodate run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 nodate ||
     STATUS=1
+echo "== HTTP/3 within a memory budget (memory_budget)"
+MODE=budget run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 budget ||
+    STATUS=1
 echo "== The Interop Runner's server, HTTP/0.9"
 MODE="$WWW" run_check interop_server tests/quic/interop_check.py hq 0 "$WWW" $CERT $PRIV || STATUS=1
 echo "== The same, with Retry"
