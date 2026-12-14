@@ -9,9 +9,20 @@ from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
 from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, STREAM_WINDOW, QuicConn
-from mojo_http.quic.frames import FINAL_SIZE_ERROR, FLOW_CONTROL_ERROR, RESET_STREAM, STREAM, Frame
+from mojo_http.quic.frames import (
+    FINAL_SIZE_ERROR,
+    FLOW_CONTROL_ERROR,
+    MAX_STREAM_DATA,
+    RESET_STREAM,
+    STOP_SENDING,
+    STREAM,
+    STREAM_DATA_BLOCKED,
+    STREAM_STATE_ERROR,
+    Frame,
+)
+from mojo_http.quic.packet import ONE_RTT
 from mojo_http.quic.recovery import APP_SPACE
-from mojo_http.tls.session import TlsConfig
+from mojo_http.tls.session import QUIC_APP, TlsConfig
 
 comptime _CERT = "tests/tls/data/test_ecdsa_cert.pem"
 comptime _KEY = "tests/tls/data/test_ecdsa_key.pem"
@@ -27,6 +38,54 @@ def _open(mut c: QuicConn, id: Int) raises -> Int:
     assert_equal(c._open_client_stream(id, index), 0)
     assert_true(index >= 0)
     return index
+
+
+def _incoming(mut c: QuicConn, kind: Int, id: Int) -> Int:
+    var frame = List[UInt8]()
+    frame.append(UInt8(kind))
+    frame.append(UInt8(id))
+    frame.append(7)  # one byte of data, a limit, or an error code
+    if kind == RESET_STREAM:
+        frame.append(0)  # final size
+    var eliciting = False
+    var moving = False
+    var code = c._frames(Int(frame.unsafe_ptr()), len(frame), ONE_RTT, QUIC_APP, 0, eliciting, moving)
+    _ = frame^
+    return code
+
+
+def test_stream_control_respects_direction_and_initiator() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    c.have_peer_params = True
+    c.peer_params.initial_max_streams_uni = 1
+    var ours = c.open_uni_stream()
+    assert_equal(ours, 0)
+    assert_equal(c.streams[ours].id, 3)
+    for kind in [STREAM, RESET_STREAM, STREAM_DATA_BLOCKED]:
+        assert_equal(_incoming(c, kind, 3), STREAM_STATE_ERROR)  # send-only, even once opened
+        assert_equal(_incoming(c, kind, 1), STREAM_STATE_ERROR)  # ours, never opened
+    assert_false(c.streams[ours].reset)
+    assert_equal(len(c.streams), 1)
+    var theirs = _open(c, 2)
+    for kind in [MAX_STREAM_DATA, STOP_SENDING]:
+        assert_equal(_incoming(c, kind, 2), STREAM_STATE_ERROR)  # receive-only
+        assert_equal(_incoming(c, kind, 1), STREAM_STATE_ERROR)
+        assert_equal(_incoming(c, kind, 7), STREAM_STATE_ERROR)
+    assert_false(c.streams[theirs].stopped)
+    assert_equal(len(c.streams), 2)
+    assert_equal(_incoming(c, MAX_STREAM_DATA, 3), 0)
+    assert_equal(c.streams[ours].send_limit, 7)
+    # These can precede the client's first STREAM frame (RFC 9000 3.2).
+    assert_equal(_incoming(c, MAX_STREAM_DATA, 4), 0)
+    assert_equal(c.streams[c.find_stream(4)].send_limit, 7)
+    assert_equal(_incoming(c, STOP_SENDING, 0), 0)
+    assert_true(c.streams[c.find_stream(0)].reset_pending)
+    assert_equal(c.streams[c.find_stream(0)].reset_code, 7)
+    assert_equal(_incoming(c, STREAM_DATA_BLOCKED, 6), 0)
+    assert_true(c.find_stream(6) >= 0)
+    _ = config^
 
 
 def test_retiring_keeps_the_rest_findable_and_in_order() raises:

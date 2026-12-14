@@ -15,11 +15,12 @@ from mojo_http.quic.conn import (
     _ITEM_CRYPTO,
     CRYPTO_WINDOW,
     IDLE_TIMEOUT_MS,
+    STATE_CLOSING,
     STATE_DRAINING,
     _chosen_version,
     QuicConn,
 )
-from mojo_http.quic.frames import CRYPTO_BUFFER_EXCEEDED
+from mojo_http.quic.frames import CRYPTO_BUFFER_EXCEEDED, PROTOCOL_VIOLATION
 from mojo_http.quic.packet import QUIC_V2
 from mojo_http.quic.protection import INITIAL_SECRET_LEN, QUIC_V1, PacketKeys, initial_secrets
 from mojo_http.quic.recovery import APP_SPACE, HANDSHAKE_SPACE, INITIAL_SPACE
@@ -89,14 +90,14 @@ def test_a_probe_goes_out_twice() raises:
     _ = config^
 
 
-def _client_initial(dcid: List[UInt8], pn: Int, frames: List[UInt8]) raises -> List[UInt8]:
+def _client_initial(dcid: List[UInt8], pn: Int, frames: List[UInt8], reserved: Int = 0) raises -> List[UInt8]:
     """A client's Initial carrying `frames`, padded to 1200 bytes, sealed with the
     client's Initial keys for `dcid`."""
     var secrets = List[UInt8](length=2 * INITIAL_SECRET_LEN, fill=0)
     assert_true(initial_secrets(Int(dcid.unsafe_ptr()), len(dcid), Int(secrets.unsafe_ptr()), Int(secrets.unsafe_ptr()) + 32))
     var keys = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secrets.unsafe_ptr()))
     var p = List[UInt8]()
-    for b in [0xC0, 0, 0, 0, 1, len(dcid)]:  # Initial, v1, a one-byte packet number
+    for b in [0xC0 | reserved, 0, 0, 0, 1, len(dcid)]:  # Initial, v1, a one-byte packet number
         p.append(UInt8(b))
     for b in dcid:
         p.append(b)
@@ -323,10 +324,10 @@ def test_a_closed_connection_is_gone_within_the_cap() raises:
     _ = config^
 
 
-def _one_rtt_with(keys: PacketKeys, dcid: List[UInt8], pn: Int, frames: List[UInt8]) -> List[UInt8]:
+def _one_rtt_with(keys: PacketKeys, dcid: List[UInt8], pn: Int, frames: List[UInt8], reserved: Int = 0) -> List[UInt8]:
     """A 1-RTT packet carrying `frames` (and padding), sealed with `keys`."""
     var p = List[UInt8]()
-    p.append(0x40)  # a short header, with a one-byte packet number
+    p.append(UInt8(0x40 | reserved))  # a short header, with a one-byte packet number
     for b in dcid:
         p.append(b)
     p.append(UInt8(pn))
@@ -352,6 +353,59 @@ def _take(mut c: QuicConn, packet: List[UInt8], peer: List[UInt8], now: Int):
     var copy = packet.copy()
     c.on_datagram(Int(copy.unsafe_ptr()), len(copy), Int(peer.unsafe_ptr()), now)
     _ = copy^
+
+
+def test_reserved_bits_count_only_after_authentication() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var peer = List[UInt8](length=PEER_SIZE, fill=0)
+    var secret = List[UInt8](length=32, fill=3)
+    var keys = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secret.unsafe_ptr()))
+    for bit in [4, 8, 16]:
+        var c = QuicConn(Int(Pointer(to=config)), id, id, id, peer.copy(), 0)
+        var packet: List[UInt8]
+        if bit == 4:
+            packet = _client_initial(id, 0, [UInt8(1)], bit)
+        else:
+            c.rx[QUIC_APP] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secret.unsafe_ptr()))
+            c.handshake_done = True
+            packet = _one_rtt_with(keys, id, 0, [UInt8(1)], bit)
+        # The tag lies beyond the sample in these padded packets. The
+        # first copy has the same reserved bits but fails authentication.
+        packet[len(packet) - 1] ^= 1
+        _take(c, packet, peer, 1000)
+        assert_true(c.state < STATE_CLOSING)
+        packet[len(packet) - 1] ^= 1
+        _take(c, packet, peer, 2000)
+        assert_equal(c.state, STATE_CLOSING)
+        assert_equal(c.close_code, PROTOCOL_VIOLATION)
+    _ = secret^
+    _ = config^
+
+
+def test_a_packet_needs_at_least_one_frame() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var peer = List[UInt8](length=PEER_SIZE, fill=0)
+    var secret = List[UInt8](length=32, fill=3)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, peer.copy(), 0)
+    c.rx[QUIC_APP] = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secret.unsafe_ptr()))
+    c.handshake_done = True
+    # A four-byte packet number leaves room for the sample even
+    # with no payload. One PADDING frame is a valid payload.
+    var keys = PacketKeys(TLS_AES_128_GCM_SHA256, Int(secret.unsafe_ptr()))
+    for n in [1, 0]:
+        var p = List[UInt8](length=13 + n + 16, fill=0)
+        p[0] = 0x43
+        for k in range(len(id)):
+            p[1 + k] = id[k]
+        p[12] = UInt8(1 - n)
+        assert_equal(keys.seal(Int(p.unsafe_ptr()), 13, 4, 1 - n, n), len(p))
+        _take(c, p, peer, 1000)
+        assert_equal(c.state == STATE_CLOSING, n == 0)
+    assert_equal(c.close_code, PROTOCOL_VIOLATION)
+    _ = secret^
+    _ = config^
 
 
 def test_a_copy_of_a_packet_does_nothing() raises:

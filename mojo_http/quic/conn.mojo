@@ -909,6 +909,13 @@ struct QuicConn(Movable):
                 # never be acknowledged, and would go on being sent.
                 self.validated = True
                 self._drop_keys(QUIC_INITIAL)
+            # Reserved bits are protected. Only act on them after both
+            # header removal and authentication (RFC 9000 17.2 and 17.3).
+            var reserved = 0x18 if h.type == ONE_RTT else 0x0C
+            if (_byte(packet) & reserved) != 0 or plen == 0:
+                # Even a packet with nothing to say needs a frame (12.4).
+                self.close(PROTOCOL_VIOLATION)
+                return
             self.idle_deadline = now + self.idle_ns
             self.rx_cid = packet + h.dcid
             var eliciting = False
@@ -1042,20 +1049,23 @@ struct QuicConn(Movable):
                 code = self._on_stream(payload, f)
             elif t == MAX_DATA:
                 self.max_data_peer = max(self.max_data_peer, f.a)
-            elif t == MAX_STREAM_DATA:
-                var i = self.find_stream(f.a)
-                if i >= 0:
-                    self.streams[i].send_limit = max(self.streams[i].send_limit, f.b)
             elif t == RESET_STREAM:
                 code = self._on_reset(f)
-            elif t == STOP_SENDING:
-                var i = self.find_stream(f.a)
+            elif t == STREAM_DATA_BLOCKED:
+                var i = -1
+                code = self._open_client_stream(f.a, i)
+            elif t == STOP_SENDING or t == MAX_STREAM_DATA:
+                var i = -1
+                code = self._send_stream(f.a, i)
                 if i >= 0:
-                    self.streams[i].stopped = True
-                    # Answered with RESET_STREAM, with its code (RFC 9000
-                    # 3.5), unless all we sent is acknowledged already.
-                    if not self.streams[i].send.all_acked():
-                        self.stream_reset(i, f.b)
+                    if t == MAX_STREAM_DATA:
+                        self.streams[i].send_limit = max(self.streams[i].send_limit, f.b)
+                    else:
+                        self.streams[i].stopped = True
+                        # STOP_SENDING can precede the first response byte.
+                        # Only a fully acknowledged FIN ends our side (3.5).
+                        if not self.streams[i].send.fin or not self.streams[i].send.all_acked():
+                            self.stream_reset(i, f.b)
             elif t == PATH_CHALLENGE:
                 self._on_challenge(payload + f.data)
             elif t == PATH_RESPONSE:
@@ -1068,7 +1078,7 @@ struct QuicConn(Movable):
                 self.state = STATE_DRAINING
                 self.drain_deadline = now + self._drain_ns()
                 return 0
-            # PING, the BLOCKED frames and MAX_STREAMS need nothing more here.
+            # PING, DATA_BLOCKED, STREAMS_BLOCKED and MAX_STREAMS need nothing more here.
             if code != 0:
                 return code
         return 0
@@ -1305,14 +1315,25 @@ struct QuicConn(Movable):
                 return i
         return -1
 
+    def _send_stream(mut self, id: Int, mut index: Int) -> Int:
+        """Our sending side for MAX_STREAM_DATA and STOP_SENDING. Either
+        can open a client's bidirectional stream (RFC 9000 3.2). We open
+        only unidirectional streams, in order, up to `next_uni`."""
+        if (id & 3) == 0:
+            return self._open_client_stream(id, index)
+        if (id & 3) != 3 or id >= self.next_uni:
+            return STREAM_STATE_ERROR
+        index = self.find_stream(id)  # -1 if already retired
+        return 0
+
     def _open_client_stream(mut self, id: Int, mut index: Int) -> Int:
         """The client's stream `id`, opened by its first frame: 0, or the
         error to close with."""
+        if (id & 1) != 0:
+            return STREAM_STATE_ERROR  # ours: send-only or never opened
         index = self.find_stream(id)
         if index >= 0:
             return 0
-        if (id & 1) != 0:
-            return STREAM_STATE_ERROR  # ours, and never opened
         var uni = (id & 2) != 0
         var number = id >> 2
         # Ignored only if it was here and is over (`retired_*`). A stream
