@@ -91,6 +91,77 @@ together with whatever its supervisor waits before killing the process
 largest value: a figure past what the clock can count (146 years of
 milliseconds) means a stop that waits for every request, however long.
 
+### Memory
+
+Every limit above is one connection's: a megabyte of body, a megabyte of
+WebSocket message, a few hundred kilobytes of response a client has not
+read yet. Twenty thousand connections each within its limits hold more
+than most machines have, and the kernel's own buffers for their sockets
+are charged to the same container. `memory_budget` is the limit on the
+sum.
+
+| `memory_budget` | The budget |
+|---|---|
+| `0` (the default) | In a container with a memory limit: the limit less a quarter of it (less 256 MiB in a small one, and never under half). With no limit: half of the machine's memory, for this process alone. |
+| a number | That many bytes, for everything in the container. |
+| `-1` | None. |
+
+What is compared with it is the kernel's own count of what the container
+holds and cannot give back: the processes' memory, the socket buffers and
+tmpfs files, not the page cache. So other processes in the container
+count, and so does this one's memory that is nobody's buffer.
+
+Under the budget nothing changes. Past it, each worker closes the
+connections holding the most, heaviest first: its share of what is held
+over seven eighths of the budget. A connection's weight is what it holds:
+a request or a WebSocket message being received, responses not yet sent
+or not yet acknowledged, its HTTP/2 or HTTP/3 streams' share of both. TCP
+connections are reset and HTTP/3 connections closed with
+H3_EXCESSIVE_LOAD, and what they held is freed at once: nothing more is
+sent to them, since what they were holding is the point. The server says
+so on its output, once a second at most, and `HttpServer.stats().shed`
+counts the connections closed this way.
+
+Two kinds of connection are never closed for it:
+
+- **One holding less than 16 KiB.** Closing it gives nothing back, and it
+  is what an ordinary request looks like: requests go on being answered
+  while a flood is shed.
+- **Any, when the connections are not what fills the memory.** If those
+  holding 16 KiB or more hold less between them than an eighth of what
+  would have to be freed, the memory is the application's (a model it
+  has loaded, a cache, the Python process behind the ASGI bridge) or
+  another process's, and closing connections would cost each its request
+  and give back next to nothing. A service that means to hold most of
+  its container in its own memory needs no setting for that; it can also
+  give the budget as a number, or turn it off.
+
+What a shed frees does not all show at once: the allocator keeps some of
+the pages it is given back, and the kernel goes on counting them. So
+after a shed the server closes more only for a reason:
+
+- more is held than that shed left, by the kernel's count, which is a
+  flood going on;
+- or the connections' own total, which each worker adds up once a second
+  until the container is back under the budget, has grown: connections
+  can grow back into the kept pages without the kernel's count moving;
+- or the count is past a ceiling, a quarter of the way from the budget to
+  the container's limit, where it closes at every look whatever came
+  before: there is too little room left to be wrong in.
+
+Back under the budget, the next time past it starts afresh.
+
+A worker looks when it is busy and at most every 50 ms, every 10 ms close
+to the budget: between two batches of the work it is doing anyway. A
+worker with nothing to do is not woken to look, since nothing of its
+grows; so a budget that is never reached costs a comparison a turn and
+one small read every 50 ms of work. Only while the budget is passed does
+each worker wake once a second for it.
+
+An honest connection can be among the heaviest: a large upload in
+progress while a flood fills the memory is closed with the rest. That is
+the price of staying up.
+
 ## Stopping
 
 `serve` (and `serve_tls`) answer SIGTERM and SIGINT with a graceful

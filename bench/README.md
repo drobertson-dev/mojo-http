@@ -4492,10 +4492,91 @@ Five ended with the container out of memory:
 
 They are one gap seen five ways. What a connection may hold is bounded (a
 send queue, a body's limit, a message's limit), and the bounds are
-generous; nothing bounds what all of a worker's connections hold together,
-so twenty thousand connections each within its own limit pass 4 GiB. A
-budget for buffered bytes across a worker, with reading stopped or the
-slowest connections closed when it is spent, is the work to do. The entry
-does not opt into the suite until then. Six more attacks need a `/parse`
-route the entry does not have yet (decompression, hash collisions, JSON
-nesting and big numbers, multipart).
+generous; nothing bounded what all of a worker's connections hold
+together, so twenty thousand connections each within its own limit pass
+4 GiB. Sampled by kind twice a second (`anon` is the server's heap, `sock`
+the kernel's socket buffers, both charged to the container), the last
+reading before the kill:
+
+| Attack | Seconds to the kill | anon, MiB | sock, MiB |
+|---|---:|---:|---:|
+| slow-read | 3 | 2,225 | 1,236 |
+| pipelining-flood | 3.5 | 3,342 | 552 |
+| window-stall | 2 | 3,746 | 5 |
+| tiny-chunk-flood | 5 | 3,261 | 440 |
+| ws-fragment-bomb | 3 | 3,236 | 645 |
+
+A heap histogram of three of them, at a size that fits: the pipelining
+flood holds 690 KiB a connection (the send queue, the send in flight,
+input read ahead); a stalled HTTP/2 stream 22 KiB, a hundred of them a
+connection; the slow reader's memory is the kernel's, 175 KiB a
+connection here, until the kernel stops taking it and the send queue
+fills. (This host's loopback MTU is 65,536; the suite's own machine runs
+1,500, where the kernel's share should be less.)
+
+**With the memory budget** (`ServerConfig.memory_budget`, on by default;
+docs/DEPLOYING.md has the rules): the server compares the kernel's own
+count of what the container holds with three quarters of its limit, and
+past that closes the connections holding the most. All thirty-seven are
+survived, on the whole suite and on two more passes of these five:
+
+| Attack | Peak, MiB of 4,096, three passes | Liveness probes failed |
+|---|---|---|
+| slow-read | 3,091, 3,084, 3,086 | none |
+| pipelining-flood | 3,103, 3,099, 3,137 | 1 of 19, 1 of 19, 1 of 21 |
+| window-stall | 3,359, 3,335, 3,393 | none |
+| tiny-chunk-flood | 3,182, 3,130, 3,101 | none |
+| ws-fragment-bomb | 3,302, 3,269, 3,245 | none |
+
+The budget is 3,072 MiB there; what is over it is what arrives between
+one look and the next and what a shed takes to give back. The pipelining
+flood loses a probe or two in its first seconds in every pass, with and
+without the budget's later rules (the suite counts an attack as survived
+with up to half its probes lost). A build that times its workers shows
+where the time goes: with four thousand tasks ready on each of the two
+workers, a task waits up to a quarter of a second for its turn, a walk of
+the connections takes 2 to 6 ms, and the probe that failed connected in
+under a millisecond and had no byte of an answer two seconds later. A new
+connection needs several turns before it is answered, behind the
+thousands dialled just before it. That is the flood's weight on two CPUs,
+and what shortens a turn there (a connection working through a deep
+pipeline giving way sooner) is the next thing to measure.
+
+Three things the measurements decided, each of which was first built the
+other way and failed:
+
+- **The trigger is the kernel's count, the choice of what to close the
+  server's own.** A count of its own buffers does not see the kernel's
+  share or another process's; the kernel's count does not come down when
+  a shed frees memory, because the allocator keeps pages (62 MiB held, 19
+  of 24 groups dropped, 11 MiB live, and the count stayed at 30 for the
+  two seconds it was watched). So after a shed the server closes more only
+  when more is held than the shed left, or when its connections' own
+  total, added up once a second, has grown.
+- **The look is between tasks, not a task.** A task with a timer was late
+  behind thousands of runnable ones (peaks of 3.3 to 3.9 GiB) and woke
+  every idle worker; a look between batches of 256 tasks was late by a
+  batch (3.7 GiB); a batch cut to four made the worker reap input faster
+  than it dealt with it (two attacks killed). Near the budget the look
+  comes after every four tasks of an ordinary batch.
+- **Connections are closed only when they are what fills the memory.** A
+  server whose own memory passes the budget, a model it has loaded, would
+  otherwise have every connection of 16 KiB or more reset for ever.
+
+What it costs a server that never reaches its budget, main against the
+budget on five loads, four runs each in both orders (the server's own
+instructions a request, and the rate):
+
+| Load | Instructions a request | Requests a second |
+|---|---|---|
+| baseline, 512 connections | 5,268 to 5,255 | 1.376M to 1.384M |
+| json-comp, 512 | 239.3k to 240.1k (+0.3%) | 252.8k to 250.7k |
+| HTTP/2 cleartext, 256 | 6,064 to 6,072 | 8.64M to 8.63M |
+| baseline over HTTP/3, 8 | 17,539 to 17,550 | 1.292M to 1.308M |
+| static over HTTP/2, 256 | 33,336 to 33,513 (+0.5%) | 1.111M to 1.117M |
+
+Nothing outside what two runs of one build differ by.
+
+The entry opts into the suite. Six more attacks need a `/parse` route the
+entry does not have yet (decompression, hash collisions, JSON nesting and
+big numbers, multipart).

@@ -14,6 +14,7 @@
   "repo": "https://github.com/drobertson-dev/mojo-http",
   "enabled": true,
   "spec": ["h1", "h2", "h3", "ws"],
+  "resilience": true,
   "tests": [
     "baseline", "limited-conn", "async", "async-db", "fortunes",
     "latency-1m", "latency-10k",

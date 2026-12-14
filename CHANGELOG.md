@@ -2,47 +2,30 @@
 
 ## Unreleased
 
-- **HTTP/3: a client gets the streams it asks for, and pays less for each
-  response.** A client may have 256 request streams open on a connection
-  where it had 100. A stream counts until its response is acknowledged,
-  not until it is sent, and a client acknowledges every other packet: with
-  100, a client that wanted 64 requests in flight (HttpArena's load) had
-  81% of them and waited on MAX_STREAMS for the rest. A response's `date`
-  goes as it is and not Huffman-coded: the code saved seven bytes of it,
-  and undoing it for every response was the largest single item in the
-  load generator's profile. And the server no longer codes the same fields
-  again for every response: the date's field is coded once a second, and a
-  handler's fields that are byte for byte the last response's take that
-  response's coding. On the development machine, HttpArena's baseline over
-  HTTP/3: 6% more requests a second with 64 connections on eight client
-  threads (the client is the limit there), 13% more with one connection a
-  client thread (the official run's layout, where a batch's turnaround is),
-  and 7% fewer cycles a request in the server. Static files over HTTP/3
-  are as they were. `bench/README.md` has the measurements and what the
-  rest of the distance is.
-
-- **WebSockets: a short message is decoded in one step, and a connection
-  holds less.** A whole masked text or binary frame of up to 125 bytes
-  that has already arrived is checked and unmasked in one pass, where it
-  went through the general decoder's states. Messages that arrive
-  together are no longer moved down the buffer after each one, only
-  before the next read. The handshake's fields are found in one scan. The
-  101 response's buffer becomes the connection's send buffer (it starts at
-  256 bytes), and an upgrade takes its input buffer from the worker's pool
-  at the size it will give back. On the development machine, HttpArena's
-  pipelined echo: 2%, 3% and 5% more frames a second at 512, 4,096 and
-  16,384 connections; plain echo at the same rate with 25% less memory at
-  4,096 connections (167 to 125 MiB); connections of ten messages each at
-  the same rate with 41% and 30% less (108 to 64 MiB at 512, 202 to 140 at
-  4,096).
-- **WebSockets: the server closes a connection it has failed.** After a
-  protocol error (a reserved bit, an oversized control frame, text that
-  isn't UTF-8, a message past its limit) the server sent its close frame
-  and then waited, up to two seconds, for the client to close the TCP
-  connection. It now ends its own side as soon as the close frame is out
-  (RFC 6455 7.1.1: the server closes first) and drops what still arrives
-  until the client closes. The Autobahn testsuite judged those closes
-  "failed by client" in 117 cases; it judges every one OK.
+- **A memory budget across connections: `memory_budget`.** Every limit
+  the server had was one connection's, and nothing bounded their sum: in
+  HttpArena's resilience suite five attacks, each of twenty thousand
+  connections within its limits, ran a 4 GiB container out of memory in
+  two to five seconds (responses nobody reads, pipelined requests whose
+  responses back up, HTTP/2 streams with a window of zero, bodies of
+  one-byte chunks, WebSocket fragments without an end). The server now
+  compares what its container holds, by the kernel's own count and with
+  the kernel's socket buffers in it, with a budget: by default the
+  container's memory limit less a quarter, or half of the machine where
+  there is no limit. Past the budget each worker closes the connections
+  holding the most, heaviest first: TCP connections are reset, HTTP/3
+  connections closed with H3_EXCESSIVE_LOAD. A connection holding less
+  than 16 KiB is never closed, so ordinary requests go on being answered;
+  and none is closed when the connections are not what fills the memory
+  (they hold less than an eighth of what would have to be freed), so a
+  service whose own memory is most of its container is left alone.
+  **A server in a container with a memory limit now closes its heaviest
+  connections when a flood takes three quarters of that limit**: set
+  `memory_budget` to a number of bytes for another figure, or to `-1` for
+  none. `ServerStats.shed` counts the connections closed. A worker looks
+  between batches of the work it is doing anyway, so a server that never
+  reaches its budget is not woken for it. `docs/DEPLOYING.md` has the
+  rules.
 - **A listener can speak HTTP/2 alone: `h1 = false`.** `ServerConfig.h1`
   (the settings file's `h1`) turns HTTP/1.1 off where HTTP/2 is on. In
   cleartext such a listener takes HTTP/2 by prior knowledge and closes a
