@@ -24,9 +24,9 @@ it is what an ordinary request looks like."""
 struct BudgetWatch(Copyable):
     var budget: Int
     var base: Int
-    """Of the budget, what no connection holds: what an automatic budget was worked
-    out from (`automatic_budget` in platform/memory.mojo), the application's own
-    memory as the server took its first connection. 0 for a budget that was given.
+    """Of the budget, what no connection holds: the application's own memory as the
+    server took its first connection (`_budget_base` in lifecycle.mojo), which an
+    automatic budget was worked out from (`automatic_budget` in platform/memory.mojo).
     The rest of the budget is the connections' share of it, and it is that share a
     shed gives an eighth of back and a look is close to."""
     var ceiling: Int

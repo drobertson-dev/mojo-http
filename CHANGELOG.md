@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### A fixed memory budget recovers from what the application already holds
+
+- **A fixed `memory_budget` no longer closes every large connection when
+  the application holds most of it.** Past the budget, workers closed
+  connections until usage was back at seven eighths of the whole budget.
+  With 727 MiB in use before the first connection and a budget of
+  832 MiB, that target was 728 MiB, so one crossing closed nearly every
+  connection above 16 KiB. The target is now one eighth of the growth
+  allowance below the budget, as it already was for the automatic budget.
+  The growth allowance is the budget less the memory in use just before
+  the first connection. The budget itself is unchanged. See
+  [Memory](docs/DEPLOYING.md#memory).
+
 ## 0.0.9 (2026-12-14)
 
 ### The ASGI launcher starts on Python builds with separate extension modules

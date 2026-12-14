@@ -22,11 +22,18 @@ comptime _EACH = 3 * _MIB
 comptime _APART_MS = 25
 """How far apart the hoarders start where the test counts how many were shed. The server
 compares what is held with the budget every 50 ms, every 10 ms close to it, and sheds
-down to seven eighths of the budget. Started together, all of them have sent everything
-before it looks once: it then finds several times the budget held and is right to close
-nearly all of them, and in a container, where the kernel's socket buffers are in the
-count, all of them in some runs. Apart, a look finds a few more than the budget has
-room for."""
+down to the budget less an eighth of what it leaves the connections. Started together,
+all of them have sent everything before it looks once: it then finds several times the
+budget held and is right to close nearly all of them, and in a container, where the
+kernel's socket buffers are in the count, all of them in some runs. Apart, a look finds
+a few more than the budget has room for."""
+comptime _BALLAST = 768 * _MIB
+"""What the test holds itself before the server starts, as an application holds its own
+data, where there is room for it: seven times what the budget leaves the hoarders, and
+more. A shed that counted its target from the whole budget, not from what the
+connections can give back, would aim under what is held with no connection at all, and
+close every hoarder at the first crossing. (A test that held nothing passed with that
+fault, and failed in a container where other processes held as much.)"""
 
 
 def hello(req: Request, res: Response):
@@ -165,6 +172,9 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
         return  # nothing to measure with here: no budget is kept
     var config = ServerConfig.default()
     config.max_body = 16 * _MIB
+    var ballast = List[UInt8]()
+    if gauge.limit - gauge.held() >= 2 * _BALLAST + 512 * _MIB:
+        ballast = List[UInt8](length=_BALLAST, fill=1)
     # Room for all of the first wave but five.
     var before = gauge.held()
     config.memory_budget = before + _HOARDERS * _EACH * 7 // 8
@@ -179,13 +189,15 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
     var stats = server.stats()
     server.stop()
     _ = server.join()
+    var kept = len(ballast)
+    _ = ballast^
     var dropped = tally.dropped.load()
     var first = tally.first.load()
     var peak = tally.peak.load()
     var note = String(
         "shed ", stats.shed, ", dropped ", dropped, ", ", first, " of them in the first wave, answered ", tally.answered.load(),
-        ", small ok ", tally.small_ok.load(), " bad ", tally.small_bad.load(), ", held ", before // _MIB, " MiB, ", peak // _MIB,
-        " at the most, budget ", config.memory_budget // _MIB,
+        ", small ok ", tally.small_ok.load(), " bad ", tally.small_bad.load(), ", held ", before // _MIB, " MiB (",
+        kept // _MIB, " of them the test's own), ", peak // _MIB, " at the most, budget ", config.memory_budget // _MIB,
     )
     # Some went, and those that went are the ones the server counted.
     assert_true(stats.shed >= 1, note)
@@ -200,7 +212,8 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
         return
     # No more than it took. The first wave passed the budget by five hoarders at the
     # most, whenever the server came to look: closing a dozen brings what is held down
-    # to seven eighths of the budget, and nothing asks for three quarters of them.
+    # to the budget less an eighth of the hoarders' room in it, and nothing asks for
+    # three quarters of them, however much was held before the first of them came.
     assert_true(first < _HOARDERS * 3 // 4, note)
     # And what a shed connection held was freed when it was shed. The second wave came
     # to a server at its budget: each of its hoarders was given what a shed one had

@@ -143,14 +143,18 @@ the threshold and keeps the same measurement scope. If the server cannot
 measure memory, it cannot enforce a budget.
 
 **When usage crosses the threshold**, workers close the connections
-holding the most memory first. The recovery target depends on the setting.
+holding the most memory first. The server aims to bring usage one eighth
+of the growth allowance below the threshold. The growth allowance is the
+threshold less the memory already in use just before the first
+connection, whether the budget is automatic or explicit.
 
-- With an automatic budget, the server aims to bring usage one eighth
-  of the growth allowance below the threshold. For the 512 MiB example,
-  the target is about 393 MiB.
-- With an explicit budget, the target is seven eighths of that entire
-  budget. A 512 MiB setting targets 448 MiB. Include the memory your
-  application already holds when choosing a fixed budget.
+- With the automatic budget in the 512 MiB example, the allowance is
+  106 MiB and the target is about 393 MiB.
+- With an explicit 3 GiB budget and 2 GiB already in use, the allowance
+  is 1 GiB and the target is 2,944 MiB.
+
+Include the memory your application already holds when choosing a fixed
+budget. A budget at or below that memory leaves connections no allowance.
 
 Workers skip connections holding less than 16 KiB. If eligible connections
 together hold less than an eighth of the memory to recover, the server

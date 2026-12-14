@@ -336,11 +336,12 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     thousand connections each within its limits hold more than most machines have, and
     the kernel's own buffers for their sockets are charged to the same container. While
     what is held stays under the budget nothing changes. Past it, each worker closes the
-    connections holding the most, heaviest first (its share of what is held over seven
-    eighths of the budget; of an automatic budget, over the budget less an eighth of what
-    it leaves the connections), and again when more is held than that left; a connection
-    holding less than 16 KiB is never one of them, so ordinary requests go on being
-    answered (`mojo_http/http/budget.mojo` has the rules, docs/DEPLOYING.md the account). What is compared is the kernel's own count
+    connections holding the most, heaviest first (its share of what is held over the
+    budget less an eighth of what it leaves the connections, the application's own memory
+    being what was held before the first of them), and again when more is held than that
+    left; a connection holding less than 16 KiB is never one of them, so ordinary
+    requests go on being answered (`mojo_http/http/budget.mojo` has the rules,
+    docs/DEPLOYING.md the account). What is compared is the kernel's own count
     (`mojo_http/platform/memory.mojo`), so a budget given in bytes is for everything in
     the container: other processes, and this one's memory that is nobody's buffer. So is
     the automatic one for what an application comes to hold after the first connection:

@@ -668,10 +668,11 @@ struct _Budget(Movable):
     var gauge: MemoryGauge
     var watch: BudgetWatch
     var budget: Int
+    var given: Bool
+    """The budget is a figure the server was given, not one it works out."""
     var idle: Int
-    """While an automatic budget waits for the server's first connection
-    (`_budget_base`): what this worker's last look without one found held. -1 once
-    the budget is settled, and for one that was given."""
+    """While the budget waits for the server's first connection (`_budget_base`):
+    what this worker's last look without one found held. -1 once it is settled."""
     var due: Int
     """When this worker next looks, by its executor's clock."""
     var said: Int
@@ -685,7 +686,8 @@ struct _Budget(Movable):
         self.gauge = MemoryGauge()
         self.budget = self.gauge.budget(configured)
         self.watch = BudgetWatch(self.budget, self.gauge.limit, workers)
-        self.idle = self.gauge.held() if configured == 0 and self.budget > 0 else -1
+        self.given = configured > 0
+        self.idle = self.gauge.held() if self.budget > 0 else -1
         self.due = 0
         self.said = 0
         self.pacer = RawTask(0, 0)
@@ -773,12 +775,14 @@ def _budget_ticks(ex_addr: Int):
 
 
 def _budget_base(b: _BudgetPtr, active: Bool):
-    """Settles an automatic budget (`automatic_budget`) once the server has a
-    connection: the reserve it keeps under the limit is taken from what the
-    application leaves, and what the application holds is what the container held
-    just before that connection. Later than at the start of the server, so that what
-    an application loads as it starts (an ASGI application's lifespan startup, a
-    model, a cache) is the application's.
+    """Settles the budget once the server has a connection: what the application
+    holds is what the container held just before that connection, and the rest of
+    the budget is the connections' share of it, which a shed gives an eighth of back
+    (`BudgetWatch.target`). An automatic budget is worked out from it too
+    (`automatic_budget`): the reserve it keeps under the limit is taken from what the
+    application leaves. Later than at the start of the server, so that what an
+    application loads as it starts (an ASGI application's lifespan startup, a model,
+    a cache) is the application's.
 
     Until some worker has had a connection each notes what it finds held, at looks
     made on turns of its loop: the look of the turn a first connection arrives on is
@@ -788,7 +792,9 @@ def _budget_base(b: _BudgetPtr, active: Bool):
     The figure is the container's, so it is one server's guess at what no connection
     holds: a server whose first connection comes while another server in the
     container holds much for its own takes that for the application's too, and keeps
-    its reserve out of what is left. Less room than its neighbour keeps, never none."""
+    its reserve out of what is left. Less room than its neighbour keeps, never none.
+    (A budget that was given stays what it was given: there the guess decides only
+    how far under it a shed goes.)"""
     var cx = _ctx(b[].ctx)
     var a = _ArgsPtr(unsafe_from_address=cx[].args)
     var base = a[].budget_base.load()
@@ -799,7 +805,8 @@ def _budget_base(b: _BudgetPtr, active: Bool):
         var none = -1
         _ = a[].budget_base.compare_exchange(none, b[].idle)
         base = a[].budget_base.load()
-    b[].budget = b[].gauge.budget(0, base)
+    if not b[].given:
+        b[].budget = b[].gauge.budget(0, base)
     b[].watch = BudgetWatch(b[].budget, b[].gauge.limit, b[].watch.workers, base)
     b[].idle = -1
 
