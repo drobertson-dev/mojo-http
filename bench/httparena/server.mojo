@@ -3,6 +3,7 @@
 # listener (entrypoint.sh starts four):
 #
 #   server plain PORT WORKERS             HTTP/1.1, h2c by prior knowledge, /ws
+#   server h2c PORT WORKERS               HTTP/2 alone, by prior knowledge
 #   server tls PORT WORKERS CERT KEY      TLS 1.3, ALPN http/1.1 only
 #   server h2 PORT WORKERS CERT KEY       TLS 1.3, ALPN h2 (then http/1.1),
 #                                         and HTTP/3 on the same UDP port
@@ -953,7 +954,8 @@ def main() raises:
         config.h3 = True
         serve_tls(front^, "0.0.0.0", port, _read_file(args[4]), _read_file(args[5]), workers=workers, config=config)
         return
-    if mode == "plain":
+    if mode == "plain" or mode == "h2c":
+        config.h1 = mode == "plain"  # 8082 is the h2c profiles' port: HTTP/2 alone, as 8081 is HTTP/1.1 alone
         serve(app^, "0.0.0.0", port, workers=workers, config=config)
         return
     config.h2 = mode == "h2"

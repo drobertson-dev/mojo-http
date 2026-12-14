@@ -37,7 +37,7 @@ Architecture:
 - HTTP/2 (`ServerConfig.h2`): a connection that negotiates `h2` with ALPN,
   or starts with the HTTP/2 preface in cleartext, is handed to
   `mojo_http/h2/server.mojo` (same handlers, one request context per
-  stream).
+  stream). With `ServerConfig.h1` off no other connection is served.
 - Shutdown: `stop` cancels everything at once. `shutdown(grace_ms)` drains
   instead: each worker's supervisor task stops accepting, closes idle
   connections, lets requests in progress finish (their responses close
@@ -316,6 +316,13 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     timeout with it. 0 is no grace: what is in progress is cancelled at once (less than 0,
     which only a program can write, is 0). There is no most: a figure longer than the clock
     counts, 146 years, is a stop that waits for every request however long it takes."""
+    var h1: Bool
+    """Serve HTTP/1.1 (the default). Off, the listener speaks HTTP/2 alone, and `h2` must
+    be on: in cleartext a connection opens with HTTP/2's preface (prior knowledge, as a gRPC
+    service or a backend behind a proxy that speaks h2c is reached) or is closed with no
+    answer, since what doesn't is not using HTTP/2 (RFC 9113 3.4) and HTTP/1.1 isn't spoken
+    here; over TLS `h2` is the one protocol offered. WebSockets are then HTTP/2's (RFC
+    8441). HTTP/3 is `h3`'s business either way."""
 
     @staticmethod
     def default() -> Self:
@@ -343,6 +350,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             256 * 1024 * 1024,
             8 * 1024 * 1024,
             10_000,
+            True,
         )
 
     @staticmethod
@@ -2220,6 +2228,9 @@ def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
             return _RUN_ON
         undecided = proto == 0
         c[].h2_probe = undecided
+        if proto < 0 and not cfg.h1:
+            c[].state = S_CLOSE  # HTTP/2 alone here (`ServerConfig.h1`), and this is not it
+            return _RUN_ON
     if c[].scan == 0 and avail >= 3 and not undecided:
         var first = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
         if first[] == UInt8(13) and first[unsafe_offset=1] == UInt8(10) and first[unsafe_offset=2] != UInt8(13):

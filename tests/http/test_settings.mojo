@@ -27,6 +27,8 @@ def test_lines_set_their_fields_and_only_those() raises:
     assert_false(c.pin_workers)
     assert_equal(c.max_head, ServerConfig.default().max_head)
     assert_true(c.h2)
+    assert_true(c.h1)
+    assert_false(parse_settings("h1 = false\n").h1)  # a listener for HTTP/2 alone
 
 
 def test_what_long_lived_connections_and_uploads_need_is_in_the_file() raises:

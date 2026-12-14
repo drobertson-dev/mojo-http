@@ -52,7 +52,7 @@ from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN, TokenLog
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
+from mojo_http.tls.session import H2_ALPN, H2_ONLY_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -766,11 +766,11 @@ struct HttpServer(Movable):
         """Like `start`, over TLS 1.3 (mojo_http/tls): `cert_pem` holds the
         certificate chain (leaf first), `key_pem` its unencrypted private
         key (ECDSA P-256 or RSA). ALPN offers h2 (with `config.h2`) and
-        http/1.1. `client_auth` asks clients for certificates (mutual TLS:
+        http/1.1 (unless `config.h1` is off). `client_auth` asks clients for certificates (mutual TLS:
         `ClientAuth.required(ca_pem)` or `.optional(ca_pem)`), over every
         protocol; handlers see them with `Request.client_certificate`.
         `reload_tls` replaces the certificate while the server runs."""
-        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
+        var tls = _tls_config_new(cert_pem, key_pem, _alpn(config), client_auth)
         var h3_tls = 0
         if config.h3:
             # QUIC's own: ALPN h3 only (its TLS runs without records).
@@ -822,7 +822,7 @@ struct HttpServer(Movable):
     ) raises -> HttpServer:
         """`start_driven` over TLS 1.3, with `start_tls`'s certificate, key
         and client certificates."""
-        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
+        var tls = _tls_config_new(cert_pem, key_pem, _alpn(config), client_auth)
         try:
             var server = HttpServer._start(
                 app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate
@@ -862,6 +862,8 @@ struct HttpServer(Movable):
     ) raises -> HttpServer:
         if config.max_connections > 0 and config.max_connections < workers:
             raise Error("max_connections is shared out between the workers, so it can't be fewer than them")
+        if not config.h1 and not config.h2:
+            raise Error("h1 is off and h2 is too: turning HTTP/1.1 off leaves HTTP/2, which must be on")
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
         # A Unix-domain socket is one, shared.
@@ -1017,6 +1019,14 @@ struct HttpServer(Movable):
 
 def _no_tls_free(addr: Int):
     pass
+
+def _alpn(config: ServerConfig) -> StaticString:
+    """What a TLS listener offers: h2 first where HTTP/2 is on, http/1.1
+    unless it is off (`ServerConfig.h1`)."""
+    if not config.h2:
+        return HTTP11_ALPN
+    return H2_ALPN if config.h1 else H2_ONLY_ALPN
+
 
 def _tls_config_new(cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan, client_auth: ClientAuth) raises -> Int:
     """A TlsConfig on the heap (its address), asking for client
