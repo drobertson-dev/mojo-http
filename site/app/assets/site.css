@@ -40,7 +40,9 @@
   --serif: Newsreader, Georgia, serif;
   --gutter: clamp(22px, 4vw, 68px);
   --top: 74px;
-  --left: 242px;
+  --left: clamp(242px, 15vw, 264px);
+  --article-inset: clamp(32px, 4vw, 68px);
+  --measure: 45rem;
   font:
     400 15px/1.65 Inter,
     Arial,
@@ -96,9 +98,8 @@ button:hover {
   color: var(--gold);
 }
 .wrap {
-  max-width: 1500px;
-  margin: auto;
-  padding: 0 var(--gutter);
+  width: min(1600px, 100% - 2 * var(--gutter));
+  margin-inline: auto;
 }
 .top {
   background: var(--bg);
@@ -280,8 +281,9 @@ article,
   padding: clamp(38px, 4vw, 62px) 0 86px;
 }
 .intro {
-  max-width: 960px;
-  padding-inline: clamp(40px, 6vw, 94px);
+  max-width: 1040px;
+  padding-left: var(--article-inset);
+  margin-left: 0;
 }
 .report {
   max-width: 850px;
@@ -521,15 +523,14 @@ a.cta:hover {
   background: #f8dda6;
 }
 .reader {
-  padding-left: clamp(32px, 5vw, 78px);
+  padding-left: var(--article-inset);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(140px, 20%);
-  gap: clamp(28px, 4.6vw, 66px);
-  max-width: 1090px;
+  grid-template-columns: minmax(0, 1fr) clamp(164px, 13.5vw, 232px);
+  gap: clamp(28px, 3.6vw, 64px);
 }
 .reader.file {
   display: block;
-  padding-right: clamp(24px, 4vw, 60px);
+  padding-right: var(--article-inset);
 }
 .reader h1,
 .reader .eyebrow {
@@ -597,6 +598,11 @@ a.cta:hover {
   color: #c8c8c8;
   line-height: 1.78;
   overflow-wrap: anywhere;
+}
+/* Tables, diagrams and snippets use the whole column. Keep text lines readable. */
+.intro .lead,
+.reader .prose > :is(p, ul, ol, blockquote, h2, h3) {
+  max-width: var(--measure);
 }
 .prose p,
 .prose ul,
@@ -815,7 +821,6 @@ dialog::backdrop {
   .reader {
     display: block;
     padding-left: 40px;
-    max-width: 760px;
   }
   .jump {
     display: block;
@@ -897,6 +902,7 @@ dialog::backdrop {
   .intro,
   .reader,
   .report {
+    margin-inline: auto;
     padding-inline: 0;
     max-width: 700px;
   }

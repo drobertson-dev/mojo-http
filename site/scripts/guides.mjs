@@ -229,7 +229,7 @@ const illustrations = {
   'static-sites': { 'check-a-direct-link': 'files' },
   outbound: { 'make-a-request': 'reuse', 'how-a-call-goes': 'outgoing' },
   templates: { 'checked-when-loaded': 'template' },
-  deploying: { settings: 'proxy' },
+  deploying: { settings: 'proxy', memory: 'memory' },
   building: { building: 'build' },
 }
 // Expose common API and setting names even when a heading uses plain language.
@@ -290,7 +290,10 @@ function render(g, search) {
       if (topic) search.push({ title: topic, group: g.title, path: g.path + '#' + id })
       const figure = figures[id]
       if (figure) {
-        const boundary = blocks.length ? i + 3 : i
+        // Keep a section’s diagram visible when following its heading link.
+        // These three figures summarise the material above the heading.
+        const above = ['transport', 'template', 'reuse'].includes(figure)
+        const boundary = above ? i : i + 3
         blocks.push({ body: html(tokens.slice(start, boundary)), figure })
         start = boundary
       }

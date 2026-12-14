@@ -141,8 +141,8 @@ Use `Dict[String, T]` for a JSON object, just as you would use
 `dict[str, T]` in FastAPI. The keys must be strings. The value type
 determines how Mojo HTTP validates each entry.
 
-**Using v0.0.7?** Import `Map` from `mojo_http.api` and use `Map[T]` for
-JSON fields on that version. Native `Dict` encoding requires a newer build.
+Native dictionary support starts in v0.0.8. For v0.0.7, import `Map`
+from `mojo_http.api` and use `Map[T]` for JSON fields.
 
 ```mojo
 from std.collections import Dict

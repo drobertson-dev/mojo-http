@@ -183,9 +183,10 @@ The rules that keep this simple:
 Three more things stay cheap by not being touched. The provided-buffer ring
 starts with 128 buffers and doubles only when receives run out, because the
 kernel takes buffers in ring order and so writes every one in the ring, however
-few are in use. HTTP/2's 128 stream slots aren't initialized until first used.
-HPACK's tables aren't zeroed, and the encoder's index starts small and grows with
-the entries in it.
+few are in use. The HTTP/2 driver allows 100 concurrent streams. It has
+128 internal slots and initialises each slot on first use. HPACK's tables
+aren't zeroed, and the encoder's index starts small and grows with the
+entries in it.
 
 `bench/conn_memory.py` measures the result on a running server.
 
@@ -224,10 +225,11 @@ The following sequence covers TCP. For HTTP/3, see the
    (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
    TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and
    the connection waits on the socket in that direction.
-3. **Choosing the protocol.** ALPN `h2`, or the HTTP/2 preface as the first
-   bytes in cleartext, hands the connection to the HTTP/2 driver
-   (`mojo_http/h2/server.mojo`). Everything else stays HTTP/1.1 on the same
-   port.
+3. **Choosing the protocol.** By default the same TCP port supports
+   HTTP/1.1 and HTTP/2. Clients select HTTP/2 by negotiating `h2` over
+   TLS or sending the HTTP/2 preface on a cleartext connection. Other
+   clients use HTTP/1.1. An [HTTP/2-only listener](DEPLOYING.md#http2-only-listeners)
+   closes connections that do not select HTTP/2.
 4. **HTTP/1.1.** The connection parses the request head in place and
    selects an endpoint. The handler can read the body incrementally or
    use a buffered body. Once the response finishes, the connection

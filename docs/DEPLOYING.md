@@ -120,41 +120,41 @@ threshold. Keep a separate container limit.
 the group, including other processes, socket buffers and tmpfs. It
 excludes reclaimable file cache.
 
-The automatic budget keeps headroom under the limit, and takes it from
-the memory the application leaves free. The server measures what the
-group holds just before its first connection and treats that as the
-application’s. It reserves a quarter of the rest. Where the rest is
-small it reserves at least 256 MiB where possible, up to half of it.
+Just before the first connection, the server recalculates the automatic
+budget once. It subtracts memory already in use from the container limit,
+then sets aside some of the remaining memory as headroom. This accounts
+for models and other data loaded at startup.
 
-| Container limit | Held before the first connection | Automatic budget | Headroom |
-|---|---|---|---|
-| 4 GiB | Next to nothing | 3 GiB | 1 GiB |
-| 4 GiB | 3.2 GiB | 3.75 GiB | 256 MiB |
-| 768 MiB | Next to nothing | 512 MiB | 256 MiB |
-| 512 MiB | 300 MiB | 406 MiB | 106 MiB |
-| 256 MiB | Next to nothing | 128 MiB | 128 MiB |
+| Memory available before the first connection | Headroom |
+|---|---|
+| At least 1 GiB | One quarter of the available memory |
+| 512 MiB to less than 1 GiB | 256 MiB |
+| Less than 512 MiB | Half of the available memory |
 
-An application that is large when it starts, with a model or a dataset
-in memory, keeps its uploads and downloads. Memory it takes later counts
-against the budget. If a cache or a model loaded on first use can carry
-the application past the automatic budget on its own, set `memory_budget`
-in bytes. Otherwise the server closes large requests for memory the
-application holds.
+For example, if a 512 MiB container already holds 300 MiB, the server
+reserves half of the remaining 212 MiB. That leaves 106 MiB to grow
+before usage reaches the 406 MiB threshold. A model loaded during the first
+request uses part of that 106 MiB allowance.
 
-**Without a finite cgroup limit**, the server compares its own resident
-memory, less shared pages, with the machine’s RAM. The automatic budget
-is halfway between what the process held before its first connection and
-all of that RAM: half the machine for a small application.
-An explicit budget changes the threshold while keeping the same scope.
-If neither source is available, the server cannot enforce a budget.
+**Without a finite cgroup limit**, the server measures its own resident
+memory less shared pages. The automatic budget sits halfway between that
+initial usage and the machine’s total RAM. An explicit byte count changes
+the threshold and keeps the same measurement scope. If the server cannot
+measure memory, it cannot enforce a budget.
 
 **When usage crosses the threshold**, workers close the connections
-holding the most memory first. They aim to free an eighth of the budget.
-With an automatic budget that is an eighth of the connections’ part: the
-budget less what the application held before the first connection.
-They skip connections holding less than 16 KiB. If the candidates
+holding the most memory first. The recovery target depends on the setting.
+
+- With an automatic budget, the server aims to bring usage one eighth
+  of the growth allowance below the threshold. For the 512 MiB example,
+  the target is about 393 MiB.
+- With an explicit budget, the target is seven eighths of that entire
+  budget. A 512 MiB setting targets 448 MiB. Include the memory your
+  application already holds when choosing a fixed budget.
+
+Workers skip connections holding less than 16 KiB. If eligible connections
 together hold less than an eighth of the memory to recover, the server
-leaves them open. In that case, check application caches and other processes.
+leaves them open. Check application caches and other processes in that case.
 
 A large upload can be interrupted. TCP clients see a reset and HTTP/3
 clients see `H3_EXCESSIVE_LOAD`. Monitor `HttpServer.stats().shed` for

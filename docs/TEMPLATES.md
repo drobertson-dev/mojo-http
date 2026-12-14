@@ -71,7 +71,11 @@ The data is a struct. Its fields may be:
 - the API layer's `Field`, `Enum`, `IntEnum`, `Map`, `Date`, `DateTime`
   and `UUID`.
 
-An empty `Optional` is `null`.
+An empty `Optional` is `null`. A dictionary renders as a whole JSON
+object. For example, if `scores` contains the key `Ada` with the value
+`42`, `{{ scores }}` displays `{"Ada":42}` in the browser. To look up
+one score, read the key in Mojo and pass the value to the template.
+Template indexing works on lists and named struct fields.
 
 ## Syntax
 
@@ -98,7 +102,7 @@ The syntax is a subset of Vue's, with the same meanings.
 | Floats | In their shortest exact form (`2.5`, `12.0`) |
 | Booleans | `true` or `false` |
 | `null` | Nothing |
-| Lists and structs | JSON |
+| Lists, structs and string-keyed dictionaries | JSON |
 
 `&`, `<`, `>`, `"` and `'` are escaped as entities in text and in bound
 attributes.

@@ -93,12 +93,17 @@ The launcher rejects unsupported options such as `--reload` and `--log-level`.
 
 ### How startup works
 
-1. The launcher locates the current interpreter’s shared `libpython`.
-   Most Python distributions include it. With pyenv, use `--enable-shared`.
-2. The launcher replaces its own process with the server so that
-   signals reach the server directly.
-3. The bridge restores the Python executable, prefixes, import paths,
-   `.pth` files and environment before importing the application.
+1. The launcher finds the shared `libpython` for the interpreter running
+   `mojo-http`. With pyenv, build Python with `--enable-shared`.
+2. It sets `PYTHONHOME` for server startup and replaces its own process
+   with the server. This lets CPython find the matching standard library
+   and extension modules even when a different Python is first on `PATH`.
+3. The bridge restores the application’s environment, executable, prefixes
+   and import paths before importing the app.
+
+If an older wheel fails to find `_socket` when starting from a virtual
+environment, upgrade `mojo-http-asgi` to v0.0.9 or newer. The v0.0.8
+release shipped the conda packages only.
 
 For an editable install, run `pip install -e /path/to/mojo-http/python`.
 To start from Mojo, call `serve_asgi("main:app", "0.0.0.0", 8000, workers=4)`.

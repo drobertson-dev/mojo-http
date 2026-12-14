@@ -163,7 +163,8 @@ memory budget. Run `npm --prefix site run generate` and
 - The diagram map in [guides.mjs](scripts/guides.mjs) uses heading IDs.
   Keep it in sync with the Markdown when renaming headings. The illustrations
   live in [GuideVisual.vue](app/components/GuideVisual.vue),
-  [ArchitectureVisual.vue](app/components/ArchitectureVisual.vue) and
+  [ArchitectureVisual.vue](app/components/ArchitectureVisual.vue),
+  [MemoryBudget.vue](app/components/MemoryBudget.vue) and
   [StreamTimeline.vue](app/components/StreamTimeline.vue).
 - [The results](app/arena.json) are the direct and nginx rows from
   [HttpArena’s 30 November 2026 run](https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672).
@@ -174,9 +175,9 @@ memory budget. Run `npm --prefix site run generate` and
 
 ## Static hosting
 
-For Cloudflare Pages, use the [Pages build settings](../docs/STATIC-SITES.md#cloudflare-pages).
-The static deployment uses sample responses and recorded measurements.
-No Mojo compiler or container is needed.
+The [Cloudflare Pages project](#publish) builds from the `site` directory.
+See the [static site guide](../docs/STATIC-SITES.md#cloudflare-pages) for
+the local preview and hosting options.
 
 For Vercel or another host with separate install and build commands,
 keep the repository root as the project root and select a static preset.

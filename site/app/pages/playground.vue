@@ -4,7 +4,7 @@ import { cards, path } from '../generated/playground.json'
 import { examples } from '../utils/playground.js'
 useSeoMeta({
   title: 'Playground',
-  description: 'Run a Mojo HTTP handler and inspect the response in your browser.',
+  description: 'Explore three Mojo HTTP handlers, their source code and example responses.',
 })
 
 const live = useRuntimeConfig().public.livePlayground
@@ -270,7 +270,7 @@ async function run() {
 
 <style scoped>
 .lab {
-  max-width: 1120px;
+  max-width: 1240px;
 }
 .examples {
   display: flex;

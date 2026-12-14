@@ -30,19 +30,20 @@ curl -s http://127.0.0.1:8090/upstream
 curl -s http://127.0.0.1:8090/upstream
 ```
 
-The first response reports 13 bytes and `"reused":false`. Send the
-second request before the connection goes idle and `reused` changes
-to `true`. The client can skip opening a new connection.
+The first response reports 13 bytes and `"reused":false`. Once the
+worker reads the entire response, it can return the connection to its
+idle pool. Run the second command while that connection is available
+and you should see `"reused":true`. The client opens a new connection
+if the server has closed the old one or its idle lifetime has expired.
 
 ## Make a request
 
-This excerpt from the [application](../examples/outbound_app.mojo)
-shows how the route obtains a worker-local client and awaits a response.
+The [example application](../examples/outbound_app.mojo) keeps its
+upstream URL, CA file and optional client in `Services`. Each worker gets
+a copy with an empty client slot. On its first call, the route creates a
+client and stores it for later requests.
 
 ```mojo
-from http_app.outbound import Client
-from http_client import ClientTlsConfig, Request as OutboundRequest
-
 struct FetchUpstream(AsyncRoute):
     comptime Out = UpstreamResult
     var req: Request
@@ -50,14 +51,17 @@ struct FetchUpstream(AsyncRoute):
 
     async def handle(self) raises -> UpstreamResult:
         if not self.state[].client:
-            self.state[].client = Client(self.req.context(), ClientTlsConfig())
+            var trust = ClientTlsConfig(self.state[].ca_file)
+            self.state[].client = Client(self.req.context(), trust)
         var client = self.state[].client.value()
         var request = OutboundRequest(self.state[].upstream)
         var result = await client.request(self.req.context(), request)
         if not result.is_success():
             raise HTTPException(502, "upstream request failed")
         var response = result.take_value()
-        ...
+        return UpstreamResult(
+            response.status, len(response.body), response.reused
+        )
 ```
 
 - **A client is worker-local.** Make one per worker, in the application
@@ -576,21 +580,20 @@ error list.
   second time as a stream, which must give the same status, body and
   verdict on the connection (`pixi run proto-fuzz ... client-response`
   does the same under ASAN, in buffers of exactly the bytes held: 300,000
-  inputs). The responses
-  span each framing, interim responses, folds, bare LFs, early EOF,
-  trailing data and mutated heads, with folds in ordinary and framing
-  fields and in trailers. On 40,000 (seeds 12 and 13) they agree, apart
-  from these differences:
+  inputs).
 
-| Response | h11 | This client |
+The comparison with h11 covered 40,000 responses (seeds 12 and 13).
+The table shows where the two clients differed.
+
+| Response | h11 | Mojo HTTP client |
 |---|---|---|
-| a DEL byte in a reason phrase or field value | takes it | refuses it (RFC 9110 excludes it) |
-| both Transfer-Encoding and Content-Length | Transfer-Encoding wins | refused (RFC 9112 6.1: "ought to be handled as an error") |
-| a version other than HTTP/1.0 or 1.1 | takes any HTTP/x.y | refused |
-| bytes after a complete response | keeps the connection | closes it |
-| a repeated Content-Length ("5, 5", or the field twice) | takes it | refuses it |
-| Content-Length or Transfer-Encoding on a 1xx or 204 | ignores them | refuses the response |
-| Transfer-Encoding's case | lowers it | keeps fields as sent |
-| a bare LF ending a head line | takes it | refuses it (RFC 9112 2.2 allows either) |
-| a framing, routing, control, auth or content field as a trailer | takes it | refuses it (RFC 9110 6.5.1) |
-| a folded line | keeps the first line's trailing white space | joins with one space (both allowed) |
+| DEL byte in a reason phrase or field value | Accepts | Rejects (RFC 9110) |
+| Both Transfer-Encoding and Content-Length | Uses Transfer-Encoding | Rejects (RFC 9112 section 6.1) |
+| Version outside HTTP/1.0 and 1.1 | Accepts any HTTP/x.y | Rejects |
+| Extra bytes after a complete response | Keeps the connection | Closes the connection |
+| Repeated Content-Length with identical values | Accepts | Rejects |
+| Content-Length or Transfer-Encoding on a 1xx or 204 response | Ignores the fields | Rejects the response |
+| Transfer-Encoding value | Converts to lowercase | Preserves the original case |
+| Header line ending with a bare LF | Accepts | Rejects (RFC 9112 section 2.2 permits either) |
+| Framing, routing, control, authentication or content field in trailers | Accepts | Rejects (RFC 9110 section 6.5.1) |
+| Folded line | Keeps trailing whitespace on the first line | Joins with one space |

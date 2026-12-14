@@ -74,23 +74,22 @@ run a compiled server on a host you control and follow the
 
 ### Cloudflare Pages
 
-For this repository, connect the GitHub project to Pages and choose
-`main` as the production branch. Keep the project root at the repository
-root so Nuxt can read the guides, examples and changelog.
+Cloudflare Pages builds this documentation from GitHub. The project
+uses the following settings. The checkout includes the parent directory,
+so the build can still read the guides, examples and changelog.
 
 | Pages setting | Value |
 |---|---|
-| Framework preset | None |
-| Build command | `npm --prefix site ci && npm --prefix site run generate` |
-| Build output directory | `site/.output/public` |
-| `NODE_VERSION` | `24.22.3` |
-| `SKIP_DEPENDENCY_INSTALL` | `1` (the build command installs dependencies) |
+| Production branch | `main` |
+| Root directory | `site` |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+| `NODE_VERSION` | `24.15.0` |
 
-Leave `MOJO_HTTP_PLAYGROUND` and `MOJO_HTTP_RACE_ORIGINS` unset for the
-static build. Pages serves the generated files directly. The playground
-shows sample responses, and the protocol race and load charts use
-recorded measurements. Check a nested page on the Pages preview before
-adding a custom domain.
+Pages serves the files in `site/dist`. For the local preview above, use
+`site/.output/public`. Leave `MOJO_HTTP_PLAYGROUND` and
+`MOJO_HTTP_RACE_ORIGINS` unset on Pages. The playground shows sample
+responses, and the protocol race and load charts replay recorded data.
 
 To serve requests with Mojo HTTP itself, run the compiled server on
 a separate host. A live protocol race needs direct connections to its

@@ -42,7 +42,7 @@ const steps = {
       choice(
         'HTTP/2 or 3',
         ['CONNECT', '200', 'Stream'],
-        'An extended CONNECT opens a WebSocket on one stream. The other streams can carry HTTP requests.',
+        'After the server advertises support, an extended CONNECT opens a WebSocket on one stream. Other streams can carry HTTP requests.',
       ),
     ],
   },
@@ -58,7 +58,7 @@ const steps = {
       choice(
         'Response',
         ['Handler', 'Last added', 'First added'],
-        'Both on_head and after run in reverse order. Each hook runs at a different point in the response.',
+        'on_head runs before the headers go out. after runs when the request ends. Each runs in reverse order through the layers the request reached.',
         [CodeXml, Layers, Layers],
       ),
     ],
@@ -120,13 +120,18 @@ const steps = {
       choice(
         'First call',
         ['Worker', 'Connect', 'Upstream'],
-        'The client opens a connection. The example reports reused = false.',
+        'The worker opens a connection. After reading the complete response, it returns the connection to its pool. The first call reports reused = false.',
       ),
       choice(
         'Next call',
         ['Worker', 'Reuse', 'Upstream'],
-        'Call again while the connection is idle in the pool. The example reports reused = true.',
+        'The same worker calls the same origin while the connection is still available. The example reports reused = true.',
         [AppWindow, RefreshCw, Server],
+      ),
+      choice(
+        'Expired',
+        ['Worker', 'Reconnect', 'Upstream'],
+        'If the idle entry expired or the server closed it, the worker opens a new connection. The call reports reused = false again.',
       ),
     ],
   },
@@ -164,7 +169,7 @@ const steps = {
       choice(
         null,
         ['Page.title', '{{ title }}', '<h1>'],
-        'The renderer escapes & as &amp; in HTML. The browser displays “Docs & examples”.',
+        'The renderer writes “Docs &amp; examples” into the HTML. The browser displays “Docs & examples”.',
       ),
     ],
   },
@@ -186,7 +191,7 @@ const steps = {
       choice(
         null,
         ['Pixi', 'Toolchain', 'Executable'],
-        'Pixi installs the dependencies. The pinned compiler builds the server for your host.',
+        'Pixi installs the dependencies. The project’s pinned compiler builds the executable for Linux x86-64.',
       ),
     ],
   },
@@ -194,7 +199,7 @@ const steps = {
 const flow = computed(() => steps[figure])
 const step = computed(() => flow.value?.choices[selected.value])
 const protocols = [
-  ['HTTP/1.1', 'TCP', 'Request by request', '#http11-rfc-9112'],
+  ['HTTP/1.1', 'TCP', 'Ordered responses', '#http11-rfc-9112'],
   ['HTTP/2', 'TCP', 'Multiple streams', '#http2-rfc-9113'],
   ['HTTP/3', 'QUIC over UDP', 'Multiple streams', '#http3-rfc-9114-and-qpack-rfc-9204'],
 ]
@@ -205,6 +210,7 @@ const protocols = [
     v-if="['request', 'layers', 'executor', 'buffers', 'pressure'].includes(figure)"
     :figure="figure"
   />
+  <MemoryBudget v-else-if="figure === 'memory'" />
   <figure v-else-if="figure === 'workers'" class="visual">
     <div class="figure-head">
       <strong>Four workers</strong>

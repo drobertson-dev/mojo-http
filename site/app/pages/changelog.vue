@@ -52,7 +52,7 @@ useSeoMeta({ title: 'Changelog', description: 'Release notes, fixes and changes 
 .journal {
   position: relative;
   isolation: isolate;
-  max-width: 915px;
+  max-width: 1000px;
 }
 .opening-log {
   padding: 5px 0 42px;
@@ -146,6 +146,7 @@ h2 {
   text-wrap: balance;
 }
 ul {
+  max-width: var(--measure);
   padding-left: 19px;
   color: #c8c8c8;
   line-height: 1.68;

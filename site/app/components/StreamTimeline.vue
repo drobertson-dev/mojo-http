@@ -122,8 +122,8 @@ onBeforeUnmount(() => {
       <p aria-live="polite">{{ caption }}</p>
     </div>
     <div class="foot">
-      Illustrated timing · 6× slower
-      <NuxtLink to="/playground?example=ticks">Try the stream →</NuxtLink>
+      {{ reduced ? 'Illustrated timing · step by step' : 'Illustrated timing · 6× slower' }}
+      <NuxtLink to="/playground?example=ticks">Playground example →</NuxtLink>
     </div>
   </section>
 </template>

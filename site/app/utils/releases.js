@@ -4,7 +4,24 @@ const highlights = {
   unreleased: {
     title: 'Unreleased changes',
     points: [],
-    guide: ['JSON dictionaries', '/docs/api#dictionaries'],
+  },
+  '0.0.9': {
+    title: 'ASGI startup in virtual environments',
+    points: [
+      'The launcher finds the standard library for the Python interpreter running your app.',
+      'This fixes missing _socket errors on affected CPython 3.12 and 3.13 builds.',
+      'The PyPI wheel includes the changes from v0.0.8, which shipped on conda only.',
+    ],
+    guide: ['ASGI startup', '/docs/asgi#how-startup-works'],
+  },
+  '0.0.8': {
+    title: 'Memory budgets, native dictionaries and HTTP/2-only listeners',
+    points: [
+      'Workers can close large connections when memory usage crosses a shared threshold.',
+      'Dict[String, T] now works with JSON encoding, validation and OpenAPI schemas.',
+      'Set h1 = false to reserve a TCP listener for HTTP/2.',
+    ],
+    guide: ['Memory budget', '/docs/deploying#memory'],
   },
   '0.0.7': {
     title: 'Lighter connections and faster templates',

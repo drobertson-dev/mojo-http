@@ -7,18 +7,18 @@ const protocols = [
   {
     name: 'HTTP/1.1',
     transport: 'TCP',
-    a: 'First',
+    a: 'Request 1',
     delay:
       'Piece 1 arrives late. The browser must finish reading the first response before it can deliver the greeting on this connection.',
-    b: 'Second',
-    note: 'Responses on one connection stay in request order. The greeting waits until the longer response finishes.',
+    b: 'Request 2',
+    note: 'Even with HTTP/1.1 pipelining, the server sends responses in request order. The greeting waits for all five pieces.',
   },
   {
     name: 'HTTP/2',
     transport: 'TCP',
     a: 'Stream 1',
     delay:
-      'A TCP packet carrying piece 1 arrives late. The greeting follows it in the TCP byte stream, so the browser has to wait for the gap to close.',
+      'TCP delivers bytes in order. Here the greeting follows piece 1 in the byte stream, so the delay on stream 1 holds up stream 3 too.',
     b: 'Stream 3',
     note: 'HTTP/2 interleaves frames. The greeting can finish on stream 3 while stream 1 is still open. Both use the same TCP connection.',
   },
@@ -29,22 +29,34 @@ const protocols = [
     delay:
       'A QUIC packet carrying only piece 1 arrives late. Stream 0 waits, but the browser can deliver the greeting on stream 4 as soon as it arrives.',
     b: 'Stream 4',
-    note: 'QUIC carries each response on its own stream. A gap on stream 0 does not require stream 4 to wait for those missing bytes.',
+    note: 'QUIC delivers each stream in order. Stream 4 can finish while stream 0 is still receiving pieces.',
   },
 ]
 const protocol = computed(() => protocols[selected.value])
 const layers = [
   {
     name: 'Typed API',
-    modules: ['mojo_http.api', 'mojo_http.http', 'mojo_http.net', 'mojo_http.runtime'],
+    modules: [
+      'Your route',
+      'mojo_http.api',
+      'mojo_http.http',
+      'mojo_http.net',
+      'mojo_http.runtime',
+    ],
     detail:
       'The API layer validates inputs and serializes the result. The HTTP layer handles the request and response.',
   },
   {
     name: 'Python ASGI',
-    modules: ['CPython + ASGI', 'mojo_http.asgi', 'mojo_http.http', 'mojo_http.runtime'],
+    modules: [
+      'Python app',
+      'mojo_http.asgi',
+      'mojo_http.http',
+      'mojo_http.net',
+      'mojo_http.runtime',
+    ],
     detail:
-      'The bridge passes ASGI events to your Python app. The HTTP server and worker stay in Mojo.',
+      'The bridge exchanges ASGI events with your Python app. In inline mode, the Python event loop also drives the Mojo HTTP executor on the same thread.',
   },
   {
     name: 'TCP only',
@@ -73,12 +85,12 @@ const tasks = [
   {
     where: [1, 3],
     action: 'Resume A',
-    text: 'The socket becomes readable. Its notification puts A back on the ready queue.',
+    text: 'The poller reports readable data. The executor puts A back on the ready queue.',
   },
   {
     where: [0, 3],
     action: 'Finish A',
-    text: 'The worker resumes A. The read tries again and gets the bytes it was waiting for.',
+    text: 'The worker resumes A, which can now read the available bytes.',
   },
   {
     where: [3, 3],
@@ -163,7 +175,9 @@ function drain() {
       </div>
       <figcaption aria-live="polite">
         {{ delayed ? protocol.delay : protocol.note }}
-        <span>Illustration of one connection. No network requests are sent.</span>
+        <span
+          >Illustrated delivery to the client. Each row is one response. Spacing is schematic.</span
+        >
       </figcaption>
     </template>
     <template v-else-if="figure === 'layers'">
@@ -187,7 +201,10 @@ function drain() {
           ><small v-if="name.endsWith('runtime')">Worker</small>
         </div>
       </div>
-      <figcaption aria-live="polite">{{ layer.detail }}</figcaption>
+      <figcaption aria-live="polite">
+        {{ layer.detail }}
+        <span>Selected layers for a TCP connection. HTTP/3 uses QUIC over UDP.</span>
+      </figcaption>
     </template>
     <template v-else-if="figure === 'executor'">
       <div class="heading">
@@ -217,6 +234,7 @@ function drain() {
       </div>
       <figcaption aria-live="polite">
         <b>{{ selected + 1 }} / {{ tasks.length }}</b> {{ task.text }}
+        <span>This example follows a socket read with epoll on Linux.</span>
       </figcaption>
     </template>
     <template v-else-if="figure === 'buffers'">
@@ -356,8 +374,12 @@ strong {
 .long {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  width: 72%;
+  gap: 2%;
+}
+/* Five equal pieces occupy 58% of the lane. A gap before piece 1
+   moves everything after it on the same ordered byte stream. */
+.delayed {
+  --delay: 14%;
 }
 .long::before,
 .short::before {
@@ -375,7 +397,7 @@ strong {
   position: relative;
   display: block;
   text-align: center;
-  min-width: 12%;
+  flex: 0 0 10%;
   border: 1px solid #886d3b;
   background: #282216;
   color: var(--gold);
@@ -384,14 +406,14 @@ strong {
   padding: 5px 0;
 }
 .short b {
-  left: 76%;
-  width: 24%;
+  left: calc(60% + var(--delay, 0%));
+  width: 26%;
   color: #e5e5e5;
   border-color: #565656;
   background: #292929;
 }
 .multiplex b {
-  left: 11%;
+  left: 23%;
 }
 .delay {
   display: flex;
@@ -408,12 +430,12 @@ strong {
   accent-color: var(--gold);
 }
 .delayed .long b:nth-child(2) {
-  margin-left: 32%;
+  margin-left: var(--delay);
   background: var(--gold);
   color: #20180c;
 }
 .held b {
-  left: 45%;
+  left: calc(23% + var(--delay));
 }
 .stack {
   display: grid;
@@ -421,7 +443,8 @@ strong {
   gap: 6px;
 }
 .stack div {
-  width: min(calc(72% + 7% * var(--level)), 430px);
+  width: calc(68% + 8% * var(--level));
+  max-width: calc(380px + 38px * var(--level));
   padding: 8px 14px;
   border: 1px solid #393939;
   border-radius: 6px;

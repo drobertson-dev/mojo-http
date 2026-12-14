@@ -1,6 +1,7 @@
 // Run against the actual deployment output, including links in rendered Markdown.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { containerBudget } from '../app/utils/memory.js'
 import { examples } from '../app/utils/playground.js'
 import { protocols, tiles } from '../app/utils/race.js'
 import { data, capacity, observed } from '../app/utils/measurements.js'
@@ -44,6 +45,20 @@ for (const [route, page] of documents) {
   for (const href of page.links) checkLink(route, href)
 }
 for (const entry of search) checkLink('Search', entry.path)
+// Keep the interactive memory diagram consistent with tests/platform/test_memory.mojo.
+for (const [limit, held, threshold] of [
+  [4096, 0, 3072],
+  [4096, 3200, 3840],
+  [768, 0, 512],
+  [512, 300, 406],
+  [512, 512, 512],
+]) {
+  assert.deepEqual(containerBudget(limit, held), {
+    threshold,
+    reserve: limit - threshold,
+    room: threshold - held,
+  })
+}
 // The benchmark cards summarise the local runs in the protocol guide.
 const report = read('../../docs/PROTOCOLS.md').split('## HttpArena checks')[1].split('\n## ')[0]
 const suites = [...report.matchAll(/\| (\d+) \/ (\d+) \|/g)]
