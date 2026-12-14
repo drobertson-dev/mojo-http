@@ -4422,20 +4422,40 @@ pass with it, none fail):
 | WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. *Since `94fb084` the server ends its side once the close frame is out: 244 of 244.* |
 | HTTP/3 | h3spec v0.1.15 | 54 of 85 | The server refuses or ignores what it should, but does not close with the error the standard names: eight transport cases (reserved bits, a frame on a stream of the wrong kind, a packet with no frames) and twenty-three HTTP/3 and QPACK ones (malformed requests answered instead of reset, critical streams, push identifiers). |
 
-The entry subscribed to the first two when this was measured, and takes
-the WebSocket suite too since its close was put right. HTTP/3 is the work
-left: give its and QUIC's refusals their error codes.
+The entry subscribed to the first two when this was measured. Since then
+each miss has been put right, and the entry takes all four suites. On the
+commit that added the last of them (`7c82359`, upstream's validator 161
+checks passed and none failed):
 
-Http11Probe's 170 passes hold fifteen it marks as warnings: answers the
-standard allows and the probe would rather were stricter or kinder. The
-ones worth a change: a chunk extension that is a bare semicolon, has a
-character no token has, or is white space with no semicolon is read as an
-extension where a refusal is safer (three cases); one empty line before
-the request line is refused where the standard says to skip it;
-`OPTIONS *` is answered 404; an unknown method 405 where 501 says it
-better; an empty `Host` beside an absolute-form target is refused though
-the target carries the authority; a `Transfer-Encoding` that begins with
-a comma is 501 where it is 400's.
+| Suite | Passed | What changed |
+|---|---:|---|
+| HTTP/1.1 | 170 of 170 | The chunk size above; and eight of the probe's fifteen warnings, below. |
+| HTTP/2 | 146 of 146 | The entry's port 8082, which the h2c profiles alone use, is a listener for HTTP/2 alone (`ServerConfig.h1` off): what doesn't open with the preface is closed. A port shared with HTTP/1.1 still answers it as HTTP/1.1, which is right for it. |
+| WebSocket | 244 of 244 | The server ends its side after a failure. Four cases (6.4.1 to 6.4.4) are "non-strict": text that stops being UTF-8 partway is failed, though not at the byte where it does. |
+| HTTP/3 | 85 of 85 | QUIC's and HTTP/3's refusals carry the errors the standards name: a malformed request is reset with H3_MESSAGE_ERROR where it was answered 400, critical streams and control frames are held to their rules, trailers are read and checked. |
+
+Http11Probe's 170 passes held fifteen it marks as warnings: answers the
+standard allows and the probe would rather were stricter or kinder. Eight
+were worth a change and are gone: a chunk extension that is a bare
+semicolon, has a character no token has, or is white space with no
+semicolon is refused (three cases); one empty line before the request
+line is skipped; `OPTIONS *` is answered 204; an unknown method 501; an
+empty `Host` beside an absolute-form target is accepted, the target
+carrying the authority; a `Transfer-Encoding` that begins with a comma is
+400. Seven stay, as answers this server means: two `Content-Type` fields
+are the application's to judge; a 100 KB method is a head too large (431)
+before it is a bad method; `%00` and `%0d%0a` in a path are valid escapes
+of a path that isn't there (404), and nothing here decodes a path into a
+header; `Content_Length` and `Transfer_Encoding` are fields of their own,
+passed on as sent and never read as the framing fields; and a WebSocket
+upgrade of another version is not an upgrade, so the route answers as it
+does any GET, where the probe would like a 426.
+
+An independent read of the HTTP/3 changes found two older faults beside
+them, both fixed with them: the server's control stream was dropped once
+its SETTINGS were acknowledged, so a graceful shutdown's GOAWAY was never
+sent; and a stream the client reset never gave its unread bytes back to
+the connection's flow control.
 
 ### The resilience suite
 

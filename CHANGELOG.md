@@ -43,6 +43,79 @@
   (RFC 6455 7.1.1: the server closes first) and drops what still arrives
   until the client closes. The Autobahn testsuite judged those closes
   "failed by client" in 117 cases; it judges every one OK.
+- **A listener can speak HTTP/2 alone: `h1 = false`.** `ServerConfig.h1`
+  (the settings file's `h1`) turns HTTP/1.1 off where HTTP/2 is on. In
+  cleartext such a listener takes HTTP/2 by prior knowledge and closes a
+  connection that doesn't open with its preface, with no answer; over TLS
+  it offers `h2` alone. It is for a gRPC service, or a backend that a
+  proxy reaches over h2c, where an HTTP/1.1 parser on the port is surface
+  with no use. A port shared with HTTP/1.1, the default, answers a bad
+  preface as the HTTP/1.1 request it then is, which is why h2spec's one
+  case of an invalid preface failed on HttpArena's cleartext HTTP/2 port:
+  the entry's listener there is now HTTP/2 alone, as its TLS port for the
+  HTTP/1.1 profiles is HTTP/1.1 alone, and h2spec passes all 146.
+- **HTTP/3 and QUIC: refusals carry the errors the standards name.**
+  h3spec, the conformance suite HttpArena runs, passed 54 of its 85 cases:
+  the server refused or ignored what it should, without the error code
+  asked for. It passes all 85.
+  - A malformed request (a pseudo-header missing, repeated or out of
+    place, an upper-case field name, a connection-specific field, no
+    authority for an `http` or `https` target) was answered 400. It is
+    reset with H3_MESSAGE_ERROR, as RFC 9114 4.1.2 has it, and counts
+    against the connection's allowance of requests given up. **This
+    changes what a client sees.**
+  - Trailers are read as one field section after the body and checked as
+    the head is; they were skipped unread.
+  - The control stream and QPACK's streams are held to their rules: a
+    second of a kind, one that closes, frames that may not be there, push
+    IDs where there are no pushes, and QPACK instructions that a table of
+    capacity 0 cannot be sent each close the connection with their own
+    error. An unknown control frame is read past as it arrives, with no
+    limit to hold.
+  - QUIC checks a packet's reserved header bits once it is authenticated,
+    refuses a packet with no frames, and answers a frame for a stream of
+    the wrong direction with STREAM_STATE_ERROR.
+- **HTTP/3: a graceful shutdown's GOAWAY is sent.** The server's control
+  stream was forgotten once its SETTINGS were acknowledged, so the GOAWAY
+  written to it on shutdown went nowhere: clients learned of the shutdown
+  only from requests refused with H3_REQUEST_REJECTED, which they could
+  retry, and from the close. A one-way stream of the server's now lasts
+  until the server ends it.
+- **QUIC: a stream the client resets gives its window back.** The bytes a
+  reset stream had left to read stayed counted against the connection's
+  flow control for good, so a client that abandoned uploads partway lost
+  that much of its 16 MiB window each time and in the end could send
+  nothing. They are returned at the reset.
+- **HTTP/3: a DATA frame of no bytes that ends a request is taken as
+  one.** Arriving while a handler had 256 KiB of the body still to read,
+  with the stream's end behind it, it closed the connection with
+  H3_FRAME_ERROR.
+- **HTTP/1.1: eight answers the standard prefers.** Http11Probe, the
+  conformance suite HttpArena runs, passed every scored case and marked
+  these as warnings: answers the standard allows where it would rather
+  see another.
+  - A request's chunk extensions are held to their grammar: a bare
+    semicolon, a character no token has, or white space with no extension
+    after it is a 400 (three cases). Responses read by the client and the
+    proxy are as lenient as they were.
+  - One empty line before a request line is skipped, as RFC 9112 2.2 says
+    to (it was a 400); and an empty line left after a body no longer
+    counts as the start of a request, so an idle connection that ends in
+    one closes quietly and is not sent a 408.
+  - `OPTIONS *` is answered 204 by `Router`, with the methods it takes in
+    `Allow` (it was a 404), and is matched against no route.
+  - A method HTTP doesn't define and no route takes is a 501 (it was a
+    405). **This changes what a client sees.**
+  - An absolute-form target (`GET http://host/path`) names the request's
+    host, and the Host field beside it is ignored for it and may be empty
+    (an empty one was a 400). `header("host")` reads as the target's
+    authority there, the authority is held to the rule a Host is, and the
+    new `Request.host()` gives the request's host in either form:
+    `TrustedHost`, `HttpsRedirect` and the proxy use it. Their redirects
+    for such a request carry its path and query, where they repeated the
+    whole target.
+  - A `Transfer-Encoding` list with an empty element is a 400 (it was a
+    501).
 - **A chunk size of sixteen hex digits or more is answered 400.** The
   chunked decoder reads fifteen digits of size; more were answered 413.
   No chunk is an exabyte: the line is malformed. A size that fits and

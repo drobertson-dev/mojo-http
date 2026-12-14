@@ -32,15 +32,37 @@ with it.
     `tests/compat/request-targets.json`; HTTP/2's `:path` follows the same
     rules.
   - An absolute-form target's path is what follows the authority, or `/`
-    when nothing does; the target as sent stays in `target()`, and the
-    headers (Host included) stay as sent. CONNECT's authority-form has no
-    path or query. The shared cases are
-    `tests/compat/request-target-forms.json`.
+    when nothing does; the target as sent stays in `target()`. Its
+    authority is a host and perhaps a port, by the rule a Host follows,
+    and it is the request's host: the Host field beside it is ignored for
+    it (RFC 9112 3.2.2) and may be empty there, though one that is no host
+    at all is still a 400. `header("host")` then reads as the target's
+    authority, so nothing that reads the field (a handler, an application
+    behind the ASGI bridge, the proxy) is told another host than the one
+    `TrustedHost` judged. `Request.host()` is the request's host in either
+    form. CONNECT's authority-form has no path or query. The shared cases
+    are `tests/compat/request-target-forms.json`.
+  - One empty line before a request line is skipped (RFC 9112 2.2: some
+    clients send a CR LF after a body), once the line after it has begun
+    to arrive; a second is a 400. Left alone after a body it starts no
+    request: the connection waits out its idle timeout and closes without
+    a 408.
+  - `OPTIONS *` asks about the server and is matched against no route:
+    `Router` answers 204 with the methods it takes in `Allow`. A method
+    HTTP doesn't define and no route takes is a 501 on a path the router
+    knows, where a known method no route takes there is a 405.
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
   decoder with size limits: 15 hex digits of chunk size, 8192 bytes of
   extension to a chunk, 32 trailer lines in 8192 bytes), and
-  `Expect: 100-continue`. A synchronous
+  `Expect: 100-continue`. A request's chunk extensions are held to their
+  grammar (RFC 9112 7.1.1: `;name`, `;name=token`, `;name="quoted"`, white
+  space around the semicolon and the equals sign): a bare semicolon, a
+  character no token has or white space with no extension after it is a
+  400, since another server reading the same bytes may not read them the
+  same way. A response's, read by the client and the proxy, are dropped
+  whatever they hold but a control character. A `Transfer-Encoding` list
+  with an empty element is a 400. A synchronous
   handler gets the body buffered up to `max_body`. An async handler reads
   it as it arrives, with no size limit.
 - **Connections:**
@@ -109,7 +131,12 @@ with it.
 
 - **Getting there:** ALPN `h2` over TLS, offered first; or the connection
   preface in cleartext (prior knowledge). Both share their port with
-  HTTP/1.1.
+  HTTP/1.1, unless `ServerConfig.h1` is off: the listener then speaks
+  HTTP/2 alone (a gRPC service, a backend behind a proxy that speaks
+  h2c). In cleartext a connection that doesn't open with the preface is
+  closed with no answer (RFC 9113 3.4: it is not using HTTP/2), where the
+  shared port answers it as the HTTP/1.1 request it then is; over TLS
+  `h2` is the one protocol offered.
 - **HPACK** (RFC 7541): decoding into one buffer without allocating per
   field. Responses are indexed in the dynamic table, except cookie and
   authorization values. Huffman coding is used when it's shorter.
@@ -183,7 +210,8 @@ with it.
 - **Requests:** `:method` is a token, as in an HTTP/1.1 request line; a
   Host field names the same host as `:authority` (compared without regard
   to case), and there is at most one. Anything else is malformed
-  (RST_STREAM(PROTOCOL_ERROR); a 400 over HTTP/3).
+  (RST_STREAM(PROTOCOL_ERROR); a stream reset with H3_MESSAGE_ERROR over
+  HTTP/3).
 - **Shutdown:** a GOAWAY, then the streams in progress finish. DATA for
   streams above our GOAWAY's last stream ID is dropped (RFC 9113, 6.8).
 - **Extended CONNECT (RFC 8441):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 is
@@ -235,9 +263,26 @@ with it.
   qpack-table`).
 - **Streams and frames:** the control streams with SETTINGS first; HTTP/2's
   frame types and settings refused; a request's DATA before HEADERS, or a
-  frame cut off by the stream's end, closes the connection; a malformed
-  request gets a 400, one with fields over `max_head` a 431 (larger than a
-  HEADERS frame may be: H3_EXCESSIVE_LOAD).
+  frame cut off by the stream's end, closes the connection; a request with
+  fields over `max_head` gets a 431 (larger than a HEADERS frame may be:
+  H3_EXCESSIVE_LOAD).
+  - A malformed request (RFC 9114 4.1.2: a pseudo-header missing, repeated
+    or after a field, an upper-case name, a connection-specific field, no
+    authority for an `http` or `https` target, a body that disagrees with
+    its `content-length`) is reset with H3_MESSAGE_ERROR, and the
+    connection goes on. Trailers are one field section after the body,
+    checked the same way and then dropped; DATA after them, or HEADERS on
+    an accepted WebSocket's stream, is H3_FRAME_UNEXPECTED.
+  - The control stream and QPACK's two are critical: a second of a kind is
+    H3_STREAM_CREATION_ERROR, one that ends or is reset (or ours refused
+    with STOP_SENDING) H3_CLOSED_CRITICAL_STREAM. On the control stream an
+    unknown frame is read past as it comes, whatever its length; SETTINGS
+    or a frame with a push ID declared longer than 16 KiB is
+    H3_EXCESSIVE_LOAD; CANCEL_PUSH, a MAX_PUSH_ID that goes down and a
+    GOAWAY that goes up are H3_ID_ERROR (there are no pushes to name). With
+    a table capacity of 0, the only encoder instruction there can be is
+    setting that capacity and the only decoder one a stream's
+    cancellation: another is QPACK's own error.
 - **Extended CONNECT (RFC 9220):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1,
   and WebSockets on request streams, as over HTTP/2
   ([WebSockets](#websockets-rfc-6455)).
@@ -247,8 +292,9 @@ with it.
   of them do. A client may give up 256 requests the server was working
   on at once and 128 a second after, as over HTTP/2; past that the
   connection closes with H3_EXCESSIVE_LOAD. A request the server resets
-  because of what the client sent (a body shorter or longer than its
-  `content-length`: H3_MESSAGE_ERROR) counts as one the client gave up,
+  because of what the client sent (a malformed head or trailers, a body
+  shorter or longer than its `content-length`: H3_MESSAGE_ERROR) counts
+  as one the client gave up,
   as a stream error does over HTTP/2: its handler was started and
   stopped all the same.
 - **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
@@ -306,9 +352,18 @@ reverse proxy (below). Plain and under ASAN.
   the handshake carries every CRYPTO byte not yet acknowledged, at both levels;
   after it, a probe with nothing new to carry is a PING.
 - **Streams:** reassembled in order within the flow control limits we set,
-  which move on as the application reads; ours kept until acknowledged;
+  which move on as the application reads; ours kept until acknowledged,
+  and a one-way stream of ours until we end it (HTTP/3's control stream
+  lasts the connection);
   RESET_STREAM both ways (a stream reset stays until its RESET_STREAM is
-  acknowledged; STOP_SENDING is answered with one). A client's stream
+  acknowledged; STOP_SENDING is answered with one). What a stream had left
+  to read when the client reset it goes back to the connection's window
+  at once. A frame for a stream of the wrong direction or initiator
+  (STREAM or RESET_STREAM on one of ours, MAX_STREAM_DATA or STOP_SENDING
+  on a receive-only one or on one of ours not opened) is
+  STREAM_STATE_ERROR. A packet whose reserved header bits are set once
+  its protection is off, or that carries no frame, is PROTOCOL_VIOLATION.
+  A client's stream
   numbered below the highest it
   has opened is taken when it comes late (reordered, or its first packet
   lost and sent again: RFC 9000 3.2); only the streams that were here and
