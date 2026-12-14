@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.9 (2026-12-14)
 
 ### The ASGI launcher starts on Python builds with separate extension modules
 
