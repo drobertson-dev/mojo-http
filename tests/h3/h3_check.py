@@ -41,6 +41,7 @@ from aioquic.quic.events import ConnectionTerminated, StreamReset
 
 H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
+H3_MESSAGE_ERROR = 0x10E
 RFC = open("tests/h3/data/rfc9204.txt", "rb").read()
 """Served from /s/ (Static's cache: sent by reference) and /u/ (no cache:
 read from the file into the stream)."""
@@ -560,7 +561,7 @@ async def bad_qpack(port):
 async def method_and_host(port):
     """A `:method` that is not a token, and a Host that names another host
     than `:authority` (or comes twice), make a request malformed over
-    HTTP/3 as over HTTP/2: each is answered 400 and no handler sees it.
+    HTTP/3 as over HTTP/2. HTTP/3 resets the request stream before dispatch.
     What forwards a request writes its method into a request line, and
     what routes by one name must not answer by the other."""
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
@@ -568,7 +569,7 @@ async def method_and_host(port):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
         for bad in (b"G ET", b"GET /other HTTP/1.1\r\nX: y", b"GET\t", b"G(E)T", b""):
             r = await c.request(bad, b"/hello")
-            check(r.get("headers", {}).get(":status") == "400", f"a method of {bad!r}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a method of {bad!r} resets the stream")
         r = await c.request(b"PURGE", b"/hello")
         check(r.get("headers", {}).get(":status") not in (None, "400"), "a method that is a token, known or not, is no malformed request")
         for hosts, what in (((b"other.example",), "another host than :authority"),
@@ -576,7 +577,11 @@ async def method_and_host(port):
                             ((b"localhost", b"localhost"), "twice, the same"),
                             ((b"localhost", b"other.example"), "twice, the second another")):
             r = await c.request(b"GET", b"/hello", extra=[(b"host", h) for h in hosts])
-            check(r.get("headers", {}).get(":status") == "400", f"a Host {what}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a Host {what} resets the stream")
+        for name, value in ((b":method", b"GET"), (b":status", b"200"), (b"connection", b"close"),
+                            (b"te", b"gzip"), (b"content-length", b"bad"), (b"content-length", b"1")):
+            r = await c.request(b"GET", b"/hello", extra=[(name, value)])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid {name!r} {value!r} resets only the request")
         r = await c.request(b"GET", b"/hello", extra=[(b"host", b"LocalHost")])
         check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "a Host that is :authority in another case: answered")
         r = await c.request(b"GET", b"/hello")
@@ -859,12 +864,12 @@ async def main(port):
         r = await c.request(b"GET", b"/nope")
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         # A host that is no host and port (RFC 9110 7.2) makes the request
-        # malformed, which HTTP/3 answers (RFC 9114 4.1.2).
+        # malformed, which HTTP/3 resets (RFC 9114 4.1.2).
         # So does an IP literal holding what no address does: a field
         # value's bytes are any bytes (RFC 9110 5.5).
         for bad in (b"one two", b"user@localhost", b"localhost:bad", b"localhost/path", b"", b"[\x80.]", b"[::\xbf.1]:443"):
             r = await c.request(b"GET", b"/hello", extra=[(b"host", bad)])
-            check(r.get("headers", {}).get(":status") == "400", f"a host of {bad!r}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a host of {bad!r} resets the stream")
         # Middleware (tests/h3/h3_server.mojo's `Seen`): `on_head` before a
         # buffered response's HEADERS and before a streamed one's; its own
         # answer; and nothing on what Static serves, which never reaches it.

@@ -148,7 +148,7 @@ comptime _POOL_MAX = 256
 comptime _RESET_BURST = 256
 comptime _RESET_RATE = 128
 """A client's resets of requests we were still working on (RESET_STREAM, STOP_SENDING),
-and the resets it makes us send (a body that disagrees with its content-length): this
+and the resets it makes us send (a malformed request): this
 many at once, and this many a second, as over HTTP/2 (Rapid Reset); past that the
 connection closes with H3_EXCESSIVE_LOAD."""
 
@@ -650,7 +650,7 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
 
 
 def _simple(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
-    """An error response from the server itself (400, 413, 431, 500)."""
+    """An error response from the server itself (413, 431, 500, 501)."""
     var sc = _conn(hs[].ctx)
     sc[].status = code
     sc[].streaming = False
@@ -786,9 +786,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     var expect = -1
     if not build_request_head(sc, h[].fields, expect):
         _resolve_none(hs)
-        hs[].answered_early = not hs[].fin
-        _simple(h, q, hs, 400)  # malformed (RFC 9114 4.1.2): answered, not reset
-        return 0
+        return _broken(h, q, hs)
     if sc[].ext_connect == EXT_OTHER:
         _resolve_none(hs)
         hs[].answered_early = not hs[].fin
@@ -797,8 +795,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     hs[].expect = expect
     if hs[].fin and expect > 0:
         _resolve_none(hs)
-        _simple(h, q, hs, 400)  # a content-length without the body
-        return 0
+        return _broken(h, q, hs)
     _resolve_endpoint(hs[].ctx)
     if sc[].endpoint.is_task():
         _start_task(h, q, hs)
@@ -821,26 +818,18 @@ def _resolve_none(hs: H3StreamPtr):
     _req_begin(hs[].ctx)
 
 
-comptime _BROKEN = -1
-"""`_on_body`: the request is over (reset by us); the rest of its stream is dropped."""
-
-
 def _broken(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
-    """A request whose body disagrees with its content-length (RFC 9114 4.1.2): our side
-    is reset with H3_MESSAGE_ERROR, and it is counted as a reset of the client's. A
-    client that makes the server reset its requests starts and stops as many handlers
-    as one that resets them itself, and is held to the same rate, as over HTTP/2 (else
-    the limit is passed by not sending RESET_STREAM). _BROKEN, or H3_EXCESSIVE_LOAD past
-    the allowance."""
+    """Malformed fields or a body that disagrees with content-length
+    (RFC 9114 4.1.2). Reset the response and charge the same allowance
+    as a client reset. Return a connection error only past that limit."""
     _abandon(h, q, hs, H3_MESSAGE_ERROR)
     if not _spend_reset(h):
         return H3_EXCESSIVE_LOAD
-    return _BROKEN
+    return 0
 
 
 def _on_body(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, data: Int, n: Int) -> Int:
-    """DATA bytes for the request: 0, _BROKEN if they break it (reset), or a
-    connection error."""
+    """DATA bytes for the request: 0, or a connection error."""
     if hs[].answered_early or hs[].finished or hs[].ctx == 0:
         return 0  # dropped
     var sc = _conn(hs[].ctx)
@@ -865,8 +854,7 @@ def _on_fin(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         return 0
     var sc = _conn(hs[].ctx)
     if hs[].expect >= 0 and hs[].body != hs[].expect and not hs[].answered_early:
-        var code = _broken(h, q, hs)
-        return 0 if code == _BROKEN else code
+        return _broken(h, q, hs)
     if hs[].task:
         sc[].body_done = True
         _wake_waiter(hs, _ctx(sc[].ctx)[].executor)
@@ -881,6 +869,13 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
     error."""
     while True:
         var avail = q[].stream_readable(i)
+        if hs[].finished and q[].streams[i].reset_code >= 0:
+            # No more frames or handlers for a reset response. Return
+            # credit even when the request ends in a partial frame.
+            if avail > 0:
+                q[].stream_consume(i, avail)
+            hs[].fin = q[].stream_finished(i)
+            return 0
         if avail == 0:
             break
         var p = q[].stream_read_ptr(i)
@@ -919,14 +914,13 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
         elif hs[].frame_type == H3_DATA:
             var code = _on_body(h, q, hs, p, take)
             if code != 0:
-                q[].stream_consume(i, take)
-                return 0 if code == _BROKEN else code
+                return code
         q[].stream_consume(i, take)
         hs[].frame_left -= take
         if hs[].frame_left == 0:
             var t = hs[].frame_type
             hs[].frame_type = -1
-            if t == H3_HEADERS and hs[].block.cap > 0 and not hs[].headers_done:
+            if t == H3_HEADERS and not hs[].headers_done:
                 var code = _on_headers(h, q, hs)
                 if code != 0:
                     return code
