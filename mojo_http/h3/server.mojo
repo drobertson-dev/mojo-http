@@ -763,36 +763,6 @@ def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     _join(h, sc[].stream_task)
 
 
-def _valid_origin(sc: ConnPtr, fields: List[Int]) -> Bool:
-    """HTTP and HTTPS require a nonempty authority or Host (RFC 9114
-    4.3.1). `build_request_head` has already validated both values and
-    supplied Host from :authority when necessary."""
-    var base = sc[].inbuf.ptr()
-    for k in range(0, len(fields), 4):
-        var name = base + fields[k]
-        if _b(name) != 0x3A:
-            break  # past the pseudo-headers
-        if fields[k + 1] != 7 or not eq_ignore_case(name, 7, ":scheme"):
-            continue
-        var scheme = base + fields[k + 2]
-        var n = fields[k + 3]
-        if eq_ignore_case(scheme, n, "https") or eq_ignore_case(scheme, n, "http"):
-            ref headers = sc[].head.headers
-            for j in range(0, len(headers), 4):
-                if eq_ignore_case(base + headers[j], headers[j + 1], "host"):
-                    return True
-            return False
-        # Another URI scheme can omit the authority (RFC 3986 3.1).
-        for j in range(n):
-            var c = _b(scheme + j)
-            if 65 <= c <= 90 or 97 <= c <= 122:
-                continue
-            if j == 0 or not (48 <= c <= 57 or c == 43 or c == 45 or c == 46):
-                return False
-        return n > 0
-    return True  # a CONNECT without :scheme
-
-
 def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     """The request's HEADERS are in: 0, or a connection error."""
     var env = EnvPtr(unsafe_from_address=h[].env)
@@ -817,7 +787,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         _simple(h, q, hs, 431)
         return 0
     var expect = -1
-    if not build_request_head(sc, h[].fields, expect) or not _valid_origin(sc, h[].fields):
+    if not build_request_head(sc, h[].fields, expect, True):
         _resolve_none(hs)
         return _broken(h, q, hs)
     if sc[].ext_connect == EXT_OTHER:
@@ -861,6 +831,7 @@ def _broken(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     return 0
 
 
+@no_inline
 def _on_trailers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     """Check the final field section without changing any request or
     body bytes a handler might still be reading (RFC 9114 4.1 and 4.2)."""

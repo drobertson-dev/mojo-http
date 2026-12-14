@@ -556,6 +556,18 @@ def _b(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
 
 
+def _is_scheme(p: Int, n: Int) -> Bool:
+    """A URI scheme (RFC 3986 3.1): a letter, then letters, digits, "+",
+    "-" and ".". One that isn't http's may have no authority."""
+    for j in range(n):
+        var c = _b(p + j)
+        if 65 <= c <= 90 or 97 <= c <= 122:
+            continue
+        if j == 0 or not (48 <= c <= 57 or c == 43 or c == 45 or c == 46):
+            return False
+    return n > 0
+
+
 def _eq(addr: Int, n: Int, lit: StringSpan) -> Bool:
     """Exact (case-sensitive) comparison with a literal."""
     if n != lit.byte_length():
@@ -1062,7 +1074,7 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     return ok
 
 
-def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> Bool:
+def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http3: Bool = False) -> Bool:
     """A request's decoded fields (bytes in the context's inbuf, four Ints
     each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
     shares (RFC 9113 8.2-8.3, RFC 9114 4.2-4.3): pseudo-headers first and
@@ -1070,6 +1082,10 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
     content-length (into `expect_out`, -1 if none), an `:authority` and a
     `host` that are a host and perhaps a port, as HTTP/1.1's Host must be
     (`host_valid`). False if malformed.
+
+    `http3`: HTTP/3 makes a rule of what HTTP/2 recommends (RFC 9114 4.3.1):
+    a request for an "http" or "https" URI names its origin, in `:authority`
+    or in Host; and a `:scheme` that is another is at least a scheme.
 
     The extended CONNECT (RFC 8441 4, RFC 9220 3): `:protocol` only on a
     CONNECT, which then has `:scheme` and `:path` as a GET does. For
@@ -1186,6 +1202,16 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int) -> B
         var mp = Int("GET".ptr()) if connect else base + f[unsafe_offset=4 * method + 2]
         var mn = 3 if connect else f[unsafe_offset=4 * method + 3]
         if not target_valid(po, f[unsafe_offset=4 * path + 3], mp, mn):
+            return False
+    if http3 and scheme >= 0:
+        # (Here, where what the request named is already known: asked of the
+        # head once built, it was a search of the fields for each request.)
+        var so = base + f[unsafe_offset=4 * scheme + 2]
+        var sn = f[unsafe_offset=4 * scheme + 3]
+        if _eq(so, sn, "https") or eq_ignore_case(so, sn, "https") or eq_ignore_case(so, sn, "http"):
+            if not host and authority < 0:
+                return False
+        elif not _is_scheme(so, sn):
             return False
     hd[].method_off = f[unsafe_offset=4 * method + 2]
     hd[].method_len = f[unsafe_offset=4 * method + 3]

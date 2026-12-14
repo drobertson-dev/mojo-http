@@ -239,6 +239,7 @@ def _string(t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut out: 
     return True
 
 
+@always_inline
 def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
     """Decode the field section at `p` (`n` bytes): field bytes onto `out`,
     four Ints per field onto `fields` (offsets from `out`'s base). QPACK_OK,

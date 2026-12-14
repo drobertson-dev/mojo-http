@@ -4451,6 +4451,17 @@ passed on as sent and never read as the framing fields; and a WebSocket
 upgrade of another version is not an upgrade, so the route answers as it
 does any GET, where the probe would like a 426.
 
+What the HTTP/3 changes cost a request was measured before they went in
+(HttpArena's baseline over HTTP/3, one connection a client thread, the
+server's own instructions a request): 17,530 before them, 18,130 with
+them, 17,610 after two changes. All of it came with one commit. Its check
+that a request names its origin searched the request's fields, where the
+function that builds the head has the answer in hand: the rule is checked
+there. And the field decoder, called from a second place for trailers,
+was no longer compiled into the request's path: it is again. The rate is
+the same within what runs differ by (1.31 to 1.32 million requests a
+second on both).
+
 An independent read of the HTTP/3 changes found two older faults beside
 them, both fixed with them: the server's control stream was dropped once
 its SETTINGS were acknowledged, so a graceful shutdown's GOAWAY was never
