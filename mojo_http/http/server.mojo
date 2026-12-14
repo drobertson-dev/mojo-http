@@ -2202,6 +2202,20 @@ comptime _CRLF_CRLF = UInt32(0x0A0D0A0D)
 def _in_head(ca: Int, c: ConnPtr, cfg: ServerConfig) -> Int:
     var p = c[].inbuf.read_ptr()
     var avail = c[].inbuf.readable()
+    if c[].scan == 0 and avail > 0:
+        var first = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
+        if first[] == UInt8(13):
+            # Empty lines before a request line are skipped (RFC 9112 2.2):
+            # some clients send one after a body. CR LF only, and the head
+            # still starts the buffer, for what points into it.
+            var skip = 0
+            while skip + 1 < avail and first[unsafe_offset=skip] == UInt8(13) and first[unsafe_offset=skip + 1] == UInt8(10):
+                skip += 2
+            if skip > 0:
+                c[].inbuf.consume(skip)
+                c[].inbuf.compact()
+                p = c[].inbuf.read_ptr()
+                avail = c[].inbuf.readable()
     var undecided = False
     if c[].h2_probe:
         var proto = _h2_probe(c)

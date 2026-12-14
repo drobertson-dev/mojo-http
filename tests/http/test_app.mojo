@@ -768,8 +768,22 @@ def test_router() raises:
     var missing = run_exchange(p, "GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     var empty_param = run_exchange(p, "GET /users/ HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     var head = run_exchange(p, "HEAD /users/5 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    # A method HTTP doesn't define and no route takes is not implemented, on
+    # a path the router knows; on one it doesn't, the path is the answer.
+    var unknown = run_exchange(p, "FOOBAR /users/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var unknown_nowhere = run_exchange(p, "FOOBAR /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var trace = run_exchange(p, "TRACE /users/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var star = run_exchange(p, "OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var options = run_exchange(p, "OPTIONS /users/1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
+    assert_true(unknown.startswith("HTTP/1.1 501 "), unknown)
+    assert_true(unknown.find("Allow:") == -1, unknown)
+    assert_true(unknown_nowhere.startswith("HTTP/1.1 404 "), unknown_nowhere)
+    assert_true(trace.startswith("HTTP/1.1 405 "), trace)  # known to HTTP, not taken here
+    assert_true(star.startswith("HTTP/1.1 204 "), star)
+    assert_true(star.find("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n") != -1, star)
+    assert_true(options.startswith("HTTP/1.1 405 "), options)
     assert_equal(body_of(user), "user 42")
     assert_equal(body_of(post), "user 42 post 7")
     assert_equal(body_of(rest), "rest=a/b/c.txt")

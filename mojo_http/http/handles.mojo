@@ -362,6 +362,25 @@ struct Request(TrivialRegisterPassable):
             c[].head.query_mark = i
         return c[].head.query_mark
 
+    def host(self) -> StringSpan[ImmUntrackedOrigin]:
+        """The host the request is for, with its port if it gave one: an
+        absolute-form target's authority, which the `Host` field gives way
+        to (RFC 9112 3.2.2), and otherwise the `Host` field's value
+        (`:authority`'s over HTTP/2 and HTTP/3)."""
+        var a = self._c()
+        if a == 0:
+            return _empty()
+        var c = _conn(a)
+        var p = c[].inbuf.ptr() + c[].head.target_off
+        var n = c[].head.target_len
+        if n > 0 and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+            var m = self.method()
+            var s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
+            if s > 0:
+                var scheme = 7 if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=4] == byte[":"]() else 8
+                return _view(p + scheme, s - scheme)  # after "http://" or "https://"
+        return self.header("host")
+
     def path(self) -> StringSpan[ImmUntrackedOrigin]:
         """The target's path, undecoded. In absolute-form it follows the
         authority, and is "/" when there is none; CONNECT's authority-form

@@ -14,9 +14,12 @@ slash is a different path), on the path without the query, and without
 percent-decoding (parameters are the raw bytes). Routes are tried in the
 order they were added; the first match wins. A GET route also answers
 HEAD. A path that some route matches with another method gets 405 with an
-`Allow` field (its methods, HEAD included where GET is) (or goes to the handler set with `method_not_allowed`, which
-finds the methods in `req.param("*allow")`); one that no route matches goes
-to the fallback (404 unless set with `fallback`).
+`Allow` field (its methods, HEAD included where GET is), or 501 if the
+method is none of HTTP's own and no route takes it anywhere (or goes to the
+handler set with `method_not_allowed`, which finds the methods in
+`req.param("*allow")`); one that no route matches goes to the fallback
+(404 unless set with `fallback`; `OPTIONS *` is answered 204 with the
+methods the server takes in general).
 
 Add every route before serving: each worker serves its own copy, so a
 route added to the original afterwards reaches no worker.
@@ -51,17 +54,49 @@ struct _Route(ImplicitlyCopyable, Movable):
     var endpoint: Endpoint
 
 
+comptime _METHODS = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+"""What `OPTIONS *` is told the server takes in general (RFC 9110 9.3.7)."""
+
+
 def _not_found(req: Request, res: Response):
+    if req.target() == "*":
+        # `OPTIONS *` asks about the server, not about a resource (the
+        # parser lets "*" through for OPTIONS alone).
+        res.status(204)
+        res.header("Allow", _METHODS)
+        return
     res.status(404)
     res.header("Content-Type", "text/plain")
     res.text("404 Not Found\n")
 
 
 def _method_not_allowed(req: Request, res: Response):
+    if req.param("*unknown") == "1":
+        # A method no route takes and the standard doesn't name is one the
+        # server doesn't implement, whatever the path (RFC 9110 9.1, 15.6.2).
+        res.status(501)
+        res.header("Content-Type", "text/plain")
+        res.text("501 Not Implemented\n")
+        return
     res.status(405)
     res.header("Allow", req.param("*allow"))
     res.header("Content-Type", "text/plain")
     res.text("405 Method Not Allowed\n")
+
+
+def _standard_method(p: Int, n: Int) -> Bool:
+    """One of the methods HTTP itself defines (RFC 9110 9.3, RFC 5789)."""
+    return (
+        _same(p, n, Int("GET".ptr()), 3)
+        or _same(p, n, Int("HEAD".ptr()), 4)
+        or _same(p, n, Int("POST".ptr()), 4)
+        or _same(p, n, Int("PUT".ptr()), 3)
+        or _same(p, n, Int("DELETE".ptr()), 6)
+        or _same(p, n, Int("PATCH".ptr()), 5)
+        or _same(p, n, Int("OPTIONS".ptr()), 7)
+        or _same(p, n, Int("CONNECT".ptr()), 7)
+        or _same(p, n, Int("TRACE".ptr()), 5)
+    )
 
 
 @always_inline
@@ -234,7 +269,9 @@ struct Router(App):
 
     def method_not_allowed(mut self, h: Handler):
         """Requests for a path that only other methods have (instead of the
-        plain 405). `req.param("*allow")` lists those methods."""
+        plain 405, or the 501 for a method that isn't a standard one and that
+        no route takes). `req.param("*allow")` lists those methods;
+        `req.param("*unknown")` is "1" for such a method."""
         self._tb()[].not_allowed = h
 
     def _keep(mut self, s: StringSpan) -> Int:
@@ -418,9 +455,21 @@ struct Router(App):
         if other >= 0:
             var r = self._tb()[].routes[other]
             req.add_param("*allow", _span(Int(self._tb()[].arena.unsafe_ptr()) + r.allow_off, r.allow_len))
+            if not _standard_method(mp, mn) and not self._takes(mp, mn):
+                req.add_param("*unknown", "1")
             return Endpoint.call(self._tb()[].not_allowed)
         self._remember(slot, mp, mn, p, n, -1)
         return self._tb()[].fallback
+
+    def _takes(self, mp: Int, mn: Int) -> Bool:
+        """Whether any route is for this method by name (a method of the
+        application's own, such as PURGE, is then one it implements)."""
+        var base = Int(self._tb()[].arena.unsafe_ptr())
+        for k in range(len(self._tb()[].routes)):
+            ref r = self._tb()[].routes[k]
+            if r.method_len > 0 and _same(base + r.method_off, r.method_len, mp, mn):
+                return True
+        return False
 
     def _forget_hits(mut self):
         for s in range(_HIT_SLOTS):

@@ -590,7 +590,7 @@ def _call_new(shared: Int, req: Request, got_body: Int, deadline_ns: Int) -> Int
     _put(out, " ")
     _put(out, _up_target(req))
     _put(out, " HTTP/1.1\r\nHost: ")
-    var host = req.header("host")
+    var host = req.host()
     if cfg.preserve_host and host.byte_length() > 0:
         _put(out, host)
     else:
@@ -1753,7 +1753,7 @@ def _x_request(w: _WorkerPtr, req: Request, websocket: Bool, mut length: Int) ra
     WebSocket's handshake keeps the subprotocols offered and leaves the
     key, version and extensions to the client that makes it."""
     ref cfg = w[].config
-    var host = req.header("host")
+    var host = req.host()
     var connection = req.header("connection")
     var headers = List[OutHeader]()
     var xff = String()

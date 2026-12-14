@@ -30,7 +30,7 @@ struct HttpsRedirect(Copyable, Middleware):
                 secure = False
         if secure:
             return True
-        var host = req.header("host")
+        var host = req.host()
         var colon = host.rfind(":")
         var name = host
         if colon >= 0 and (host[byte = colon + 1 :] == "80" or host[byte = colon + 1 :] == "443"):

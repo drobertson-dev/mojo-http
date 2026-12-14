@@ -322,6 +322,11 @@ def test_transfer_encoding_rules() raises:
     assert_equal(parse("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", h), -400)
     # codings we do not implement / cannot frame
     assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", h), -501)
+    # A list with an empty element is no framing to act on, with or without a length beside it.
+    for value in [", chunked", "chunked,", "chunked, ", ",chunked", "gzip,, chunked", " , ", ","]:
+        assert_equal(parse(String("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ", value, "\r\n\r\n"), h), -400, value)
+        assert_equal(parse(String("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ", value, "\r\nContent-Length: 23\r\n\r\n"), h), -400, value)
+    assert_true(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:  chunked \r\n\r\n", h) > 0)
     assert_equal(parse("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", h), -400)
 
 
@@ -396,6 +401,17 @@ def test_a_chunk_extension_has_a_length() raises:
     assert_equal(decode(String("5;") + "e" * 100000, 4096), "ERR400")
     # The digits before it have their own limit, as before.
     assert_equal(decode(String("00000000000005;") + "e" * 8192 + "\r\nhello\r\n0\r\n\r\n", 1000), "hello")
+
+
+def test_chunk_extensions() raises:
+    # Read as RFC 9112 7.1.1 has them, and dropped.
+    for ext in [";a", ";a=b", ";a=b;c", " ;a", "\t ; a = b ; c", ';a="q s"', ';a="x\\"y";b', ';a="";b=1', ";a;b;c=d"]:
+        assert_equal(decode(String("5", ext, "\r\nhello\r\n0\r\n\r\n"), 100), "hello", ext)
+        assert_equal(decode(String("5", ext, "\r\nhello\r\n0", ext, "\r\n\r\n"), 1), "hello", ext)
+    # What two parsers could cut differently is refused.
+    for ext in [";", " ", "\t", ";;a", ";a=", ";a= ", ";=b", ";bad[=x", ";a=b[", ";a b", ";a=b c", ';a="q', ';a="q"x', ";a ", ";a=b ", ';a="q" ', ";a\x01", ';a="\x01"', ";a=\x7f", " a"]:
+        assert_equal(decode(String("5", ext, "\r\nhello\r\n0\r\n\r\n"), 100), "ERR400", ext)
+        assert_equal(decode(String("5", ext, "\r\nhello\r\n0\r\n\r\n"), 1), "ERR400", ext)
 
 
 def test_chunked_errors() raises:

@@ -96,6 +96,8 @@ def handler(req: Request, res: Response):
         res.text(req.header("x-test"))
     elif path == "/method":
         res.text(req.method())
+    elif path == "/host":
+        res.text(req.host())
     elif path == "/big":
         var i = 0
         while i < 10_000:
@@ -689,6 +691,14 @@ def test_malformed_and_smuggling_rejected() raises:
     var no_host = run_exchange(p, "GET / HTTP/1.1\r\n\r\n")
     var v2 = run_exchange(p, "GET / HTTP/2.0\r\nHost: t\r\n\r\n")
     var gzip_te = run_exchange(p, "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")
+    var comma_te = run_exchange(
+        p, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: , chunked\r\nContent-Length: 23\r\n\r\nD\r\nhello-bananas\r\n0\r\n\r\n"
+    )
+    var bare_ext = run_exchange(p, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\r\nhello\r\n0\r\n\r\n")
+    var ws_size = run_exchange(p, "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n")
+    var good_ext = run_exchange(
+        p, "POST /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5 ; a=\"b c\"\r\nhello\r\n0\r\n\r\n"
+    )
     server.stop()
     _ = server.join()
     assert_true(bad_colon.startswith("HTTP/1.1 400 "), bad_colon)
@@ -697,6 +707,58 @@ def test_malformed_and_smuggling_rejected() raises:
     assert_true(no_host.startswith("HTTP/1.1 400 "), no_host)
     assert_true(v2.startswith("HTTP/1.1 505 "), v2)
     assert_true(gzip_te.startswith("HTTP/1.1 501 "), gzip_te)
+    # What two parsers could frame differently is refused, not guessed at.
+    assert_true(comma_te.startswith("HTTP/1.1 400 "), comma_te)
+    assert_true(bare_ext.startswith("HTTP/1.1 400 "), bare_ext)
+    assert_true(ws_size.startswith("HTTP/1.1 400 "), ws_size)
+    assert_equal(body_of(good_ext), "hello")
+
+
+def test_empty_lines_before_a_request_line_are_skipped() raises:
+    var server = start_server()
+    var p = server.port()
+    var one = run_exchange(p, "\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    var three = run_exchange(p, "\r\n\r\n\r\nGET /method HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    # After a body, between two requests of one connection, in one write.
+    var between = run_exchange(
+        p,
+        "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\r\nhi\r\nGET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    var bare_lf = run_exchange(p, "\nGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    var bare_cr = run_exchange(p, "\r\rGET / HTTP/1.1\r\nHost: t\r\n\r\n")
+    var only = run_exchange(p, "\r\n\r\n", 300)  # no request: nothing to answer
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(one), "Hello")
+    assert_equal(body_of(three), "GET")
+    assert_true(between.find("\r\n\r\nhiHTTP/1.1 200 OK") != -1, between)
+    assert_true(between.endswith("Hello"), between)
+    assert_true(bare_lf.startswith("HTTP/1.1 400 "), bare_lf)
+    assert_true(bare_cr.startswith("HTTP/1.1 400 "), bare_cr)
+    assert_equal(only, "")
+
+
+def test_the_host_of_a_request() raises:
+    var server = start_server()
+    var p = server.port()
+    var plain = run_exchange(p, "GET /host HTTP/1.1\r\nHost: c.example:81\r\nConnection: close\r\n\r\n")
+    # An absolute-form target carries the host, and the Host field gives way to it.
+    var absolute = run_exchange(p, "GET http://a.example:8080/host HTTP/1.1\r\nHost: b.example\r\nConnection: close\r\n\r\n")
+    var empty_beside = run_exchange(p, "GET https://a.example/host?x=1 HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n")
+    var no_path = run_exchange(p, "GET http://a.example HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n")
+    # Elsewhere an empty Host names nothing, and one that isn't a host is refused wherever it is.
+    var empty_alone = run_exchange(p, "GET /host HTTP/1.1\r\nHost: \r\n\r\n")
+    var bad_beside = run_exchange(p, "GET http://a.example/host HTTP/1.1\r\nHost: a b\r\n\r\n")
+    var missing_beside = run_exchange(p, "GET http://a.example/host HTTP/1.1\r\n\r\n")
+    server.stop()
+    _ = server.join()
+    assert_equal(body_of(plain), "c.example:81")
+    assert_equal(body_of(absolute), "a.example:8080")
+    assert_equal(body_of(empty_beside), "a.example")
+    assert_equal(body_of(no_path), "Hello")
+    assert_true(empty_alone.startswith("HTTP/1.1 400 "), empty_alone)
+    assert_true(bad_beside.startswith("HTTP/1.1 400 "), bad_beside)
+    assert_true(missing_beside.startswith("HTTP/1.1 400 "), missing_beside)
 
 
 def test_limits() raises:

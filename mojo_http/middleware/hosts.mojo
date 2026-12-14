@@ -30,7 +30,7 @@ struct TrustedHost(Copyable, Middleware):
     def before(mut self, req: Request, res: Response) -> Bool:
         if self._any:
             return True
-        var field = req.header("host")
+        var field = req.host()
         var colon = field.find(":")
         var host = String(field[byte=0:colon]) if colon >= 0 else String(field)
         var www = False
