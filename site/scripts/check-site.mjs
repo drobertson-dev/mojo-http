@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { examples } from '../app/utils/playground.js'
+import { protocols, tiles } from '../app/utils/race.js'
+import { data, capacity, observed } from '../app/utils/measurements.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const { guides, search, releases, github } = JSON.parse(read('../app/generated/navigation.json'))
@@ -11,6 +13,9 @@ const routes = [
   '/docs',
   '/playground',
   '/benchmarks',
+  '/benchmarks/race',
+  '/benchmarks/replay',
+  '/benchmarks/capacity',
   '/changelog',
   ...guides.map((g) => g.path),
   ...releases.map((r) => r.path),
@@ -69,6 +74,44 @@ if (process.argv[2] === '--live') {
   }
   console.log('All playground samples match the local Mojo HTTP responses.')
 }
+// A replay must contain every tile exactly once, in arrival order.
+const race = JSON.parse(read('../app/race.json'))
+assert.deepEqual(
+  race.lanes.map((lane) => lane.protocol),
+  protocols,
+)
+for (const { arrivals } of race.lanes) {
+  assert.equal(arrivals.length, tiles)
+  assert.deepEqual(
+    new Set(arrivals.map(([key]) => key)),
+    new Set(Array.from({ length: tiles }, (_, i) => i)),
+  )
+  for (const [i, [, ms]] of arrivals.entries())
+    assert.ok(Number.isFinite(ms) && ms >= (arrivals[i - 1]?.[1] || 0))
+}
+for (const [handler, runs] of Object.entries(data.runs)) {
+  assert.equal(data.paths[handler], examples[handler].url)
+  for (const count of data.connections) {
+    const rows = runs[count]
+    assert.ok(rows.length > 1)
+    for (const [index, row] of rows.entries()) {
+      for (const key of ['offered', 'rps', 'p99', 'cpuUs', 'cpu', 'rssKiB'])
+        assert.ok(Number.isFinite(row[key]) && row[key] > 0, key)
+      assert.ok(row.offered > (rows[index - 1]?.offered || 0))
+      const estimate = capacity(rows, row.offered, 30)
+      assert.equal(estimate.sample, row)
+      assert.equal(Boolean(estimate.error), !observed(row))
+    }
+    assert.ok(capacity(rows, 0, 30).error)
+    assert.ok(capacity(rows, rows.at(-1).offered + 1, 30).error)
+  }
+}
+// A synthetic input checks the arithmetic independently of the captured runs.
+const known = [{ offered: 10000, rps: 10000, cpuUs: 80 }]
+assert.equal(capacity(known, 5000, 30).demand, 40)
+assert.equal(capacity(known, 10000, 30).fits, false)
+assert.equal(capacity(known, 10000, 10).fits, true)
+
 const listed = documents.get('/changelog').links
 for (const { path } of releases)
   assert.ok(listed.includes(path), 'Missing release link for ' + path)

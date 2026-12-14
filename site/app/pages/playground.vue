@@ -253,7 +253,7 @@ async function run() {
           {{ current === 'ticks' ? 'the first send' : 'the buffered response' }}. Browser total
           includes the network and the full body. A proxy can use a different protocol on each side.
         </p>
-        <NuxtLink to="/benchmarks">HttpArena benchmarks <ArrowRight :size="14" /></NuxtLink>
+        <NuxtLink to="/benchmarks/replay">Replay a load test <ArrowRight :size="14" /></NuxtLink>
       </div>
       <div v-else>
         <h2>Run locally</h2>

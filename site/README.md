@@ -39,6 +39,81 @@ Use the port you chose when starting the server. Only a live run shows
 timings. The browser and the origin can see different protocols if a
 proxy sits between them.
 
+## Performance demos
+
+The HttpArena table at `/benchmarks` uses the published run. The other tabs
+use separate, dated measurements from the docs examples. No page starts a
+load generator. A normal static build works with no demo servers.
+
+### Protocol race
+
+`/benchmarks/race` replays recorded browser arrivals for three sets of 96
+tiles. Each origin serves the same files with browser caching disabled.
+The browser checks `nextHopProtocol` against the server’s `X-Mojo-Protocol`
+on each response. Missing observations and protocol fallbacks exclude
+that lane. The timers cover response bodies and exclude image decoding.
+
+For live mode, build [the tile server](../examples/docs_race.mojo) from
+the repository root on Linux x86-64 with the pinned toolchain and AWS-LC.
+
+```sh
+node site/scripts/tiles.mjs
+pixi run sh -c 'mojo build -I . -Xlinker -L"$CONDA_PREFIX/lib" -Xlinker -lcrypto-awslc -Xlinker -rpath -Xlinker "$CONDA_PREFIX/lib" examples/docs_race.mojo -o build/docs_race'
+```
+
+Run each command separately, using valid certificate and key files
+outside the directory containing the public tiles.
+
+```sh
+./build/docs_race h1 8441 build/tiles "$CERT" "$KEY"
+./build/docs_race h2 8442 build/tiles "$CERT" "$KEY"
+./build/docs_race h3 8443 build/tiles "$CERT" "$KEY"
+```
+
+The default bind address is loopback. `PREVIEW_HOST` selects an interface.
+All three origins need TCP. The third also needs UDP on the same port.
+Use distinct ports to keep browser connections separate. The third server
+advertises HTTP/3 via Alt-Svc. A browser may stay on HTTP/2.
+
+Pass three direct HTTPS origins in protocol order at build time.
+For example, with a trusted certificate for `demo.example.com`, use
+`MOJO_HTTP_RACE_ORIGINS=https://demo.example.com:8441,https://demo.example.com:8442,https://demo.example.com:8443`.
+This adds a Live switch. Keep the records for these origins DNS-only.
+A CDN that terminates TLS measures its own protocol negotiation.
+The docs themselves can stay on Vercel or Cloudflare Pages.
+
+To replace [the recording](app/race.json), build the tile server and run
+`python3 site/scripts/record-race.py` from the repository root. This needs
+Chromium, OpenSSL and the Playwright Python package. It generates a
+temporary certificate, pins its public key for the test browser and selects
+QUIC for the third loopback port. The same [browser code](app/utils/race.js)
+runs in both modes. Each run records the arrival times of all 288 tiles.
+The replay stretches the clock for readability. A local run says little
+about which protocol will finish first over the internet.
+
+### Load replay and capacity
+
+The two views share [one recording](app/load.json). To refresh it, use a
+Linux machine with cgroup v2, Go and the pinned Mojo compiler. Start from
+a clean checkout with the site already generated. Run from the repository root.
+
+```sh
+pixi run mojo build -I . examples/docs_playground.mojo -o build/docs_playground
+go build -o build/httpload bench/tools/httpload/main.go
+python3 site/scripts/record-load.py
+```
+
+The recorder starts temporary loopback servers. It measures two handlers,
+three connection counts and nine fixed rates up to 90,000 requests/s.
+Each step offers traffic for two seconds, then waits for completion.
+Run it on a separate development machine, away from visitor traffic.
+The calculator uses the first measured rate at or above the requested
+peak. It withholds an estimate if the sample fell more than 2% short of
+the offered rate. RSS covers the server process during these responses
+only. Keep the OS, kernel sockets and other applications in a separate
+memory budget. Run `npm --prefix site run generate` and
+`npm --prefix site run check` after updating the data.
+
 ## Content
 
 - [The guide list](scripts/guides.mjs) selects the guides, references and

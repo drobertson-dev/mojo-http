@@ -54,6 +54,7 @@ const guides = [
 const files = [
   'examples/hello_server.mojo',
   'examples/docs_playground.mojo',
+  'examples/docs_race.mojo',
   'examples/api_server.mojo',
   'examples/portable_api.mojo',
   'examples/echo_server.mojo',
@@ -373,7 +374,23 @@ export function generateGuides() {
     read('site/node_modules/@fontsource-variable/' + name + '/LICENSE'),
   )
   writeFileSync(join(root, 'site/public/font-licenses.txt'), licenses.join('\n\n'))
-  const search = []
+  const search = [
+    {
+      title: 'Protocol race · HTTP/1.1, HTTP/2 and HTTP/3',
+      group: 'Benchmarks',
+      path: '/benchmarks/race',
+    },
+    {
+      title: 'Load replay · Throughput, p99, CPU and memory',
+      group: 'Benchmarks',
+      path: '/benchmarks/replay',
+    },
+    {
+      title: 'Capacity calculator · Server sizing',
+      group: 'Benchmarks',
+      path: '/benchmarks/capacity',
+    },
+  ]
   for (const g of guides) render(g, search)
   const releases = releaseNotes(search)
   const demo = 'examples/docs_playground.mojo'

@@ -1,6 +1,21 @@
 import { generateGuides } from './scripts/guides.mjs'
 
 const pages = generateGuides()
+const origins = (process.env.MOJO_HTTP_RACE_ORIGINS || '')
+  .split(',')
+  .map((address) => address.trim())
+  .filter(Boolean)
+if (
+  origins.length &&
+  (origins.length !== 3 ||
+    new Set(origins).size !== 3 ||
+    origins.some((value) => {
+      const url = new URL(value)
+      return url.protocol !== 'https:' || url.origin !== value
+    }))
+) {
+  throw new Error('MOJO_HTTP_RACE_ORIGINS requires three distinct HTTPS origins without paths')
+}
 
 export default defineNuxtConfig({
   compatibilityDate: '2026-01-01',
@@ -8,7 +23,9 @@ export default defineNuxtConfig({
   telemetry: false,
   css: ['~/assets/site.css'],
   sourcemap: false,
-  runtimeConfig: { public: { livePlayground: process.env.MOJO_HTTP_PLAYGROUND === '1' } },
+  runtimeConfig: {
+    public: { livePlayground: process.env.MOJO_HTTP_PLAYGROUND === '1', raceOrigins: origins },
+  },
   app: {
     head: {
       htmlAttrs: { lang: 'en' },
@@ -18,7 +35,17 @@ export default defineNuxtConfig({
   },
   nitro: {
     prerender: {
-      routes: ['/', '/docs', '/playground', '/benchmarks', '/changelog', ...pages],
+      routes: [
+        '/',
+        '/docs',
+        '/playground',
+        '/benchmarks',
+        '/benchmarks/race',
+        '/benchmarks/replay',
+        '/benchmarks/capacity',
+        '/changelog',
+        ...pages,
+      ],
       crawlLinks: true,
       failOnError: true,
     },

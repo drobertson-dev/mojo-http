@@ -1,147 +1,173 @@
 <script setup>
-import { ArrowUpRight } from '@lucide/vue'
-import runs from '../arena.json'
-useSeoMeta({
-  title: 'Benchmarks',
-  description:
-    'Official HttpArena results for Mojo HTTP 0.0.5 by profile, connection count and server configuration.',
-})
-const stack = ref('Direct')
-const rows = computed(() => runs.filter((r) => r[0] === stack.value))
-const n = (value) => value.toLocaleString('en-US')
-// Only chart profiles for which the same stack ran at several loads.
-const profiles = computed(() => {
-  const names = rows.value.map((r) => r[1])
-  return [...new Set(names.filter((name, i) => names.indexOf(name) !== i))]
-})
-const selected = ref('baseline-h2c')
-const profile = computed({
-  get: () => (profiles.value.includes(selected.value) ? selected.value : profiles.value[0]),
-  set: (value) => {
-    selected.value = value
-  },
-})
-const plot = computed(() =>
-  rows.value
-    .filter((r) => r[1] === profile.value)
-    .map((r) => ({
-      label: n(r[2]),
-      value: r[3],
-      display: n(r[3]),
-    })),
-)
+import { ChartNoAxesColumn, Grid2X2, Activity, Calculator } from '@lucide/vue'
+
+const tabs = [
+  ['HttpArena', '/benchmarks', ChartNoAxesColumn],
+  ['Protocol race', '/benchmarks/race', Grid2X2],
+  ['Load replay', '/benchmarks/replay', Activity],
+  ['Capacity', '/benchmarks/capacity', Calculator],
+]
 </script>
 <template>
-  <article class="report">
-    <div class="eyebrow"><span />HttpArena <i>/</i> 30 November 2026</div>
-    <h1>Benchmark <em>results</em></h1>
-    <p class="lead">
-      HttpArena tested Mojo HTTP <code>v0.0.5</code> on a 64-core machine across 26 distinct
-      profiles. Pick a configuration and see how throughput varied with the number of connections.
-    </p>
-    <div class="choices">
-      <div class="switch">
-        <button
-          v-for="s in ['Direct', 'nginx']"
-          :key="s"
-          :aria-pressed="s === stack"
-          @click="stack = s"
-        >
-          {{ s }}
-        </button>
-      </div>
-      <a
-        target="_blank"
-        rel="noopener"
-        href="https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672"
-        >Official run <ArrowUpRight :size="15"
-      /></a>
-    </div>
-    <figure v-if="plot.length > 1">
-      <figcaption>
-        <label for="profile">Throughput by connection count</label>
-        <select id="profile" aria-label="Profile with multiple connection counts" v-model="profile">
-          <option v-for="name in profiles" :key="name">{{ name }}</option>
-        </select>
-      </figcaption>
-      <div class="keys"><span>Connections</span><span>Requests/s</span></div>
-      <MetricBars :rows="plot" />
-    </figure>
-    <h2>All {{ stack === 'Direct' ? 'direct' : stack }} results</h2>
-    <div class="data">
-      <table>
-        <thead>
-          <tr>
-            <th>Profile</th>
-            <th>Connections</th>
-            <th>Requests/s</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in rows" :key="r.join('-')">
-            <td>{{ r[1] }}</td>
-            <td>{{ n(r[2]) }}</td>
-            <td>{{ n(r[3]) }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="note">
-      Rates follow HttpArena’s RPS column. Compare runs with the same workload and connection count.
-      See the <NuxtLink to="/changelog/0.0.5">v0.0.5 release notes</NuxtLink> for the changes in
-      this build.
-    </p>
+  <article class="report performance">
+    <nav aria-label="Benchmarks" class="bench-nav">
+      <NuxtLink v-for="[name, path, icon] in tabs" :key="path" :to="path">
+        <component :is="icon" :size="16" />{{ name }}
+      </NuxtLink>
+    </nav>
+    <NuxtPage />
   </article>
 </template>
-<style scoped>
-figure {
-  margin: 17px 0 35px;
-  padding: 20px 23px 23px;
-  border: 1px solid #343434;
-  border-radius: 12px;
-  background: #151515;
+
+<style>
+.performance {
+  max-width: 1060px;
+  padding-top: 22px;
 }
-figcaption,
-.keys {
+.bench-nav,
+.bench-nav a,
+.bench-toolbar,
+.bench-go,
+.bench-more a,
+.bench-tags {
   display: flex;
   align-items: center;
+}
+.bench-nav {
+  border-bottom: 1px solid var(--hair);
+  gap: clamp(18px, 3vw, 40px);
+  margin-bottom: 40px;
+  color: var(--sub);
+  font-size: 14px;
+}
+.bench-nav a {
+  padding: 12px 0;
+  border-bottom: 2px solid transparent;
+  gap: 8px;
+  margin-bottom: -1px;
+}
+.bench-nav .router-link-exact-active {
+  color: var(--gold);
+  border-bottom-color: currentColor;
+}
+.performance .lead {
+  max-width: 740px;
+  margin-bottom: 28px;
+}
+.bench-box {
+  border: 1px solid #373737;
+  border-radius: 14px;
+  background: #151515;
+  overflow: hidden;
+}
+.bench-toolbar {
+  gap: 16px;
+  padding: 16px 20px;
   justify-content: space-between;
-  gap: 10px;
   flex-wrap: wrap;
+  border-bottom: 1px solid var(--hair);
 }
-figcaption {
-  font-size: 16px;
-  font-weight: 500;
-  letter-spacing: -0.025em;
+.bench-toolbar .switch {
+  padding: 3px;
+  border: 1px solid #343434;
 }
-select {
-  font: 12px var(--mono);
-  border: 1px solid #404040;
+.bench-toolbar .switch button {
+  padding: 6px 12px;
+  font-size: 13px;
+}
+.bench-go {
+  font-weight: 550;
+  font-size: 13px;
+  background: var(--gold);
+  color: #21180b;
+  gap: 8px;
   border-radius: 6px;
-  padding: 7px 9px;
-  background: #222;
-  color: var(--ink);
-  cursor: pointer;
+  line-height: 20px;
+  padding: 8px 15px;
 }
-.keys {
-  margin: 21px 0 12px;
+.bench-go:hover {
+  background: #f8dca3;
+  color: #21180b;
+}
+.bench-go:disabled {
+  opacity: 0.6;
+}
+.bench-tags {
+  gap: 8px 20px;
+  flex-wrap: wrap;
   color: var(--soft);
-  font: 12px var(--mono);
+  font: 12px/1.6 var(--mono);
 }
-h2 {
-  font-size: 20px;
+.bench-tags span:first-child {
+  color: var(--gold);
+}
+.bench-more {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 34px;
+  margin-top: 30px;
+  border-top: 1px solid var(--hair);
+  padding-top: 24px;
+}
+.bench-more h2 {
+  font-size: 16px;
+  letter-spacing: -0.015em;
+  font-weight: 550;
+  margin-bottom: 8px;
+}
+.bench-more p,
+.bench-how {
+  font-size: 14px;
+  color: var(--sub);
+  line-height: 1.7;
+}
+.bench-more a {
+  color: var(--gold);
+  gap: 8px;
+  font-size: 14px;
+  margin-top: 13px;
+  width: fit-content;
+}
+.bench-more a:hover {
+  text-decoration: underline;
+}
+.bench-how {
+  margin-top: 20px;
+}
+.bench-how summary {
+  width: fit-content;
   font-weight: 500;
-  letter-spacing: -0.025em;
+  cursor: pointer;
+  color: var(--ink);
 }
-.data {
+.bench-how p {
   margin-top: 8px;
+  max-width: 85ch;
 }
-@media (max-width: 540px) {
-  figure {
-    padding: 16px;
+@media (max-width: 680px) {
+  .bench-more {
+    grid-template-columns: 1fr;
+    gap: 20px;
+    margin-top: 22px;
   }
-  select {
-    width: 100%;
+  .bench-nav {
+    font-size: 12px;
+    gap: 0;
+    justify-content: space-between;
+    margin-bottom: 30px;
+  }
+  .bench-nav a {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bench-toolbar {
+    padding: 12px;
+    gap: 10px;
+  }
+}
+@media (max-width: 379px) {
+  .bench-nav {
+    font-size: 11px;
   }
 }
 </style>
