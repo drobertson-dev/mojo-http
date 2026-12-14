@@ -12,9 +12,12 @@ from mojo_http.h3.frames import (
     H3_MAX_PUSH_ID,
     H3_SETTINGS,
     H3_STREAM_CREATION_ERROR,
+    STREAM_QPACK_DECODER,
+    STREAM_QPACK_ENCODER,
     put_frame_header,
     put_varint_buf,
 )
+from mojo_http.h3.qpack import QPACK_DECODER_STREAM_ERROR, QPACK_ENCODER_STREAM_ERROR
 from mojo_http.h3.server import H3Conn, H3Stream, _read_uni
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net.udp import PEER_SIZE
@@ -127,6 +130,47 @@ def test_control_stream_limits_and_lifetime() raises:
         else:
             var second = H3Stream(6, 0, 0)
             assert_equal(_feed(hc, other, second, _bytes("\x00")), code)
+    _ = config^
+
+
+def test_qpack_streams_are_unique_and_critical() raises:
+    var config = TlsConfig(_read("test_ecdsa_cert.pem"), _read("test_ecdsa_key.pem"), "\x04alpn")
+    for kind in [STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER]:
+        var b = ByteBuf(0)
+        put_varint_buf(b, kind)
+        var q = _quic(Int(Pointer(to=config)))
+        var h = H3Conn(0, 0)
+        var first = H3Stream(2, 0, 0)
+        var second = H3Stream(6, 0, 0)
+        assert_equal(_feed(h, q, first, b), 0)
+        assert_equal(_feed(h, q, second, b), H3_STREAM_CREATION_ERROR)
+        assert_equal(_feed(h, q, first, ByteBuf(0), True), H3_CLOSED_CRITICAL_STREAM)
+    _ = config^
+
+
+def test_zero_capacity_still_has_qpack_instructions() raises:
+    var config = TlsConfig(_read("test_ecdsa_cert.pem"), _read("test_ecdsa_key.pem"), "\x04alpn")
+    var q = _quic(Int(Pointer(to=config)))
+    var h = H3Conn(0, 0)
+    var encoder = H3Stream(2, 0, 0)
+    var decoder = H3Stream(6, 0, 0)
+    assert_equal(_feed(h, q, encoder, _bytes("\x02\x20\x20")), 0)  # capacity 0
+    assert_equal(_feed(h, q, decoder, _bytes("\x03\x40\x7f")), 0)  # one cancellation and a prefix
+    assert_equal(q.stream_readable(1), 1)
+    assert_equal(_feed(h, q, decoder, _bytes("\x41\x40")), 0)
+    assert_equal(q.stream_readable(1), 0)
+    assert_equal(_feed(h, q, encoder, _bytes("\x21")), QPACK_ENCODER_STREAM_ERROR)
+    assert_equal(_feed(h, q, decoder, _bytes("\x00")), QPACK_DECODER_STREAM_ERROR)
+    _ = config^
+
+
+def test_stream_ending_before_its_type_is_released() raises:
+    var config = TlsConfig(_read("test_ecdsa_cert.pem"), _read("test_ecdsa_key.pem"), "\x04alpn")
+    var q = _quic(Int(Pointer(to=config)))
+    var h = H3Conn(0, 0)
+    var s = H3Stream(2, 0, 0)
+    assert_equal(_feed(h, q, s, _bytes("\x40"), True), 0)
+    assert_true(s.fin and s.finished and q.stream_finished(0))
     _ = config^
 
 

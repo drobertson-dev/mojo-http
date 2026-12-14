@@ -126,7 +126,17 @@ from .frames import (
     put_settings,
     read_settings,
 )
-from .qpack import QPACK_DECOMPRESSION_FAILED, QPACK_OK, QPACK_TOO_LARGE, QpackTables, qpack_begin, qpack_decode, qpack_field, qpack_status
+from .qpack import (
+    QPACK_DECOMPRESSION_FAILED,
+    QPACK_OK,
+    QPACK_TOO_LARGE,
+    QpackTables,
+    qpack_begin,
+    qpack_decode,
+    qpack_field,
+    qpack_instructions,
+    qpack_status,
+)
 
 comptime _STREAM_HIGH = 256 * 1024
 """A handler's send waits while more of its stream than this is unsent."""
@@ -149,6 +159,8 @@ comptime _KIND_CONTROL = 1
 comptime _KIND_IGNORED = 2
 """Stream types we don't know: read and dropped."""
 comptime _KIND_REQUEST = 3
+comptime _KIND_ENCODER = 4
+comptime _KIND_DECODER = 5
 
 comptime RELEASED = -1
 """A QUIC stream's `app` once HTTP/3 is done with it: never adopted again
@@ -249,6 +261,8 @@ struct H3Conn(Movable):
     var control: Int
     """Our control stream's ID (-1 until opened)."""
     var peer_control: Bool
+    var peer_encoder: Bool
+    var peer_decoder: Bool
     var peer_settings: H3Settings
     var have_settings: Bool
     var max_push_id: Int
@@ -273,6 +287,8 @@ struct H3Conn(Movable):
         self.reset_at = 0
         self.control = -1
         self.peer_control = False
+        self.peer_encoder = False
+        self.peer_decoder = False
         self.peer_settings = H3Settings()
         self.have_settings = False
         self.max_push_id = -1
@@ -1013,27 +1029,52 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
 def _read_uni(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
     if hs[].kind == _KIND_UNKNOWN:
         var avail = q[].stream_readable(i)
-        if avail == 0:
-            return 0
         var t = 0
         var k = get_varint(q[].stream_read_ptr(i), avail, t)
         if k == 0:
-            return 0
-        q[].stream_consume(i, k)
-        if t == STREAM_CONTROL:
+            # A stream can end before its type arrives (RFC 9114 6.2).
+            # With a gap in the data the type might still arrive later.
+            ref s = q[].streams[i]
+            if not s.reset and s.recv.read_offset + avail != s.recv.final_size:
+                return 0
+            hs[].kind = _KIND_IGNORED
+        elif t == STREAM_CONTROL:
             if h[].peer_control:
                 return H3_STREAM_CREATION_ERROR  # a second one
             h[].peer_control = True
             hs[].kind = _KIND_CONTROL
+        elif t == STREAM_QPACK_ENCODER:
+            if h[].peer_encoder:
+                return H3_STREAM_CREATION_ERROR
+            h[].peer_encoder = True
+            hs[].kind = _KIND_ENCODER
+        elif t == STREAM_QPACK_DECODER:
+            if h[].peer_decoder:
+                return H3_STREAM_CREATION_ERROR
+            h[].peer_decoder = True
+            hs[].kind = _KIND_DECODER
         elif t == STREAM_PUSH:
             return H3_STREAM_CREATION_ERROR  # only servers push
         else:
             hs[].kind = _KIND_IGNORED
+        if k > 0:
+            q[].stream_consume(i, k)
     if hs[].kind == _KIND_CONTROL:
         return _read_control(h, q, i, hs)
     var n = q[].stream_readable(i)
+    if hs[].kind == _KIND_ENCODER or hs[].kind == _KIND_DECODER:
+        if q[].streams[i].recv.final_size >= 0:
+            return H3_CLOSED_CRITICAL_STREAM
+        n = qpack_instructions(q[].stream_read_ptr(i), n, hs[].kind == _KIND_ENCODER)
+        if n < 0:
+            return -n
     if n > 0:
-        q[].stream_consume(i, n)  # QPACK's streams, or unknown: dropped
+        q[].stream_consume(i, n)
+    if q[].stream_finished(i):
+        # An ignored stream can be retired as soon as its last byte
+        # is discarded. Return its HTTP/3 state to the worker below.
+        hs[].fin = True
+        hs[].finished = True
     return 0
 
 
@@ -1214,7 +1255,7 @@ def h3_turn(env_addr: Int, conn: Int):
                         _wake_waiter(hs, executor)
                 elif i < 0 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
                     _wake_waiter(hs, executor)  # a handler waiting in Request.read
-        if hs[].kind == _KIND_REQUEST and hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
+        if hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
             var i = _qstream(q, hs[].id)
             if i >= 0:
                 q[].streams[i].app = RELEASED
