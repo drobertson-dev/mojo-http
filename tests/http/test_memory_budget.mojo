@@ -3,7 +3,6 @@
 # on being answered.
 
 from std.atomic import Atomic, Ordering
-from std.ffi import c_int, external_call
 from std.os import getenv
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -14,9 +13,20 @@ from mojo_http.tls.session import TlsConn, tls_held
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 
 comptime _MIB = 1024 * 1024
-comptime _HOARDERS = 30
+comptime _HOARDERS = 40
+"""Hoarders of the first wave, where the budget is passed."""
+comptime _LATER = 20
+"""Hoarders of the second."""
 comptime _EACH = 3 * _MIB
 """What each hoarder sends of the body it declares, and so what the server holds for it."""
+comptime _APART_MS = 25
+"""How far apart the hoarders start where the test counts how many were shed. The server
+compares what is held with the budget every 50 ms, every 10 ms close to it, and sheds
+down to seven eighths of the budget. Started together, all of them have sent everything
+before it looks once: it then finds several times the budget held and is right to close
+nearly all of them, and in a container, where the kernel's socket buffers are in the
+count, all of them in some runs. Apart, a look finds a few more than the budget has
+room for."""
 
 
 def hello(req: Request, res: Response):
@@ -35,6 +45,12 @@ struct Tally(Movable):
     var small_ok: Atomic[Int]
     var small_bad: Atomic[Int]
     var done: Atomic[Int]
+    var sent: Atomic[Int]
+    """Hoarders that have sent all they send, or been cut off before."""
+    var first: Atomic[Int]
+    """`dropped` when the first wave had all been sent, before the second began."""
+    var peak: Atomic[Int]
+    """The most the gauge read at any of the scenario's rounds, in bytes."""
 
     def __init__(out self):
         self.dropped = Atomic[Int](0)
@@ -42,16 +58,23 @@ struct Tally(Movable):
         self.small_ok = Atomic[Int](0)
         self.small_bad = Atomic[Int](0)
         self.done = Atomic[Int](0)
+        self.sent = Atomic[Int](0)
+        self.first = Atomic[Int](0)
+        self.peak = Atomic[Int](0)
 
 
 comptime TallyPtr = Pointer[Tally, MutUntrackedOrigin]
 
 
-__async def hoard(port: Int, tally: Int) -> Int:
-    """Declare 8 MiB to a handler that takes its body whole, send 3 MiB of it, and wait."""
+__async def hoard(port: Int, tally: Int, after_ms: Int) -> Int:
+    """After `after_ms`: declare 8 MiB to a handler that takes its body whole, send 3 MiB
+    of it, and wait."""
     var t = TallyPtr(unsafe_from_address=tally)
+    if after_ms > 0:
+        _ = __await sleep_ms(after_ms)
     var c = __await connect("127.0.0.1", port, attempts=5)
     if not c.ok():
+        _ = t[].sent.fetch_add(1)
         _ = t[].done.fetch_add(1)
         return 1
     var head = String("POST /sink HTTP/1.1\r\nHost: t\r\nContent-Length: ", 8 * _MIB, "\r\n\r\n")
@@ -66,6 +89,7 @@ __async def hoard(port: Int, tally: Int) -> Int:
         var w = __await c.stream.write_all(pp, 64 * 1024)
         alive = w.ok()
         sent += 64 * 1024
+    _ = t[].sent.fetch_add(1)
     var got = List[UInt8](length=256, fill=0)
     var gp = Int(got.unsafe_ptr())
     var r = __await c.stream.read_until(gp, 256, now_ns() + 4_000_000_000)
@@ -109,34 +133,30 @@ __async def small(port: Int, tally: Int) -> Int:
 
 
 @no_inline
-def start_hoarders(port: Int, tally: Int):
-    for _ in range(_HOARDERS):
-        spawn(hoard(port, tally)).detach()
+def start_hoarders(port: Int, tally: Int, count: Int, apart_ms: Int):
+    for k in range(count):
+        spawn(hoard(port, tally, k * apart_ms)).detach()
 
 
-__async def scenario(port: Int, tally: Int) -> Int:
+__async def scenario(port: Int, tally: Int, count: Int, apart_ms: Int, later: Int) -> Int:
+    """`count` hoarders `apart_ms` apart; once they have sent all they send, `later`
+    more; and an ordinary request every 100 ms until all are done. What is held is read at
+    each of those, and the most of it kept."""
     var t = TallyPtr(unsafe_from_address=tally)
-    start_hoarders(port, tally)
+    var gauge = MemoryGauge()
+    start_hoarders(port, tally, count, apart_ms)
+    var waiting = later
     var rounds = 0
-    while t[].done.load() < _HOARDERS and rounds < 60:
+    while t[].done.load() < count + later and rounds < 120:
         _ = __await small(port, tally)
+        t[].peak.store(max(t[].peak.load(), gauge.held()))
+        if waiting > 0 and t[].sent.load() >= count:
+            t[].first.store(t[].dropped.load())
+            start_hoarders(port, tally, waiting, apart_ms)
+            waiting = 0
         _ = __await sleep_ms(100)
         rounds += 1
     return 0
-
-
-def settled(mut gauge: MemoryGauge, under: Int) -> Int:
-    """What the process holds once the memory its closed connections had has gone back:
-    read until it is less than `under`, for five seconds at most. The runtime's allocator
-    returns freed pages to the kernel on its own schedule, usually at once and sometimes a
-    second or two behind the frees, and the gauge reads the kernel's count."""
-    var held = 0
-    for _ in range(100):
-        held = gauge.held()
-        if held < under:
-            break
-        _ = external_call["usleep", c_int](c_int(50_000))
-    return held
 
 
 def test_past_the_budget_the_heaviest_connections_are_shed() raises:
@@ -145,48 +165,49 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
         return  # nothing to measure with here: no budget is kept
     var config = ServerConfig.default()
     config.max_body = 16 * _MIB
-    # Room for a third of what the hoarders will bring between them.
+    # Room for all of the first wave but five.
     var before = gauge.held()
-    config.memory_budget = before + _HOARDERS * _EACH // 3
+    config.memory_budget = before + _HOARDERS * _EACH * 7 // 8
     var r = Router()
     r.get("/", hello)
     r.post("/sink", sink)
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1, config=config)
     var tally = Tally()
     var rt = Runtime()
-    _ = rt.block_on(scenario(server.port(), Int(Pointer(to=tally))))
+    _ = rt.block_on(scenario(server.port(), Int(Pointer(to=tally)), _HOARDERS, _APART_MS, _LATER))
     _ = rt^
     var stats = server.stats()
-    # Under the sanitizer nothing freed goes back (its allocator holds it), so what the
-    # gauge reads does not come down, and it is read once, for the note.
-    var sanitized = getenv("ASAN_OPTIONS").byte_length() > 0
-    var after = 0
-    if sanitized:
-        after = gauge.held()
-    else:
-        after = settled(gauge, config.memory_budget)
     server.stop()
     _ = server.join()
     var dropped = tally.dropped.load()
+    var first = tally.first.load()
+    var peak = tally.peak.load()
     var note = String(
-        "shed ", stats.shed, ", dropped ", dropped, ", answered ", tally.answered.load(), ", small ok ", tally.small_ok.load(),
-        " bad ", tally.small_bad.load(), ", held ", before // _MIB, " -> ", after // _MIB, " MiB, budget ", config.memory_budget // _MIB,
+        "shed ", stats.shed, ", dropped ", dropped, ", ", first, " of them in the first wave, answered ", tally.answered.load(),
+        ", small ok ", tally.small_ok.load(), " bad ", tally.small_bad.load(), ", held ", before // _MIB, " MiB, ", peak // _MIB,
+        " at the most, budget ", config.memory_budget // _MIB,
     )
     # Some went, and those that went are the ones the server counted.
     assert_true(stats.shed >= 1, note)
     assert_equal(dropped, stats.shed, note)
-    assert_equal(tally.small_bad.load(), 0, note)
-    if sanitized:
-        # The rest cannot be asked there: what the test checks under the sanitizer is
-        # that shedding touches nothing it should not.
-        return
-    # Not one more than it took: with room for a third, at least a few were left alone.
-    assert_true(stats.shed < _HOARDERS, note)
     # The ordinary requests were answered all along.
-    assert_true(tally.small_ok.load() >= 5, note)
     assert_equal(tally.small_bad.load(), 0, note)
-    # And the memory came back under the budget.
-    assert_true(after < config.memory_budget, note)
+    assert_true(tally.small_ok.load() >= 5, note)
+    if getenv("ASAN_OPTIONS").byte_length() > 0:
+        # The rest cannot be asked under the sanitizer, whose allocator keeps what is
+        # freed, so that the count only climbs: what the test checks there is that
+        # shedding touches nothing it should not.
+        return
+    # No more than it took. The first wave passed the budget by five hoarders at the
+    # most, whenever the server came to look: closing a dozen brings what is held down
+    # to seven eighths of the budget, and nothing asks for three quarters of them.
+    assert_true(first < _HOARDERS * 3 // 4, note)
+    # And what a shed connection held was freed when it was shed. The second wave came
+    # to a server at its budget: each of its hoarders was given what a shed one had
+    # held, and the count stayed near the budget (past it by the pages the allocator
+    # keeps and by what arrives between two looks). Had that memory stayed with the
+    # closed connections, the count would have climbed by all the second wave brought.
+    assert_true(peak < before + (_HOARDERS + _LATER) * _EACH * 5 // 6, note)
 
 
 def test_under_the_budget_nothing_is_shed() raises:
@@ -198,7 +219,7 @@ def test_under_the_budget_nothing_is_shed() raises:
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1, config=config)
     var tally = Tally()
     var rt = Runtime()
-    _ = rt.block_on(scenario(server.port(), Int(Pointer(to=tally))))
+    _ = rt.block_on(scenario(server.port(), Int(Pointer(to=tally)), 30, 0, 0))
     _ = rt^
     var stats = server.stats()
     server.stop()
