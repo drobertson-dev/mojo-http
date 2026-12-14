@@ -8,7 +8,7 @@
 FROM ubuntu:24.04
 ARG PIXI_VERSION=0.62.2
 ARG MOJO_HTTP_REPO=https://github.com/drobertson-dev/mojo-http
-ARG MOJO_HTTP_COMMIT=45408345bf57eac592432237f775140118b7218c
+ARG MOJO_HTTP_COMMIT=08137afbfcd56a54696137e3386c95fbd6c5b58a
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
     && rm -rf /var/lib/apt/lists/*
