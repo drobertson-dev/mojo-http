@@ -3,6 +3,7 @@
 # on being answered.
 
 from std.atomic import Atomic, Ordering
+from std.ffi import c_int, external_call
 from std.os import getenv
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -124,6 +125,20 @@ __async def scenario(port: Int, tally: Int) -> Int:
     return 0
 
 
+def settled(mut gauge: MemoryGauge, under: Int) -> Int:
+    """What the process holds once the memory its closed connections had has gone back:
+    read until it is less than `under`, for five seconds at most. The runtime's allocator
+    returns freed pages to the kernel on its own schedule, usually at once and sometimes a
+    second or two behind the frees, and the gauge reads the kernel's count."""
+    var held = 0
+    for _ in range(100):
+        held = gauge.held()
+        if held < under:
+            break
+        _ = external_call["usleep", c_int](c_int(50_000))
+    return held
+
+
 def test_past_the_budget_the_heaviest_connections_are_shed() raises:
     var gauge = MemoryGauge()
     if gauge.limit == 0:
@@ -142,7 +157,14 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
     _ = rt.block_on(scenario(server.port(), Int(Pointer(to=tally))))
     _ = rt^
     var stats = server.stats()
-    var after = gauge.held()
+    # Under the sanitizer nothing freed goes back (its allocator holds it), so what the
+    # gauge reads does not come down, and it is read once, for the note.
+    var sanitized = getenv("ASAN_OPTIONS").byte_length() > 0
+    var after = 0
+    if sanitized:
+        after = gauge.held()
+    else:
+        after = settled(gauge, config.memory_budget)
     server.stop()
     _ = server.join()
     var dropped = tally.dropped.load()
@@ -154,10 +176,9 @@ def test_past_the_budget_the_heaviest_connections_are_shed() raises:
     assert_true(stats.shed >= 1, note)
     assert_equal(dropped, stats.shed, note)
     assert_equal(tally.small_bad.load(), 0, note)
-    if getenv("ASAN_OPTIONS").byte_length() > 0:
-        # Under the sanitizer nothing freed goes back (its allocator holds it), so what
-        # the gauge reads does not come down and the rest of this cannot be asked: what
-        # it checks there is that shedding touches nothing it should not.
+    if sanitized:
+        # The rest cannot be asked there: what the test checks under the sanitizer is
+        # that shedding touches nothing it should not.
         return
     # Not one more than it took: with room for a third, at least a few were left alone.
     assert_true(stats.shed < _HOARDERS, note)
