@@ -134,32 +134,50 @@ struct Shirt(Copyable):
   `Int` input is ("2", `2.0`, `true`), then must be one of the values, with
   the same errors (`Input should be 1, 2 or 3`).
 
-**Objects of string keys** are Pydantic's `dict[str, T]`:
+### Dictionaries
+
+Use a Mojo `Dict` for ordinary lookups and updates. A dictionary literal
+works here just as it does in Python.
 
 ```mojo
+from std.collections import Dict
+from mojo_http.api import Map, from_json, to_json
+
+
 @fieldwise_init
-struct Task(Copyable):
+struct Board(Copyable):
     var scores: Map[Int]
-    var tags: Field[Map[List[String]], default="{}"]
+
+
+def main() raises:
+    var scores: Dict[String, Int] = {"mojo": 41}
+    scores["mojo"] += 1
+    var board = Board(scores^)
+    print(to_json(board))
+    var back = from_json[Board]('{"scores":{"mojo":42}}')
+    print(back.scores["mojo"])
 ```
 
-- **`Map[T]`** holds a Mojo `Dict[String, T]` (`.items`), with `m["a"]`
-  (the value in place, as `Dict`'s: `m["tags"].append(t)`; `.copy()` for
-  a copy), `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a
-  `Dict`.
-- **Why not `Dict` itself:** Mojo's `Dict` doesn't expose its value type
-  to generic code, so the layer couldn't decode one without reaching into
-  the standard library's internals. `Map` names it, and stays out of the
-  way otherwise: it's for a model's JSON objects, and application code can
-  keep using `Dict`. If `Dict` becomes readable later, it can be accepted
-  beside `Map`.
-- **As Pydantic:** a repeated key keeps its last value, the keys keep
-  their order, another value is `dict_type`, and a value's error is
-  located at its key (`["body", "scores", "a"]`). In the document it is
-  `additionalProperties`.
+The first line of output is `{"scores":{"mojo":42}}`. Reading the JSON
+back gives you the integer `42`.
 
-**Dates, times and UUIDs** are Python's `date`, `datetime` and `UUID`,
-read as Pydantic reads them:
+For a **typed JSON field**, use `Map[Int]` for the equivalent of
+`dict[str, int]`. The current JSON codec and OpenAPI generator use
+`Map[T]` to identify the value type. Passing `scores^` to `Board` moves
+the dictionary into that field. You can still use indexing, assignment,
+`in` and `len`, or access the underlying `Dict[String, Int]` through
+`board.scores.items`.
+
+- Use `Map[List[String]]` for an object whose values are lists of strings.
+- Repeated keys keep the last value. Keys keep their insertion order.
+- If the input is not an object, validation reports `dict_type`. A bad
+  value identifies its key, for example `["body", "scores", "mojo"]`.
+- OpenAPI describes the value type under `additionalProperties`.
+
+### Dates, times and UUIDs
+
+Use `Date`, `DateTime` and `UUID` for Python’s `date`, `datetime` and
+`UUID`. They accept the same input formats as Pydantic.
 
 ```mojo
 @fieldwise_init
@@ -226,8 +244,10 @@ struct Slot(Copyable):
 - **In the document** they are strings of `format` `time` and `duration`.
   Inputs take them too: `Query[TimeDelta, default="PT5M"]`.
 
-**Defaults and constraints** are Pydantic's `Field(...)`, as the field's
-type, since a Mojo struct field can't have a default:
+### Defaults and constraints
+
+Use `Field` as the field type to declare a default or a constraint. This
+plays the same role as `Field(...)` in Pydantic.
 
 ```mojo
 @fieldwise_init
@@ -257,6 +277,8 @@ struct Product(Copyable):
   in its order: a list past its most is refused for that before its items
   are looked at, and one short of its least only when every item was
   valid. In the document they are `minItems` and `maxItems`.
+
+### Decoding and encoding
 
 **Decoding** follows Pydantic's lax mode, which is what FastAPI validates
 request bodies with:

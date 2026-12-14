@@ -8,6 +8,7 @@ export default defineNuxtConfig({
   telemetry: false,
   css: ['~/assets/site.css'],
   sourcemap: false,
+  runtimeConfig: { public: { livePlayground: process.env.MOJO_HTTP_PLAYGROUND === '1' } },
   app: {
     head: {
       htmlAttrs: { lang: 'en' },
@@ -17,7 +18,7 @@ export default defineNuxtConfig({
   },
   nitro: {
     prerender: {
-      routes: ['/', '/docs', '/benchmarks', '/changelog', ...pages],
+      routes: ['/', '/docs', '/playground', '/benchmarks', '/changelog', ...pages],
       crawlLinks: true,
       failOnError: true,
     },

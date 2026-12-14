@@ -8,6 +8,7 @@ import {
   Box,
   Braces,
   CodeXml,
+  ChevronDown,
   FileCode,
   FolderOpen,
   Globe,
@@ -20,6 +21,23 @@ import {
 import { guides, search, releases, github } from './generated/navigation.json'
 
 const route = useRoute()
+const theme = ref('one-dark-pro')
+onMounted(() => {
+  try {
+    if (localStorage.getItem('mojo-http-theme') === 'mojo') theme.value = 'mojo'
+  } catch {
+    /* Storage can be disabled. */
+  }
+})
+function chooseTheme(event) {
+  theme.value = event.target.value
+  try {
+    localStorage.setItem('mojo-http-theme', theme.value)
+  } catch {
+    /* The selection still applies in this tab. */
+  }
+}
+useHead(() => ({ htmlAttrs: { 'data-code-theme': theme.value } }))
 const menu = ref(false)
 const dialog = ref()
 const input = ref()
@@ -31,6 +49,7 @@ const sections = ['Start here', 'Guides', 'Reference']
 const latest = releases.find((r) => r.date)
 const top = [
   { title: 'Docs', path: '/docs' },
+  { title: 'Playground', path: '/playground' },
   { title: 'Benchmarks', path: '/benchmarks' },
   { title: 'Changelog', path: '/changelog' },
 ]
@@ -121,6 +140,15 @@ useHead({ titleTemplate: (title) => (title ? title + ' · Mojo HTTP' : 'Mojo HTT
       <button class="search" @click="openSearch" aria-label="Search documentation">
         <Search :size="16" /><span>Search docs</span><kbd>⌘ K</kbd>
       </button>
+      <label class="theme" title="Code theme">
+        <CodeXml :size="17" />
+        <span>{{ theme === 'mojo' ? 'Mojo' : 'One Dark Pro' }}</span>
+        <ChevronDown :size="12" />
+        <select aria-label="Code theme" :value="theme" @change="chooseTheme">
+          <option value="one-dark-pro">One Dark Pro</option>
+          <option value="mojo">Mojo</option>
+        </select>
+      </label>
       <a
         :href="github"
         target="_blank"

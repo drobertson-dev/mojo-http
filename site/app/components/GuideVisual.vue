@@ -30,43 +30,6 @@ function choice(label, stops, caption, icons) {
   return { label, stops, caption, icons }
 }
 const steps = {
-  request: {
-    title: 'Inside one worker',
-    icons: [Cable, Route, CodeXml],
-    choices: [
-      choice(
-        'HTTP/1.1',
-        ['TCP', 'HTTP/1.1', 'Handler'],
-        'The worker reads the request and matches its method and path.',
-      ),
-      choice(
-        'HTTP/2',
-        ['TCP', 'HTTP/2', 'Handler'],
-        'Streams share a connection. Each request reaches its own handler call.',
-      ),
-      choice(
-        'HTTP/3',
-        ['UDP', 'QUIC + HTTP/3', 'Handler'],
-        'QUIC carries the streams. The handler still receives a Request and a Response.',
-      ),
-    ],
-  },
-  executor: {
-    title: 'A single I/O operation',
-    icons: [Cpu, RefreshCw, CircleCheck],
-    choices: [
-      choice(
-        'Ready',
-        ['Attempt', 'Ready', 'Continue'],
-        'When the operation finishes immediately, the task can continue on its worker.',
-      ),
-      choice(
-        'Waiting',
-        ['Attempt', 'Suspend', 'Resume'],
-        'When the operation would block, the worker registers a wait. It can run another task until the first is ready to retry.',
-      ),
-    ],
-  },
   sockets: {
     title: 'Opening a WebSocket',
     icons: [Globe, Waypoints, Cable],
@@ -238,7 +201,11 @@ const protocols = [
 </script>
 
 <template>
-  <figure v-if="figure === 'workers'" class="visual">
+  <ArchitectureVisual
+    v-if="['request', 'layers', 'executor', 'buffers', 'pressure'].includes(figure)"
+    :figure="figure"
+  />
+  <figure v-else-if="figure === 'workers'" class="visual">
     <div class="figure-head">
       <strong>Four workers</strong>
       <div class="switch" role="group" aria-label="Worker mode">
@@ -424,35 +391,14 @@ const protocols = [
   background: #806e4b;
 }
 .station:not(:last-child)::after {
-  height: 5px;
-  width: 5px;
-  top: 23px;
-  border-radius: 50%;
-  background: #f5d898;
-  box-shadow: 0 0 8px #f3cc7c90;
-  left: calc(100% - 2.5px);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .station:not(:last-child)::after {
-    animation: pass 0.85s ease-in-out backwards;
-  }
-  .station:nth-child(2)::after {
-    animation-delay: 0.8s;
-  }
-  @keyframes pass {
-    from {
-      left: calc(50% + 25px);
-      opacity: 0;
-    }
-    70% {
-      left: calc(150% - 30px);
-      opacity: 1;
-    }
-    90% {
-      left: calc(150% - 30px);
-      opacity: 0;
-    }
-  }
+  width: 7px;
+  height: 7px;
+  top: 22px;
+  left: calc(100% - 4px);
+  border-top: 1px solid var(--gold);
+  border-right: 1px solid var(--gold);
+  background: #111;
+  transform: rotate(45deg);
 }
 .workers {
   flex-direction: column;

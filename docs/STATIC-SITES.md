@@ -71,3 +71,32 @@ serves requests, so its build only needs the site's dependencies. Keep
 the Mojo example for local previews or CI checks. For a self-hosted service,
 run a compiled server on a host you control and follow the
 [deployment guide](DEPLOYING.md).
+
+## Run the playground
+
+The standard static build shows the handler source and example responses.
+To run the handlers locally, use the [playground server](../examples/docs_playground.mojo).
+It serves the generated site and three compiled GET handlers on one worker.
+Visitors can send requests to those routes. They cannot submit Mojo code.
+
+From the repository root, with the [toolchain](BUILDING.md#the-toolchain)
+and site dependencies installed, run the following commands.
+
+```sh
+MOJO_HTTP_PLAYGROUND=1 npm --prefix site run generate
+pixi run mojo build -I . examples/docs_playground.mojo -o build/docs_playground
+./build/docs_playground site/.output/public 8080
+```
+
+Open `http://127.0.0.1:8080/playground`. Select
+**Stream** and run it with the greeting enabled. The browser sends the
+second request when it receives the first line. A proxy that buffers
+responses may deliver several lines together.
+
+The server measures preparation time with a monotonic clock and sends it
+in the `Server-Timing` header. For a stream this covers preparation before
+the first send. The browser measures the entire request up to the end of
+the response body, including the time between lines.
+
+For a static host, rerun `npm --prefix site run generate` with
+`MOJO_HTTP_PLAYGROUND` unset. The sample view makes no calls to live handlers.

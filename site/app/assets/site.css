@@ -144,7 +144,7 @@ button:hover {
 }
 .tabs {
   height: 100%;
-  gap: 32px;
+  gap: clamp(18px, 2vw, 32px);
   font-size: 14px;
   color: var(--sub);
 }
@@ -220,9 +220,6 @@ kbd,
 .release,
 .line-no,
 .language,
-.tick,
-.wait,
-.answer,
 .note {
   font-family: var(--mono);
 }
@@ -498,101 +495,6 @@ pre code {
   font-size: 13px;
   gap: 7px;
   padding: 5px 0 5px 12px;
-}
-.tracks {
-  display: flex;
-  gap: 26px;
-  align-items: stretch;
-  margin-top: 8px;
-  font: 13px/1.2 var(--mono);
-}
-.paths {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 18px 0;
-  white-space: nowrap;
-  color: var(--sub);
-}
-.plot {
-  position: relative;
-  flex: 1;
-  height: 112px;
-}
-.plot svg {
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-  fill: none;
-  stroke-width: 1.7;
-}
-.plot .rail {
-  stroke: var(--hair);
-}
-.plot .route {
-  stroke: var(--gold);
-}
-.plot circle {
-  fill: #fff1c4;
-  filter: drop-shadow(0 0 5px var(--gold));
-}
-.tick,
-.wait,
-.answer {
-  position: absolute;
-  transform: translateX(-50%);
-  font-size: 12px;
-  white-space: nowrap;
-}
-.tick,
-.answer {
-  color: var(--gold);
-}
-.tick {
-  top: 0;
-}
-.t0 {
-  left: 12%;
-}
-.t1 {
-  left: 88%;
-}
-.wait {
-  left: 50%;
-  top: 19px;
-  color: var(--sub);
-  background: var(--bg);
-  padding: 0 12px;
-}
-.answer {
-  top: 97px;
-  left: 50%;
-}
-.tick::after,
-.answer::before {
-  content: '';
-  position: absolute;
-  display: block;
-  width: 8px;
-  height: 8px;
-  background: var(--gold);
-  border-radius: 50%;
-  left: calc(50% - 4px);
-  box-shadow: 0 0 0 4px var(--bg);
-}
-.tick::after {
-  top: 22px;
-}
-.answer::before {
-  top: -15px;
-}
-.answering {
-  color: var(--ink);
-}
-.caption {
-  font-size: 13px;
-  color: var(--soft);
-  padding-top: 20px;
 }
 .actions {
   margin-top: 28px;
@@ -1093,28 +995,6 @@ dialog::backdrop {
     gap: 5px;
     padding-left: 4px;
   }
-  .tracks {
-    font-size: 10px;
-    gap: 12px;
-  }
-  .paths {
-    padding: 20px 0;
-  }
-  .tick,
-  .wait,
-  .answer {
-    font-size: 10px;
-  }
-  .wait {
-    padding-inline: 5px;
-    top: 20px;
-  }
-  .answer::before {
-    top: -15px;
-  }
-  .caption {
-    font-size: 12px;
-  }
   .actions {
     gap: 18px;
     align-items: flex-start;
@@ -1156,5 +1036,136 @@ dialog::backdrop {
   }
   .full-motion {
     display: none;
+  }
+}
+
+.theme {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: #ccc;
+  min-height: 36px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.theme:focus-within {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.theme:hover {
+  color: var(--gold);
+}
+.theme select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+@media (max-width: 1210px) {
+  .theme span {
+    display: none;
+  }
+  .search {
+    width: 180px;
+  }
+  .head {
+    gap: 18px;
+  }
+}
+@media (max-width: 1050px) {
+  .search span,
+  .search kbd {
+    display: none;
+  }
+  .search {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+@media (max-width: 860px) {
+  .tabs,
+  .source {
+    display: none;
+  }
+  .mobile-nav {
+    display: block;
+    padding-bottom: 17px;
+    border-bottom: 1px solid var(--hair);
+  }
+}
+@media (max-width: 365px) {
+  .head {
+    gap: 11px;
+  }
+  .brand {
+    font-size: 18px;
+  }
+  .theme {
+    gap: 2px;
+  }
+}
+
+/* One Dark Pro on code, with the Mojo manual's palette as an alternative. */
+:root[data-code-theme='one-dark-pro'] {
+  .example,
+  .snippet {
+    background: #282c34;
+    border-color: #3f444f;
+  }
+  .bar {
+    background: #20232a;
+    border-color: #3c424d;
+  }
+  pre {
+    color: #abb2bf;
+  }
+  .lit {
+    background: #343b47;
+  }
+  .hljs-keyword,
+  .hljs-meta,
+  .hljs-selector-tag {
+    color: #c678dd;
+  }
+  .hljs-variable,
+  .hljs-property,
+  .hljs-attr,
+  .hljs-name {
+    color: #e06c75;
+  }
+  .hljs-literal,
+  .hljs-number,
+  .hljs-symbol {
+    color: #d19a66;
+  }
+  .hljs-class,
+  .hljs-type {
+    color: #e5c07b;
+  }
+  .hljs-title,
+  .hljs-section {
+    color: #61afef;
+  }
+  .hljs-operator {
+    color: #abb2bf;
+  }
+  .hljs-string,
+  .hljs-regexp {
+    color: #98c379;
+  }
+  .hljs-built_in,
+  .hljs-attribute {
+    color: #56b6c2;
+  }
+  .hljs-comment {
+    color: #7f848e;
+    font-style: italic;
   }
 }

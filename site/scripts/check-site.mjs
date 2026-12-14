@@ -1,6 +1,7 @@
 // Run against the actual deployment output, including links in rendered Markdown.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { examples } from '../app/utils/playground.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const { guides, search, releases, github } = JSON.parse(read('../app/generated/navigation.json'))
@@ -8,6 +9,7 @@ const origin = 'https://docs.invalid'
 const routes = [
   '/',
   '/docs',
+  '/playground',
   '/benchmarks',
   '/changelog',
   ...guides.map((g) => g.path),
@@ -37,6 +39,36 @@ for (const [route, page] of documents) {
   for (const href of page.links) checkLink(route, href)
 }
 for (const entry of search) checkLink('Search', entry.path)
+// Only the first example is rendered until the browser reads the query string.
+const { cards, path: source } = JSON.parse(read('../app/generated/playground.json'))
+const tabs = documents.get('/playground').links
+assert.deepEqual(
+  cards.map((card) => card.id),
+  Object.keys(examples),
+)
+assert.ok(tabs.includes(source), 'Missing playground source link')
+for (const { id, code } of cards) {
+  assert.ok(tabs.includes('/playground?example=' + id), 'Missing playground tab for ' + id)
+  assert.ok(code.includes('def ' + id + '('), 'Check the extracted source for ' + id)
+  checkLink('/playground', examples[id].docs[1])
+}
+// Check the published samples against a running local server on request.
+// A normal static build needs neither Mojo nor an open port.
+if (process.argv[2] === '--live') {
+  const port = Number(process.argv[3] ?? 8080)
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535, 'Invalid preview port')
+  for (const { url, sample } of Object.values(examples)) {
+    const res = await fetch('http://127.0.0.1:' + port + url, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(res.status, 200, url)
+    assert.match(res.headers.get('server-timing') || '', /prepare;dur=[0-9]/, url)
+    assert.equal(res.headers.get('x-mojo-protocol'), 'HTTP/1.1', url)
+    assert.equal((await res.text()).trimEnd(), sample, url)
+  }
+  console.log('All playground samples match the local Mojo HTTP responses.')
+}
 const listed = documents.get('/changelog').links
 for (const { path } of releases)
   assert.ok(listed.includes(path), 'Missing release link for ' + path)

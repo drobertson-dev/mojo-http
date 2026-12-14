@@ -24,6 +24,21 @@ local pages, anchors, search results and release links. The deployable directory
 [static site guide](../docs/STATIC-SITES.md). The optional server binds
 to loopback by default and takes a directory and a port.
 
+## Playground
+
+The default build includes a static playground with labelled sample
+responses. For a live preview, follow [Run the playground](../docs/STATIC-SITES.md#run-the-playground).
+Set `MOJO_HTTP_PLAYGROUND=1` during generation only when the host serves
+the same-origin `/_demo/` routes. [The example server](../examples/docs_playground.mojo)
+serves both the site and three fixed handlers on one worker.
+
+The playground reads the handler source during generation. With the
+example server running, use `npm run check -- --live 8080` from `site/`
+to compare the [samples](app/utils/playground.js) with the live responses.
+Use the port you chose when starting the server. Only a live run shows
+timings. The browser and the origin can see different protocols if a
+proxy sits between them.
+
 ## Content
 
 - [The guide list](scripts/guides.mjs) selects the guides, references and
@@ -31,16 +46,19 @@ to loopback by default and takes a directory and a port.
   a guide. Only the selected articles and examples get their own local URLs.
   The compiler also indexes section headings and ASGI launcher flags for search.
 - The homepage reads its streaming loop from
-  [hello_server.mojo](../examples/hello_server.mojo). The code theme follows
-  the [Mojo manual](https://mojolang.org/docs/manual/) in dark mode. Published
-  examples use `async` and `await`, including excerpts from older releases.
+  [hello_server.mojo](../examples/hello_server.mojo). The code theme picker offers
+  [One Dark Pro](https://github.com/Binaryify/OneDark-Pro) by default
+  and the [Mojo manual](https://mojolang.org/docs/manual/) dark palette.
+  Published examples use `async` and `await`, including excerpts from older releases.
 - Each entry in [the changelog](../CHANGELOG.md) gets a local page. Add the
   highlights and a related documentation link in
   [releases.js](app/utils/releases.js) when preparing a release. The first
   tagged version is `v0.0.4`. Compare links start at the following release.
 - The diagram map in [guides.mjs](scripts/guides.mjs) uses heading IDs.
   Keep it in sync with the Markdown when renaming headings. The illustrations
-  live in [GuideVisual.vue](app/components/GuideVisual.vue).
+  live in [GuideVisual.vue](app/components/GuideVisual.vue),
+  [ArchitectureVisual.vue](app/components/ArchitectureVisual.vue) and
+  [StreamTimeline.vue](app/components/StreamTimeline.vue).
 - [The results](app/arena.json) are the direct and nginx rows from
   [HttpArena’s 30 November 2026 run](https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672).
   Each row contains the configuration, profile, connection count and RPS.

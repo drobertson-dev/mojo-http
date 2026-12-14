@@ -53,6 +53,7 @@ const guides = [
 // publish arbitrary paths obtained from Markdown.
 const files = [
   'examples/hello_server.mojo',
+  'examples/docs_playground.mojo',
   'examples/api_server.mojo',
   'examples/portable_api.mojo',
   'examples/echo_server.mojo',
@@ -213,7 +214,13 @@ function guideText(g) {
 // anchors and server-rendered content still work without client scripting.
 const illustrations = {
   'getting-started': { 'define-the-routes': 'routes' },
-  architecture: { 'follow-a-request': 'request', 'the-runtime': 'executor' },
+  architecture: {
+    'follow-a-request': 'request',
+    layering: 'layers',
+    'the-runtime': 'executor',
+    'what-a-connection-holds': 'buffers',
+    'serving-a-connection': 'pressure',
+  },
   asgi: { workers: 'workers', performance: 'inline' },
   api: { 'side-by-side': 'validation', middleware: 'hooks' },
   protocols: { 'http11-rfc-9112': 'transport', 'websockets-rfc-6455': 'sockets' },
@@ -257,6 +264,12 @@ function render(g, search) {
         contents.push({ label, id })
         search.push({ title: label, group: g.title, path: g.path + '#' + id })
       }
+      if (g.slug === 'api' && id === 'dictionaries')
+        search.push({
+          title: 'Dictionaries · Dict and Map',
+          group: g.title,
+          path: g.path + '#' + id,
+        })
       const figure = figures[id]
       if (figure) {
         const boundary = blocks.length ? i + 3 : i
@@ -363,6 +376,20 @@ export function generateGuides() {
   const search = []
   for (const g of guides) render(g, search)
   const releases = releaseNotes(search)
+  const demo = 'examples/docs_playground.mojo'
+  const source = read(demo)
+  const cards = [
+    ['hello', 'def hello(', '@fieldwise_init'],
+    ['scores', '@fieldwise_init', 'async def ticks('],
+    ['ticks', 'async def ticks(', 'def main('],
+  ].map(([id, first, last]) => {
+    const start = source.indexOf(first)
+    const end = source.indexOf(last, start)
+    if (start === -1 || end === -1) throw new Error('Missing playground handler ' + id)
+    const code = source.slice(start, end).trimEnd()
+    return { id, code, html: highlight(code, 'mojo') }
+  })
+  save('playground', { cards, path: guides.find((g) => g.file === demo).path })
   const example = read('examples/hello_server.mojo').split('\n')
   const ticker = example.findIndex((l) => l.startsWith('async def ticker('))
   const start = example.findIndex((l, i) => i > ticker && l.trim() === 'var i = 0')
