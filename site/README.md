@@ -26,23 +26,31 @@ to loopback by default and takes a directory and a port.
 
 ## Publish
 
-[The site workflow](../.github/workflows/site.yml) builds and checks the
-site on every push to `main` and on every pull request. It can also upload
-the checked build to a Cloudflare Pages project. Publishing stays off until
-the repository has these three settings.
+Cloudflare Pages builds the site from `main` and serves it at
+[mojohttp.dev](https://mojohttp.dev). The project is connected to this
+repository with these settings.
 
-| Setting | Kind | Value |
-|---|---|---|
-| `CLOUDFLARE_PAGES_PROJECT` | Variable | The name of the Pages project |
-| `CLOUDFLARE_API_TOKEN` | Secret | An API token that can edit Cloudflare Pages |
-| `CLOUDFLARE_ACCOUNT_ID` | Secret | The account that owns the project |
+| Setting | Value |
+|---|---|
+| Production branch | `main` |
+| Root directory | `site` |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+| `NODE_VERSION` | `24.15.0` |
 
-Create the project for direct uploads, with `main` as its production
-branch. Each push to `main` then publishes `site/.output/public`. Pull
-requests are built and checked, never published.
+On Cloudflare’s builders Nuxt writes the static site to `site/dist`.
+Elsewhere it writes `site/.output/public`, which is what `npm run check`
+reads. So the check runs in [the site workflow](../.github/workflows/site.yml),
+on every push to `main` and on every pull request, and not in Cloudflare’s
+build command.
 
-The workflow builds the static playground. A static host cannot serve the
-`/_demo/` routes, so `MOJO_HTTP_PLAYGROUND` stays unset there.
+Build watch paths of `site/*`, `docs/*`, `examples/*` and `CHANGELOG.md`
+keep other pushes from rebuilding the site. A page that shows a source
+file from outside those paths is then refreshed by the next change inside
+them.
+
+Cloudflare builds the static playground. It cannot serve the `/_demo/`
+routes, so `MOJO_HTTP_PLAYGROUND` stays unset there.
 
 ## Playground
 
