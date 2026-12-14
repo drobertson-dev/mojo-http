@@ -1,9 +1,43 @@
 # Protocols
 
-What mojo-http implements, its limits and defaults, and what it leaves out
-on purpose. None of this is a claim of production readiness
-([security](../SECURITY.md)). The checks behind each protocol are listed
-with it.
+This reference covers the protocols Mojo HTTP supports, their defaults,
+limits and known omissions. Review the [deployment settings](DEPLOYING.md#settings)
+and [security guidance](../SECURITY.md) before running a public service.
+
+## HttpArena checks
+
+The project ran HttpArena’s suites locally on development builds.
+The published throughput charts for v0.0.5 cover an earlier build.
+
+### Protocol conformance
+
+All **645 scored cases passed** across the four suites on `7c82359`.
+
+| Protocol | Suite | Passed |
+|---|---|---:|
+| HTTP/1.1 | Http11Probe | 170 / 170 |
+| HTTP/2 | h2spec | 146 / 146 |
+| HTTP/3 | h3spec | 85 / 85 |
+| WebSocket | Autobahn | 244 / 244 |
+
+Http11Probe reported seven advisory warnings. Autobahn counted four
+cases as non-strict passes because the server rejected invalid text
+later in the message than the strict check expects.
+
+The HTTP/2 result uses a [dedicated cleartext listener](DEPLOYING.md#http2-only-listeners)
+on port 8082. A shared port can interpret an invalid HTTP/2 preface
+as HTTP/1.1, which explains the different h2spec result below.
+
+### Resilience
+
+Mojo HTTP stayed responsive in **37 of 37 workloads run** with the
+[automatic memory budget](DEPLOYING.md#memory). Each test used a fresh
+container with two CPUs and 4 GiB of memory. The local run used 20,000
+connections where the public runner uses 32,768.
+
+Five workloads previously exhausted the container’s memory. All five
+passed in the full run and on two repeat runs. **Six additional workloads
+remain untested** because the entry does not implement `/parse`.
 
 ## HTTP/1.1 (RFC 9112)
 
@@ -31,26 +65,21 @@ with it.
     a 400, as in uvicorn and Node. The shared cases are
     `tests/compat/request-targets.json`; HTTP/2's `:path` follows the same
     rules.
-  - An absolute-form target's path is what follows the authority, or `/`
-    when nothing does; the target as sent stays in `target()`. Its
-    authority is a host and perhaps a port, by the rule a Host follows,
-    and it is the request's host: the Host field beside it is ignored for
-    it (RFC 9112 3.2.2) and may be empty there, though one that is no host
-    at all is still a 400. `header("host")` then reads as the target's
-    authority, so nothing that reads the field (a handler, an application
-    behind the ASGI bridge, the proxy) is told another host than the one
-    `TrustedHost` judged. `Request.host()` is the request's host in either
-    form. CONNECT's authority-form has no path or query. The shared cases
-    are `tests/compat/request-target-forms.json`.
+  - For an absolute URI, `target()` keeps the original URI and `path()`
+    returns its path, defaulting to `/`. Both `Request.host()` and
+    `header("host")` use the URI’s authority, including an explicit port.
+    See [request views](APP-CONTRACT.md#4-requests). An authority-form
+    CONNECT target has no path or query.
   - One empty line before a request line is skipped (RFC 9112 2.2: some
     clients send a CR LF after a body), once the line after it has begun
     to arrive; a second is a 400. Left alone after a body it starts no
     request: the connection waits out its idle timeout and closes without
     a 408.
-  - `OPTIONS *` asks about the server and is matched against no route:
-    `Router` answers 204 with the methods it takes in `Allow`. A method
-    HTTP doesn't define and no route takes is a 501 on a path the router
-    knows, where a known method no route takes there is a 405.
+  - `Router` answers `OPTIONS *` with 204 and a server-wide `Allow` header.
+    For a known path it returns 405 with `Allow` if the method is known
+    but unavailable there, or 501 if the method is nonstandard and no
+    route registers it. An unknown path defaults to 404. See
+    [custom routing responses](APP-CONTRACT.md#routing-in-mojo-http).
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
   decoder with size limits: 15 hex digits of chunk size, 8192 bytes of
@@ -129,14 +158,10 @@ with it.
 
 ## HTTP/2 (RFC 9113)
 
-- **Getting there:** ALPN `h2` over TLS, offered first; or the connection
-  preface in cleartext (prior knowledge). Both share their port with
-  HTTP/1.1, unless `ServerConfig.h1` is off: the listener then speaks
-  HTTP/2 alone (a gRPC service, a backend behind a proxy that speaks
-  h2c). In cleartext a connection that doesn't open with the preface is
-  closed with no answer (RFC 9113 3.4: it is not using HTTP/2), where the
-  shared port answers it as the HTTP/1.1 request it then is; over TLS
-  `h2` is the one protocol offered.
+- **Negotiation.** The default TCP listener accepts both HTTP/1.1 and
+  HTTP/2. It offers `h2` first over TLS or recognises the HTTP/2 preface
+  in cleartext. Set [`h1 = false`](DEPLOYING.md#http2-only-listeners)
+  to accept only HTTP/2.
 - **HPACK** (RFC 7541): decoding into one buffer without allocating per
   field. Responses are indexed in the dynamic table, except cookie and
   authorization values. Huffman coding is used when it's shorter.
@@ -228,9 +253,9 @@ with it.
 - the h2c upgrade.
 
 **Checked by:**
-- `pixi run h2-check`: h2spec passes 146 of 146 over TLS and 145 of 146 in
-  cleartext (the invalid-preface case is HTTP/1.1 on a shared port, as
-  expected).
+- `pixi run h2-check` passes 146 of 146 h2spec cases over TLS and 145
+  of 146 on a cleartext port shared with HTTP/1.1. The
+  [HttpArena checks](#httparena-checks) use a dedicated port.
 - About 50 raw-frame behaviour checks (`tests/h2/h2_check.py`), in both
   modes and under ASAN.
 - WebSockets over HTTP/2: `pixi run ws-check` (below).
@@ -256,11 +281,12 @@ with it.
   block until they're acknowledged, and sends (and resends) frame them from
   there. An uncached file is read straight into the stream's buffer, behind
   a DATA header of fixed width (a varint needn't be minimal).
-- **QPACK:** a dynamic table capacity of 0 (the default, unsaid in our
-  SETTINGS), so field sections are static references and literals, Huffman
-  coded when shorter; the encoder and decoder streams are read and
-  dropped. The static table is generated from RFC 9204's text (`pixi run
-  qpack-table`).
+- **Concurrency.** A connection allows 256 simultaneous request streams.
+  A stream still awaiting acknowledgement of its response counts towards
+  this limit.
+- **QPACK.** The dynamic table has zero capacity. The server uses static
+  references and literals, and checks instructions on both critical
+  streams. The static table comes from RFC 9204 (`pixi run qpack-table`).
 - **Streams and frames:** the control streams with SETTINGS first; HTTP/2's
   frame types and settings refused; a request's DATA before HEADERS, or a
   frame cut off by the stream's end, closes the connection; a request with
@@ -657,7 +683,7 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
 
 - **Over HTTP/1.1 (in cleartext and over TLS), HTTP/2 (RFC 8441) and
   HTTP/3 (RFC 9220).** Any async handler accepts with `res.websocket()`
-  and `__await ws.accept(protocol)`, or refuses by answering normally. The
+  and `await ws.accept(protocol)`, or refuses by answering normally. The
   same handler serves all three ([below](#over-http2-and-http3-rfc-8441-rfc-9220)).
   - An invalid handshake gets a 400, or a 426 for a protocol version other
     than 13. Invalid includes a repeated key or version field, and an
@@ -684,9 +710,11 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
   - 1007: invalid UTF-8;
   - 1008: a message too slow;
   - 1009: a message over the limit.
-- **Closing:** a peer's close is echoed. When the handler returns, the core
-  sends a close (1000, or 1011 after a failure), waits up to 2 s for the
-  peer's, and closes first. A graceful shutdown sends 1001.
+- **Closing.** The server echoes a peer’s close. When a handler returns,
+  the server sends 1000 (1011 on handler failure) and waits up to two
+  seconds for the peer. After a protocol error on HTTP/1.1, it sends the
+  close frame and ends its side of the TCP connection immediately.
+  Graceful shutdown sends 1001.
 
 ### Over HTTP/2 and HTTP/3 (RFC 8441, RFC 9220)
 
@@ -866,10 +894,10 @@ route a method (`POST /package.Service/Method`), with no generated code.
   answers Trailers-Only, the message %-encoded. An unrouted method is
   HTTP 404, which clients read as UNIMPLEMENTED.
 - **`GrpcStream(req, res)`** (server, client and bidirectional streaming,
-  in an `__async def` handler): `__await call.recv()` gives the client's
+  in an `async def` handler): `await call.recv()` gives the client's
   messages as they arrive (1 a message, 0 the last was sent, negative
   when the client went away or its messages were wrong, which fails the
-  call), `__await call.send(w)` frames and sends a reply, `finish()` or
+  call), `await call.send(w)` frames and sends a reply, `finish()` or
   `fail(code, message)` puts the status in the trailers.
 - **Compression:** request messages coded with gzip or deflate (zlib's
   format, its Adler-32 checked) are decoded, by this repository's
@@ -922,12 +950,12 @@ route a method (`POST /package.Service/Method`), with no generated code.
     struct Greeter(GreeterService):
         @staticmethod
         @always_inline
-        __async def say_hello(request: HelloRequest, mut reply: HelloReply, mut call: GrpcCall) -> Int:
+        async def say_hello(request: HelloRequest, mut reply: HelloReply, mut call: GrpcCall) -> Int:
             reply.message = String("Hello, ", request.name)
             return GRPC_OK
     ```
 
-    The methods are `@always_inline __async def`s.
+    The methods are `@always_inline async def`s.
   - **Not generated for:** proto2, imports, groups, extensions (each
     reported).
 - **Over HTTP/2** in cleartext (prior knowledge) and TLS, and over
@@ -937,7 +965,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
   ([OUTBOUND.md](OUTBOUND.md)): a handle any worker calls through, each
   with its own connections (`http://` with prior knowledge, `https://`
   by ALPN `h2`).
-  - `__await channel.unary(path, message, deadline_ns)` gives the reply
+  - `await channel.unary(path, message, deadline_ns)` gives the reply
     (`GrpcReply`), or fails with the call's status: `ERR_GRPC + status`
     as the outcome's code (`grpc_status` takes it back out), the
     server's message, %-decoded, as its text.
@@ -946,7 +974,7 @@ route a method (`POST /package.Service/Method`), with no generated code.
     (False, and nothing added, for a name that isn't the caller's to set:
     one beginning `:` or `grpc-`, `te`, `content-type` and the other
     fields HTTP/2 and gRPC use themselves, or bytes a field can't hold),
-    `__await send(message)`, `finish()`, `__await recv()` (1: a message; 0: over
+    `await send(message)`, `finish()`, `await recv()` (1: a message; 0: over
     with OK; -1: over with `status()`), `header` and `trailer` for the
     server's metadata. Sending and receiving don't wait for each other.
     A call dropped before it is over is cancelled (RST_STREAM), so the
@@ -1158,7 +1186,7 @@ the startup message it would end the value and begin another parameter.
 - **LISTEN/NOTIFY:** `listen(channels)` gives a `Listener` with a
   connection of its own on the calling worker, outside the pool (LISTEN
   is the session's), which runs `LISTEN "channel"` (the name quoted as an
-  identifier) for each once it's up. `__await l.next(deadline)` takes the
+  identifier) for each once it's up. `await l.next(deadline)` takes the
   next notification (1: `channel`, `payload`, the sender's `pid`), or 0
   at the deadline, `ERR_PG_LOST` once after the connection went (it
   listens again on a new one, at most once a second; what was sent
@@ -1236,7 +1264,7 @@ what's queued on each.
   `Subscription` with a connection of its own on the calling worker,
   outside the pool (a subscribed connection takes no other commands): it
   begins as any (AUTH, SELECT), then subscribes; what it's pushed is kept,
-  confirmations dropped. `__await sub.next(deadline)` takes the next
+  confirmations dropped. `await sub.next(deadline)` takes the next
   message (1: `channel`, `pattern`, `payload`, until the next call), or 0
   at the deadline, `ERR_REDIS_LOST` once after the connection went (it
   subscribes again on a new one, at most once a second; what was
@@ -1249,13 +1277,13 @@ what's queued on each.
   the pool.
 
 - **Transactions:** `redis.multi()` gives a `RedisTransaction`: `add`
-  queues a command in it, and `__await tx.exec()` sends `MULTI`, the
+  queues a command in it, and `await tx.exec()` sends `MULTI`, the
   commands and `EXEC` as one piece (nothing of another task's comes
   between them, even on a shared connection) and gives the array of
   their replies. A command that fails while running is an error element,
   and the rest run, as Redis does it; one Redis refuses to queue fails
   the `EXEC` (`ERR_REDIS`, with both reasons) and nothing runs.
-  `__await tx.watch(key)` is optimistic locking: from the first one the
+  `await tx.watch(key)` is optimistic locking: from the first one the
   transaction has a connection of its own (apart from the pool, kept
   for the next, at most `max_conns` held at once on a worker; a `watch`
   past that waits its turn, within its deadline), `tx.run(cmd)` reads on
@@ -1310,7 +1338,7 @@ once on the same keys).
 ## Reverse proxy (an upstream)
 
 `Upstream(url)` forwards requests from an async handler
-(`__await up.forward(req, res)`) to an HTTP/1.1 server, over each
+(`await up.forward(req, res)`) to an HTTP/1.1 server, over each
 worker's pool of pipelined connections, as the PostgreSQL client pools.
 - **Up:** the method, and the target in origin-form (an absolute-form
   target's path and query: its authority is not sent, since the upstream
@@ -1477,6 +1505,9 @@ a cancellation, each reaching the upstream's handler; 200 calls at once;
 UNAVAILABLE for an upstream that isn't there). Both under ASAN.
 
 ## Static files
+
+To serve generated HTML with directory indexes, follow the
+[static site guide](STATIC-SITES.md).
 
 `Static(app, root, prefix, cache_control, precompressed, cache_bytes,
 cache_file_max)` serves files from under a root for GET and HEAD, and

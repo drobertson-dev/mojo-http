@@ -284,12 +284,12 @@ struct CreateForm(AsyncRoute):
     var state: State[Services]
     var form: Body[FormIn]
 
-    __async def handle(self) raises -> FormCreated:
+    async def handle(self) raises -> FormCreated:
         var db = self.state[].db
         var token = new_token()
         var title = self.form.value.title[].copy()
         var params = form_params(self.form.value, token)
-        var o = __await db.query(
+        var o = await db.query(
             "INSERT INTO forms (title, owner_token, fields, max_submissions, opens_at, retention) VALUES ($1, $2, $3::jsonb, $4, $5, $6) RETURNING id",
             params,
         )
@@ -315,10 +315,10 @@ struct ReadForm(AsyncRoute):
     var state: State[Services]
     var form_id: Path[Int]
 
-    __async def handle(self) raises -> FormRecord:
+    async def handle(self) raises -> FormRecord:
         var db = self.state[].db
         var params = id_params(self.form_id.value)
-        var o = __await db.query(FORM_JSON, params)
+        var o = await db.query(FORM_JSON, params)
         return form_of(o^)
 
 
@@ -344,10 +344,10 @@ struct ListSubmissions(AsyncRoute):
     var form_id: Path[Int]
     var limit: Query[Int, default="100", ge=1, le=1000]
 
-    __async def handle(self) raises -> List[SubmissionOut]:
+    async def handle(self) raises -> List[SubmissionOut]:
         var db = self.state[].db
         var params = list_params(self.form_id.value, self.limit.value)
-        var o = __await db.query(
+        var o = await db.query(
             String(
                 "SELECT coalesce(json_agg(j ORDER BY seq), '[]')::text FROM (SELECT seq, ",
                 SUBMISSION_JSON,
@@ -523,35 +523,35 @@ struct Submit(AsyncRoute):
     var body: Body[SubmissionIn]
     var hold_ms: Query[Int, default="0", ge=0, le=10000]
 
-    __async def handle(self) raises -> SubmissionOut:
+    async def handle(self) raises -> SubmissionOut:
         var db = self.state[].db
         var hub = self.state[].hub
         var context = self.req.context()
         var hold = self.hold_ms.value
         var job = submitting(self.form_id.value, self.body.value)
-        var b = __await db.begin()
+        var b = await db.begin()
         if not b.is_success():
             return submitted(job, 503, hub)
         var tx = b.take_value()
         var p1 = form_id_params(job)
-        var r1 = __await tx.query("SELECT fields::text, max_submissions, submissions FROM forms WHERE id = $1 FOR UPDATE", p1)
+        var r1 = await tx.query("SELECT fields::text, max_submissions, submissions FROM forms WHERE id = $1 FOR UPDATE", p1)
         var verdict = judge(job, r1^)
-        _ = __await context.sleep_ms(hold_ms(hold, verdict))
+        _ = await context.sleep_ms(hold_ms(hold, verdict))
         if verdict == 0:
             var p2 = insert_params(job)
-            var r2 = __await tx.query(
+            var r2 = await tx.query(
                 String("INSERT INTO submissions (form_id, seq, answers) VALUES ($1, $2, $3::jsonb) RETURNING ", SUBMISSION_JSON, "::text"), p2
             )
             verdict = inserted(job, r2^)
         if verdict == 0:
             var p3 = form_id_params(job)
-            var r3 = __await tx.query("UPDATE forms SET submissions = submissions + 1 WHERE id = $1", p3)
+            var r3 = await tx.query("UPDATE forms SET submissions = submissions + 1 WHERE id = $1", p3)
             verdict = done(r3^)
         if verdict == 0:
-            var c = __await tx.commit()
+            var c = await tx.commit()
             verdict = done(c^)
         else:
-            var back = __await tx.rollback()
+            var back = await tx.rollback()
             _ = back^
         return submitted(job, verdict, hub)
 
@@ -565,10 +565,10 @@ struct ReadHealth(AsyncRoute):
     comptime Out = Health
     var state: State[Services]
 
-    __async def handle(self) raises -> Health:
+    async def handle(self) raises -> Health:
         var db = self.state[].db
         var hub = self.state[].hub
-        var o = __await db.query("SELECT 1", now_ns() + 2_000_000_000)
+        var o = await db.query("SELECT 1", now_ns() + 2_000_000_000)
         return health_of(o^, hub)
 
 
@@ -585,7 +585,7 @@ def subscribe(form_id: Int) -> Mailbox:
     return shared()[].hub.subscribe(topic(form_id))
 
 
-__async def feed(h: Int, g: Int, form_id: Int) -> Int:
+async def feed(h: Int, g: Int, form_id: Int) -> Int:
     """What is submitted to the form, to the WebSocket, until it is told
     to stop (the socket's handler cancels it)."""
     var box = subscribe(form_id)
@@ -593,10 +593,10 @@ __async def feed(h: Int, g: Int, form_id: Int) -> Int:
     # come back from a loop whose condition reads an awaited struct's field.)
     var more = True
     while more:
-        var st = __await box.next()
+        var st = await box.next()
         more = st.code == 0
         if more:
-            _ = __await feed_op(h, g, box)
+            _ = await feed_op(h, g, box)
     return 0
 
 
@@ -606,18 +606,18 @@ def listeners(req: Request, res: Response):
     res.text(String(shared()[].hub.subscribers(topic(req.param_int("id")))))
 
 
-__async def live(req: Request, res: Response) -> Int:
+async def live(req: Request, res: Response) -> Int:
     """GET /forms/:id/live, a WebSocket: each submission to the form as it
     is made, whichever worker took it."""
     var ws = res.websocket()
-    if __await ws.accept() != 0:
+    if await ws.accept() != 0:
         return 0
     var pump = spawn(feed(res._h, res._g, req.param_int("id")))
-    var kind = __await ws.receive()
+    var kind = await ws.receive()
     while kind >= 0:
-        kind = __await ws.receive()
+        kind = await ws.receive()
     pump.cancel()
-    _ = __await pump^.join()
+    _ = await pump^.join()
     return 0
 
 
@@ -696,23 +696,23 @@ def idle() -> Int:
     return soon(shared()[].idle_seconds)
 
 
-__async def summary(req: Request, res: Response) -> Int:
+async def summary(req: Request, res: Response) -> Int:
     """GET /forms/:id/summary, server-sent events: the summarizer's words
     for the form's answers, each passed on as it comes. A client that
     leaves ends the summarizer's stream; a summarizer that stops ends the
     client's with an `error` event."""
     var db = the_db()
     var params = id_params(req.param_int("id"))
-    var rows = __await db.query("SELECT coalesce(json_agg(answers ORDER BY seq), '[]')::text FROM submissions WHERE form_id = $1", params)
+    var rows = await db.query("SELECT coalesce(json_agg(answers ORDER BY seq), '[]')::text FROM submissions WHERE form_id = $1", params)
     var request = summarize_request(req, rows^)
     var client = summarizer()
-    var o = __await client.open(request, soon(5))
+    var o = await client.open(request, soon(5))
     var events = upstream_events(o^, res)
-    var code = __await events.next(idle())
+    var code = await events.next(idle())
     while code == 1:
-        _ = __await res.send(event_text(events))
-        code = __await events.next(idle())
-    _ = __await res.send(last_event(events, code))
+        _ = await res.send(event_text(events))
+        code = await events.next(idle())
+    _ = await res.send(last_event(events, code))
     return 0
 
 
@@ -745,14 +745,14 @@ def tallied(at: Int, n: Int, res: Response):
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Int](count=2)))
 
 
-__async def attach(req: Request, res: Response) -> Int:
+async def attach(req: Request, res: Response) -> Int:
     """POST /forms/:id/attachments: a file of any size, read as it comes
     and never held: its length and a checksum back."""
     var at = tally_new()
-    var n = __await req.read()
+    var n = await req.read()
     while n > 0:
         taken(req, at)
-        n = __await req.read()
+        n = await req.read()
     tallied(at, n, res)
     return 0 if n == 0 else 1
 
@@ -795,36 +795,36 @@ def event_of(box: Mailbox, form_id: Int) -> ProtoWriter:
 struct Forms(FormsService):
     @staticmethod
     @always_inline
-    __async def get_stats(request: FormRef, mut reply: Stats, mut call: GrpcCall) -> Int:
+    async def get_stats(request: FormRef, mut reply: Stats, mut call: GrpcCall) -> Int:
         var db = the_db()
         var form_id = request.form_id
         var params = id_params(form_id)
-        _ = __await sleep_ms(request.slow_ms)
-        var o = __await db.query("SELECT title, submissions, max_submissions FROM forms WHERE id = $1", params, by(call))
+        _ = await sleep_ms(request.slow_ms)
+        var o = await db.query("SELECT title, submissions, max_submissions FROM forms WHERE id = $1", params, by(call))
         return stats_into(reply, o^, form_id)
 
     @staticmethod
     @always_inline
-    __async def watch(request: FormRef, call: GrpcStream) -> Int:
+    async def watch(request: FormRef, call: GrpcStream) -> Int:
         var form_id = request.form_id
         var box = subscribe(form_id)
         var more = True
         while more:
-            var st = __await box.next()
+            var st = await box.next()
             more = st.code == 0
             if more:
-                _ = __await call.send(event_of(box, form_id))
+                _ = await call.send(event_of(box, form_id))
         return GRPC_OK
 
 
 # ------------------------------------------------------------------- main
 
 
-__async def migrate(done_at: Int) -> Int:
+async def migrate(done_at: Int) -> Int:
     """Make the tables, if they aren't there."""
     var db = the_db()
-    var a = __await db.query(SCHEMA_FORMS)
-    var b = __await db.query(SCHEMA_SUBMISSIONS)
+    var a = await db.query(SCHEMA_FORMS)
+    var b = await db.query(SCHEMA_SUBMISSIONS)
     noted(done_at, a.is_success() and b.is_success())
     db.close()  # (this thread's connections: the workers make their own)
     return 0

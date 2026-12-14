@@ -1,0 +1,26 @@
+{
+  "name": "mojo-http-docs",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.3 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "build": "nuxt generate",
+    "check": "node scripts/check-site.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@fontsource-variable/newsreader": "5.3.1",
+    "@lucide/vue": "1.91.0",
+    "github-slugger": "^2.0.0",
+    "highlight.js": "^11.11.1",
+    "markdown-it": "^14.1.0",
+    "nuxt": "4.7.1",
+    "vue": "3.5.47",
+    "vue-router": "5.7.1"
+  }
+}

@@ -30,15 +30,15 @@ def echo(req: Request, res: Response):
     res.write_bytes(req.body_bytes())
 
 
-__async def ticks(req: Request, res: Response) -> Int:
+async def ticks(req: Request, res: Response) -> Int:
     """Streamed: three lines, 100 ms apart, sleeping through the request's
     own Context (no core-specific runtime import)."""
     var cx = req.context()
     var i = 0
     while i < 3:
-        if __await res.send(String("tick ", i, "\n")) != 0:
+        if await res.send(String("tick ", i, "\n")) != 0:
             return 1  # the client went away
-        var st = __await cx.sleep_ms(100)
+        var st = await cx.sleep_ms(100)
         if not st.ok():
             return 1  # cancelled, or the request is over
         i += 1
@@ -54,11 +54,11 @@ def report(res: Response, total: Int, code: Int):
         res.text(String(total, " bytes\n"))
 
 
-__async def upload(req: Request, res: Response) -> Int:
+async def upload(req: Request, res: Response) -> Int:
     """Read as it arrives: any size, constant memory."""
     var total = 0
     while True:
-        var n = __await req.read()
+        var n = await req.read()
         if n <= 0:
             report(res, total, n)
             return 0

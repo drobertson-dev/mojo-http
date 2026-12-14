@@ -1,0 +1,6 @@
+node_modules/
+.nuxt/
+.output/
+dist
+app/generated/
+public/font-licenses.txt

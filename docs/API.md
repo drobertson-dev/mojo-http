@@ -1,22 +1,24 @@
-# The FastAPI-shaped layer
+# Build a typed JSON API
 
-`mojo_http.api` builds a JSON API the way FastAPI does, in pure Mojo:
-- **models** are plain structs;
-- **endpoints** declare their inputs and are checked before they run;
-- **errors** come back in FastAPI's format;
-- the **OpenAPI document** and Swagger UI are generated.
-
-Compile-time reflection (`reflect[T]`) does the work FastAPI gets from
-Python's type hints and Pydantic. No Python is involved.
-
-[examples/api_server.mojo](../examples/api_server.mojo) is a complete
-application. [tests/api/fastapi_app.py](../tests/api/fastapi_app.py) is the
-same application in FastAPI, and `pixi run api-check` checks that the two
-answer alike.
+Define your data with Mojo structs. The API layer reads the types of
+your fields at compile time and uses them to validate requests, encode
+responses and generate an OpenAPI document. The server runs entirely
+in Mojo.
 
 ## Side by side
 
+Here is a small FastAPI route. It accepts an integer ID and an optional
+description, and returns one item.
+
 ```python
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI()
+
+
 class Item(BaseModel):
     name: str
     price: float
@@ -30,7 +32,14 @@ def read_item(item_id: int, q: Optional[str] = None):
     return Item(name="pen", price=1.5, tags=[], description=q)
 ```
 
+This Mojo version uses a route struct. Its fields describe the inputs,
+and `Out` sets the response type. In the [Pixi project](GETTING-STARTED.md#install-the-package)
+from the first guide, save the following as `items.mojo`.
+
 ```mojo
+from mojo_http.api import Api, HTTPException, Path, Query, Route, serve
+
+
 @fieldwise_init
 struct Item(Copyable):
     var name: String
@@ -51,25 +60,51 @@ struct ReadItem(Route):
 def main() raises:
     var api = Api(title="Items")
     api.get[ReadItem]("/items/{item_id}")
-    serve(api^, "0.0.0.0", 8000, workers=4)
+    serve(api^, "127.0.0.1", 8000, workers=1)
 ```
 
-Mojo 1.2 can't read a function's parameter types through reflection, so an
-endpoint is a struct: its fields are the parameters FastAPI would read from
-the function's signature.
+Build and run the example.
+
+```sh
+pixi run mojo-patched build items.mojo
+./items
+```
+
+From another terminal, request the item.
+
+```sh
+curl -s 'http://127.0.0.1:8000/items/1?q=blue'
+```
+
+```json
+{"name":"pen","price":1.5,"tags":[],"description":"blue"}
+```
+
+| Request | Result | Where the response comes from |
+| --- | --- | --- |
+| `GET /items/1?q=blue` | 200 | `handle` returns the item with the query value as its description. |
+| `GET /items/2` | 404 | `handle` receives a valid integer and raises `HTTPException`. |
+| `GET /items/pen` | 422 | `Path[Int]` rejects the request before `handle` runs. |
+| `GET /openapi.json` | 200 | The API describes the same route and its schema. |
+
+Open [Swagger UI](http://127.0.0.1:8000/docs) to try other inputs.
+The [complete application](../examples/api_server.mojo) adds a store
+and more routes. The [FastAPI equivalent](../tests/api/fastapi_app.py)
+provides a reference for [compatibility checks](#compatibility-with-fastapi).
 
 ## Models
 
-A model is a struct whose fields have supported types:
-- `String`, `Int`, `Float64`, `Bool`;
-- `Date`, `DateTime`, `Time`, `TimeDelta`, `UUID` (below);
-- `List[T]`, `Optional[T]`;
-- `Enum`, `OneOf`, `IntEnum`, `IntOneOf` (below), `Map[T]` (a JSON
-  object of string keys), and `Field` (defaults and constraints);
-- other models.
+A model is a struct. Its fields can use any of these types.
 
-It needs no trait and no code: reflection reads its fields. A model has at
-most 64 fields; any other field type is a compile-time error.
+- `String`, `Int`, `Float64` and `Bool`
+- `Date`, `DateTime`, `Time`, `TimeDelta` and `UUID`
+- `List[T]`, `Optional[T]` and [`Dict[String, T]`](#dictionaries)
+- `Enum`, `OneOf`, `IntEnum` and `IntOneOf` for choices
+- `Field` for defaults and constraints
+- Other models
+
+Mojo HTTP reads up to 64 fields at compile time. Unsupported field types
+produce a compiler error.
 
 **Required and optional fields.** An `Optional` field may be absent, and is
 then `None`; any other field is required. Pydantic needs `= None` for this,
@@ -100,30 +135,83 @@ struct Shirt(Copyable):
   `Int` input is ("2", `2.0`, `true`), then must be one of the values, with
   the same errors (`Input should be 1, 2 or 3`).
 
-**Objects of string keys** are Pydantic's `dict[str, T]`:
+### Dictionaries
+
+Use `Dict[String, T]` for a JSON object, just as you would use
+`dict[str, T]` in FastAPI. The keys must be strings. The value type
+determines how Mojo HTTP validates each entry.
+
+**Using v0.0.7?** Import `Map` from `mojo_http.api` and use `Map[T]` for
+JSON fields on that version. Native `Dict` encoding requires a newer build.
 
 ```mojo
+from std.collections import Dict
+from mojo_http.api import from_json, to_json
+
+
 @fieldwise_init
-struct Task(Copyable):
-    var scores: Map[Int]
-    var tags: Field[Map[List[String]], default="{}"]
+struct Board(Copyable):
+    var scores: Dict[String, Int]
+
+
+def main() raises:
+    var board = Board({"Ada": 41})
+    board.scores["Ada"] += 1
+    board.scores["Lin"] = 17
+    var text = to_json(board)
+    print(text)
+    var back = from_json[Board](text)
+    print(back.scores["Ada"])
 ```
 
-- **`Map[T]`** holds a Mojo `Dict[String, T]` (`.items`), with `m["a"]`
-  (the value in place, as `Dict`'s: `m["tags"].append(t)`; `.copy()` for
-  a copy), `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a
-  `Dict`.
-- **`Dict[String, T]` itself** is read, written and described in the
-  schema the same way, wherever a `Map[T]` could be: `var scores:
-  Dict[String, Int]`, a list of them, an optional one, a whole body. The
-  keys are strings.
-- **As Pydantic:** a repeated key keeps its last value, the keys keep
-  their order, another value is `dict_type`, and a value's error is
-  located at its key (`["body", "scores", "a"]`). In the document it is
-  `additionalProperties`.
+```text
+{"scores":{"Ada":42,"Lin":17}}
+42
+```
 
-**Dates, times and UUIDs** are Python's `date`, `datetime` and `UUID`,
-read as Pydantic reads them:
+A dictionary can also be the entire request or response body, an
+optional field or an element of a list. For example, use
+`Dict[String, List[String]]` to group tags by name.
+
+- Keys keep their insertion order. A repeated key keeps the last value.
+- A non-object input produces `dict_type`. An invalid score for Ada
+  points to `["body", "scores", "Ada"]`.
+- OpenAPI describes `scores` as an object with
+  `"additionalProperties": {"type": "integer"}`.
+
+Existing `Map[T]` fields continue to work and have the same JSON schema.
+
+### JSON without a fixed schema
+
+Use `JsonDocument` when the structure varies between requests. For
+example, a handler can reverse an array while keeping the surrounding
+object and its other fields intact.
+
+```mojo
+from mojo_http.api import JsonDocument, to_json
+
+
+def main() raises:
+    var doc = JsonDocument('{"items":[1,2,3],"page":1}')
+    doc.reverse_array(0)
+    print(to_json(doc))
+```
+
+```json
+{"items":[3,2,1],"page":1}
+```
+
+`array_count()` counts all arrays. Their indexes start at zero in the
+order their closing brackets appear, so nested arrays come before their
+parents. `rotate_array(i, by)` shifts the elements right by `by` places.
+The parser preserves object member order and repeated names. It raises
+an error for invalid JSON or more than 64 levels of nesting. Set
+`max_depth` to a smaller value to lower that limit.
+
+### Dates, times and UUIDs
+
+Use `Date`, `DateTime` and `UUID` for Python’s `date`, `datetime` and
+`UUID`. They accept the same input formats as Pydantic.
 
 ```mojo
 @fieldwise_init
@@ -190,8 +278,10 @@ struct Slot(Copyable):
 - **In the document** they are strings of `format` `time` and `duration`.
   Inputs take them too: `Query[TimeDelta, default="PT5M"]`.
 
-**Defaults and constraints** are Pydantic's `Field(...)`, as the field's
-type, since a Mojo struct field can't have a default:
+### Defaults and constraints
+
+Use `Field` as the field type to declare a default or a constraint. This
+plays the same role as `Field(...)` in Pydantic.
 
 ```mojo
 @fieldwise_init
@@ -221,6 +311,8 @@ struct Product(Copyable):
   in its order: a list past its most is refused for that before its items
   are looked at, and one short of its least only when every item was
   valid. In the document they are `minItems` and `maxItems`.
+
+### Decoding and encoding
 
 **Decoding** follows Pydantic's lax mode, which is what FastAPI validates
 request bodies with:
@@ -416,7 +508,8 @@ struct Upload(Route):
 - **Before the dependencies:** a multipart body is received whole, then
   the route's dependencies run, so a client the route would refuse (a
   401) has sent its body first. What is held for it meanwhile is
-  `max_upload_memory` in memory and the rest of `max_upload` on disk,
+  up to `max_upload_memory` of file data in memory and as much again
+  for other fields. Extra files can occupy temporary storage
   for as long as it keeps sending (the server's `body_idle_timeout_ms`;
   `body_deadline_ms` bounds the whole body, and is off unless set).
 - **The grammar is python-multipart's,** so a body FastAPI refuses
@@ -460,8 +553,8 @@ struct Search(Route):
 **Patterns.** `pattern="^[a-z0-9_-]{3,16}$"` is Pydantic's: Rust's `regex`
 crate, as pydantic-core 2.50.2 bundles it (regex-syntax 0.8.11). The
 engine is [mojo_http/regex/engine.mojo](../mojo_http/regex/engine.mojo), checked
-against Pydantic by a corpus ([tests/regex](../tests/regex)) and a fuzz
-target.
+against Pydantic by a [corpus test](../tests/regex/check.py) and a
+fuzz target.
 - **A search, not a full match.** `abc` matches `xabcx`. `$` is the end of
   the text, so `^abc$` doesn't match `"abc\n"` (unlike Python's `re`).
 - **Unicode by default.** `\d` is any decimal digit (`٣` too), `\w` and
@@ -592,7 +685,7 @@ struct ListItems(Route):
 - **The three kinds:**
   - **`Inputs`:** the value is the struct, filled.
   - **`Resolver`:** the value is `resolve()`'s, typed `Out`.
-  - **`AsyncResolver`:** the same, but `__async def resolve(self)` may
+  - **`AsyncResolver`:** the same, but `async def resolve(self)` may
     wait.
 - **Order:** a route's dependencies resolve depth-first, in field order,
   before the route's own inputs are read.
@@ -648,8 +741,8 @@ struct Session(Resolver, Cleanup):
 struct Upstream(Resolver, AsyncCleanup):           # a cleanup that waits
     comptime Out = Int
     ...
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
-        _ = __await client.request(context.context(), goodbye)
+    async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+        _ = await client.request(context.context(), goodbye)
 
 
 struct Transfer(Route):
@@ -703,9 +796,7 @@ struct Transfer(Route):
   - The context, and every copy of it, goes stale when its call returns.
   - A route with an async cleanup is served async.
   - The conformance takes `ref value`:
-    `__async def cleanup(self, ref value: Int, ...)`. (On Modular's 1.2.0
-    a plain borrowed value fails to build when its type is
-    register-passable: `probes/crashers/c13`.)
+    `async def cleanup(self, ref value: Int, ...)`.
 - **Lifetimes:** a request-scope cleanup can't depend, directly or through
   other dependencies, on a function-scope one, which would be cleaned up
   first. `add` refuses such a route. FastAPI only checks direct uses.
@@ -865,9 +956,9 @@ struct Caller(AsyncDependency):
     var name: String
 
     @staticmethod
-    __async def resolve(req: Request) raises -> Self:
+    async def resolve(req: Request) raises -> Self:
         var name = String(req.header("x-caller"))
-        _ = __await req.context().sleep_ms(1)  # a lookup, say
+        _ = await req.context().sleep_ms(1)  # a lookup, say
         if name.byte_length() == 0:
             raise HTTPException(401, "Not authenticated")
         return Self(name^)
@@ -900,8 +991,8 @@ struct Later(AsyncRoute):
     var n: Path[Int]
     var req: Request
 
-    __async def handle(self) raises -> Doubled:
-        _ = __await self.req.context().sleep_ms(10)
+    async def handle(self) raises -> Doubled:
+        _ = await self.req.context().sleep_ms(10)
         if self.n.value < 0:
             raise HTTPException(400, "n must not be negative")
         return Doubled(self.n.value, 2 * self.n.value)
@@ -922,10 +1013,6 @@ struct Later(AsyncRoute):
   Request-scope cleanups that wait are the exception, by design: they run
   after the response, in one task the server supervises, so that a client
   leaving does not cancel them.
-- **Its code is plain Mojo:** a `for` around an await, an `Optional` or a
-  value from a raising call held across one are all fine. (They were not
-  on Modular's 1.2.0 compiler, which this project no longer uses:
-  docs/ASYNC-ENVELOPE.md.)
 
 ## Errors
 
@@ -945,7 +1032,7 @@ and message, and the input:
 - **Size.** Each error repeats what the client sent, so a 422 is bounded
   whatever the body's size: an input longer than 4 KiB is left out of its
   error (the error has no `input`, as Pydantic's has none without
-  `include_input`); a `Map`'s key in a location is cut at 256 bytes, with
+  `include_input`); a dictionary key in a location is cut at 256 bytes, with
   `...` after it; and the body holds the errors that fit in 256 KiB, in
   order, the rest left out. FastAPI bounds none of these.
 - **What is held while a body is decoded** is bounded the same way: the
@@ -953,7 +1040,7 @@ and message, and the input:
   items past that are still read (malformed JSON is malformed wherever
   it is) but neither their errors nor their values are kept, since the
   request has failed. The answer is the one every error held would
-  give, byte for byte, with one exception: a `Map` whose errors have
+  give, byte for byte, with one exception: a dictionary whose errors have
   passed 256 KiB is not looked at again, so a key of it that comes a
   second time after that point keeps the errors of its earlier value
   where Pydantic would report its last value's. JSON written by a
@@ -1079,9 +1166,9 @@ struct Maintenance(Copyable, Middleware):
 
 
 struct Timed(AsyncMiddleware, Copyable):
-    __async def call(mut self, req: Request, res: Response, next: Next) -> Int:
+    async def call(mut self, req: Request, res: Response, next: Next) -> Int:
         var began = req.context().now_ns()
-        var code = __await next.run()            # the rest, and the route
+        var code = await next.run()              # the rest, and the route
         record(req.context().now_ns() - began)
         return code
 ```
@@ -1182,142 +1269,16 @@ tests the routes of `examples/api_server.mojo` this way.
 
 ## Compatibility with FastAPI
 
-The aim is FastAPI's contract, not its accidents:
-- **What clients and tools rely on is kept:** statuses, the error bodies
-  (`detail`, `loc`, `type`, `msg`), the OpenAPI document's content, and
-  well-known behaviour such as Pydantic's lax numbers.
-- **What is only a side effect is not copied:** for instance, FastAPI
-  orders a schema's keys one way for a query parameter and another for a
-  form field, and writes some integer bounds as `0.0`. The checker
-  compares the document as data, so neither counts.
-- **Where FastAPI is wrong, mojo-http departs from it,** and says so (the
-  table below).
+Mojo HTTP checks status codes, headers, JSON, validation errors and the
+OpenAPI document against FastAPI reference applications such as
+[fastapi_app.py](../tests/api/fastapi_app.py).
+The comparison treats JSON object keys as unordered. The table lists
+behaviours where clients can see a difference.
 
-`pixi run api-check` sends the same 42 requests to the example and compares
-the answers with ones recorded from FastAPI 0.162.0 and Pydantic 2.14.2:
-status, Content-Type, `Allow` and `Location`, and the body as JSON. The OpenAPI document is
-compared too. `REFERENCE=1` compares with a live FastAPI instead; it needs
-[uv](https://docs.astral.sh/uv/).
-
-A second suite, **inputs** (`--suite inputs`, 93 requests), checks
-[tests/api/inputs_server.mojo](../tests/api/inputs_server.mojo) against
-[tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py):
-- defaults and every constraint, on inputs and on a model's fields, at and
-  past their bounds, with characters counted rather than bytes;
-- cookies: missing, repeated, quoted, escaped, a part with no name;
-- forms: urlencoded, multipart, empty fields, a JSON body sent instead;
-- uploads: one file, several, bytes, an optional file, none chosen, no
-  content type, a UTF-8 filename, text sent instead, a boundary's prefix
-  in a file, one past the spool size, Starlette's limits;
-- enums: an Enum path parameter, a Literal query with a default, and a
-  model with both; values that aren't one of them, case, non-strings,
-  missing, null;
-- an async route: a result after the wait, an HTTPException raised after
-  it, a 422 before it;
-- async dependencies and sync ones, in both orders, against the inputs'
-  422;
-- integer enums and maps: an IntEnum path parameter, an integer Literal
-  query, lax values, values outside the set, integers past 64 bits, a
-  non-object, bad values in a map, repeated keys (the last value, in the
-  first one's place, as json.loads leaves them);
-- dates, datetimes and UUIDs: their forms, timestamps, and their errors;
-- a Latin-1 header.
-
-The ASGI checks run it against FastAPI itself through the bridge too.
-
-A third suite, **deps** (`--suite deps`, 22 requests), checks
-[tests/api/deps_server.mojo](../tests/api/deps_server.mojo) against
-[tests/api/fastapi_deps_app.py](../tests/api/fastapi_deps_app.py):
-- dependencies with inputs, nested three deep, with an async one under a
-  sync one;
-- their errors' order, and a raise over earlier errors;
-- one run per request;
-- a dependency that sets a response field;
-- a form dependency;
-- a path input in a dependency;
-- `HTTPException` headers;
-- the document.
-
-It compares `WWW-Authenticate` and `X-` fields too.
-
-A fourth, **auth** (`--suite auth`, 54 requests), checks
-[tests/api/auth_server.mojo](../tests/api/auth_server.mojo) against
-[tests/api/fastapi_auth_app.py](../tests/api/fastapi_auth_app.py):
-- every scheme: missing, malformed, another scheme, case and spaces;
-- with and without `auto_error`;
-- the token forms and their 422s, with scopes split as Python splits them (Unicode white space);
-- scopes through `Security` and `SecurityScopes`, and a route-level
-  scheme;
-- two schemes on one route;
-- the document's `security` and `securitySchemes`.
-
-A fifth, **cleanup** (`--suite cleanup`, 29 requests), checks
-[tests/api/cleanup_server.mojo](../tests/api/cleanup_server.mojo) against
-[tests/api/fastapi_cleanup_app.py](../tests/api/fastapi_cleanup_app.py).
-Each request is followed by `GET /log`, which returns what each cleanup saw
-once every cleanup has run. The cases:
-- the order and once-only rule at both scopes;
-- an HTTPException;
-- errors translated at function scope, at request scope, and by an async
-  cleanup;
-- an unhandled error;
-- a commit that fails after success;
-- validation after setup;
-- a failed setup;
-- async cleanups at both scopes;
-- an error raised after the response;
-- an error a cleanup would swallow.
-
-A sixth, **overrides** (`--suite overrides`, 12 requests), checks
-[tests/api/overrides_server.mojo](../tests/api/overrides_server.mojo)
-against [tests/api/fastapi_overrides_app.py](../tests/api/fastapi_overrides_app.py),
-each request again followed by `GET /log`. The cases:
-- every use replaced, once;
-- the replacement's own input missing, while the original's is given;
-- an async original replaced;
-- one lookup per use;
-- a replacement with a cleanup;
-- a replacement with a body, where the original has none;
-- scopes through a replaced scope-blind dependency;
-- the document, which describes the originals.
-
-A seventh, **bodies** (`--suite bodies`, 31 requests), checks
-[tests/api/bodies_server.mojo](../tests/api/bodies_server.mojo) against
-[tests/api/fastapi_bodies_app.py](../tests/api/fastapi_bodies_app.py). The
-cases:
-- a dependency's body alone, then embedded with the route's or another
-  dependency's;
-- sent flat, a number, a list, malformed, empty, a member missing or
-  invalid, a key repeated;
-- a scalar body, alone and embedded;
-- an optional member, and an optional body alone;
-- one body name in two dependencies, of one type or two;
-- `embed=True` on a scalar in a dependency, its member null too;
-- malformed JSON before a dependency that would refuse;
-- a body dependency used twice;
-- `embed=True` alone;
-- the document's `Body_` schemas.
-
-An eighth, **routers** (`--suite routers`, 13 requests), checks
-[tests/api/routers_server.mojo](../tests/api/routers_server.mojo) against
-[tests/api/fastapi_routers_app.py](../tests/api/fastapi_routers_app.py),
-each request followed by `GET /log`. The cases:
-- the order of the app's, the inclusion's, the router's and the route's
-  dependencies, with a value shared once;
-- an app dependency refusing;
-- their errors before the route's own, the others still running;
-- a router dependency's JSON body beside the route's own;
-- the document's parameters, body, tags and prefixes.
-
-The cases cover:
-- creating, reading, updating and deleting;
-- lax numbers, escapes and UTF-8;
-- percent-decoding;
-- every error type above, and malformed JSON;
-- the dependency's 401;
-- headers, 404 and 405.
-
-These answers differ on purpose, and the checker expects mojo-http's:
+From a checkout, run `pixi run api-check` for the recorded answers.
+Use `REFERENCE=1 pixi run api-check` to run the reference apps locally
+with [uv](https://docs.astral.sh/uv/). See the
+[comparison suites](../tests/api/api_check.py) for the individual cases.
 
 | Request | FastAPI | mojo-http |
 |---|---|---|
@@ -1328,7 +1289,7 @@ These answers differ on purpose, and the checker expects mojo-http's:
 | `"0__3"` as an integer | 3: Pydantic drops a run of underscores with the leading zeros (it refuses `"1__3"`) | `int_parsing` |
 | `NaN`, `Infinity` in a JSON body, or a body whose first two bytes hold a NUL | read: Python's json takes them, and the NUL for UTF-16 or UTF-32 | malformed JSON: JSON is UTF-8, and has no such tokens |
 | a response or 422 holding infinity, NaN or a lone surrogate (`"\ud800"`) | 500: FastAPI can't write it | the 422, or the response, with U+FFFD for the surrogate |
-| a lone surrogate in the key of a `Map` (`{"\ud800a": 1}`) | written back as three bytes that aren't UTF-8 | U+FFFD for the surrogate, as everywhere else |
+| a lone surrogate in a dictionary key (`{"\ud800a": 1}`) | written back as three bytes that aren't UTF-8 | U+FFFD for the surrogate, as everywhere else |
 | a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |
@@ -1386,36 +1347,9 @@ operation ids match FastAPI's. Each handler raises 501
 until it is written; everything around it already works (validation,
 errors, the document).
 
-**The check:** `api-check` generates the servers for
-[tests/api/fastapi_app.py](../tests/api/fastapi_app.py) and
-[tests/api/fastapi_inputs_app.py](../tests/api/fastapi_inputs_app.py) from
-FastAPI's own documents, builds and serves them, and requires each
-server's `/openapi.json` to equal FastAPI's. Both do.
-
-**Enums and maps:** an enum component becomes `comptime Name =
-Enum["Name", ...]` (strings) or `IntEnum["Name", ...]` (integers), an
-inline enum (a Literal) a `OneOf[...]` or `IntOneOf[...]`, and an object of
-string keys a `Map[T]`.
-
-**Not supported:** enums mixing types, `oneOf` and non-integer bounds are
-reported, and generation stops.
-
-## Performance
-
-On AWS, the API layer was measured against the same two endpoints with
-axum and serde, and with FastAPI on uvicorn
-([bench/README.md](../bench/README.md#the-api-layer-against-axum-and-fastapi-2026-10-31)).
-The endpoints were a GET with path and query inputs, and a POST of a
-validated JSON body; each answered with a model. On one core:
-
-| | GET req/s | POST req/s | CPU per request |
-|---|---|---|---|
-| mojo_http.api | 282k | 243k | 3.5-4.1 us |
-| axum | 219k | 173k | 4.5-5.8 us |
-| FastAPI | 13.9k | 13.8k | 72 us |
-
-That is 1.3-1.4 times axum, and 18-20 times FastAPI with a twentieth of the
-CPU per request.
+The [API checks](../scripts/api-check.sh) generate and run servers
+from the items, inputs and models examples. They compare the generated
+OpenAPI documents with the originals.
 
 ## Limits
 

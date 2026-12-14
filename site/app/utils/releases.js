@@ -1,0 +1,91 @@
+import { releases, github } from '../generated/navigation.json'
+
+const highlights = {
+  unreleased: {
+    title: 'Unreleased changes',
+    points: [],
+    guide: ['JSON dictionaries', '/docs/api#dictionaries'],
+  },
+  '0.0.7': {
+    title: 'Lighter connections and faster templates',
+    points: [
+      'Idle connections now release more of their memory between requests.',
+      'Rendering the same 201-row fortunes page took 300,000 instructions, down from 564,000.',
+      'Large responses need fewer writes. A TLS fix keeps connections open after file responses.',
+    ],
+    guide: ['HTML templates', '/docs/templates'],
+  },
+  '0.0.6': {
+    title: 'Security fixes and compiler repairs',
+    points: [
+      'This release includes fixes from the project’s security review and 30 compiler and standard library repairs.',
+      'Hash values can differ across processes. Store a stable identifier if a value needs to survive a restart.',
+      'Named temporary files now require a new filename.',
+    ],
+    guide: ['Toolchain', '/docs/building#the-toolchain'],
+  },
+  '0.0.5': {
+    title: 'Static files and HttpArena',
+    points: [
+      'Static file responses stay inside the configured root. The server also checks the Host field.',
+      'Remote PostgreSQL connections verify the server certificate by default.',
+      'This is the version measured in the November HttpArena run.',
+    ],
+    guide: ['Benchmark results', '/benchmarks'],
+  },
+  '0.0.4': {
+    title: 'Middleware and signed sessions',
+    points: [
+      'Add rate limits and signed sessions through middleware.',
+      'Handlers can now run directly in the calling task.',
+      'This is the first release built with the project’s patched Mojo compiler.',
+    ],
+    guide: ['Middleware', '/docs/api#middleware'],
+  },
+  '0.0.3': {
+    title: 'Shutdown and listener fixes',
+    points: [
+      'Every unfinished task gets a turn to return during shutdown.',
+      'Two servers starting at the same time can no longer claim the same Unix socket path.',
+    ],
+    guide: ['Graceful shutdown', '/docs/deploying#stopping'],
+  },
+  '0.0.2': {
+    title: 'First maintenance release',
+    points: [
+      'Nine fixes from the first release review each have a regression test.',
+      'A Unix listener preserves regular files at its socket path.',
+    ],
+    guide: ['Runtime', '/docs/architecture#the-runtime'],
+  },
+  '0.0.1': {
+    title: 'The first release',
+    points: [
+      'The native runtime, HTTP server and clients ship together.',
+      'Build a typed API, render HTML or serve an existing Python app through ASGI.',
+    ],
+    guide: ['Your first server', '/docs/getting-started'],
+  },
+}
+// The repository starts tagging releases at v0.0.4.
+const firstTag = releases.findIndex((r) => r.version === '0.0.4')
+export const versions = releases.map((r, i) => {
+  const description = highlights[r.version] || {
+    title: r.headline || 'Release ' + r.version,
+    points: r.points,
+  }
+  const label = r.date ? 'v' + r.version : 'Unreleased'
+  const dateLabel =
+    r.date &&
+    new Date(r.date).toLocaleDateString('en-GB', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'UTC',
+    })
+  const compare =
+    i < firstTag
+      ? github + '/compare/v' + releases[i + 1].version + '...' + (r.date ? label : 'main')
+      : null
+  return { ...r, ...description, label, dateLabel, compare }
+})

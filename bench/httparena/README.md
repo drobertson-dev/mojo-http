@@ -9,6 +9,11 @@ them into an HttpArena checkout in either of two forms: as they go into a
 pull request to HttpArena, or built from any commit of this checkout, to
 measure it on our own machines beside HttpArena's other entries.
 
+The direct entry opts into conformance checks for HTTP/1.1, HTTP/2,
+HTTP/3 and WebSocket, plus the resilience suite. The
+[local results](../../docs/PROTOCOLS.md#httparena-checks) list the cases
+run and the workloads the entry does not yet support.
+
 - `server.mojo`: the endpoints the profiles call, on mojo_http's `Router`:
   - `GET`/`POST /baseline11` and `GET /baseline2`: sum the query's
     integers, plus a POST body's (Content-Length or chunked);
@@ -42,7 +47,7 @@ measure it on our own machines beside HttpArena's other entries.
   One program per listener, a worker per CPU.
 - `entrypoint.sh` starts four of them:
   - 8080: HTTP/1.1, h2c by prior knowledge, WebSockets;
-  - 8082: the same, for the h2c profiles;
+  - Port 8082 accepts only cleartext HTTP/2 with prior knowledge (`h1 = false`).
   - 8081: TLS 1.3, ALPN `http/1.1` only;
   - 8443: TLS 1.3 with h2, and HTTP/3 over QUIC on UDP 8443.
 

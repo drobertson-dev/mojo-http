@@ -74,7 +74,7 @@ worked around in the server's code.
 | | |
 |---|---|
 | Upstream | `https://github.com/modular/modular.git`, tag `mojo/v1.2.0`, revision `527d069ee11a41ac5320af1f9402db0a66b2b868` (Apache-2.0 WITH LLVM-exception) |
-| `patches/mojo-1.2/` | 77 patches to the compiler and the standard library, applied in `series` order |
+| `patches/mojo-1.2/` | 78 patches to the compiler and the standard library, applied in `series` order |
 | `patches/linux/` | one patch to the Linux driver (an external ASAN runtime is linked first) |
 | `toolchain.lock.json` | the pin: the revision, each patch's hash, and the hash every patched source file must have afterwards, per platform |
 | `sanitizer.toml`, `sanitizer.lock` | the compiler-rt the ASAN checks link (a pixi environment of its own) |

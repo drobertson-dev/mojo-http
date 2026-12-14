@@ -1,8 +1,8 @@
 # Deploying
 
-How to run a mojo-http application on a server: in a container, or as a
-systemd service. Either way, put a mature reverse proxy in front of it if it
-faces a network you don't control ([security](../SECURITY.md)).
+Run a Mojo HTTP application in a container or as a systemd service.
+For networks outside your control, put a mature reverse proxy in front
+of the server and review the [security guidance](../SECURITY.md).
 
 ## Workers and CPUs
 
@@ -28,35 +28,47 @@ own CPU always.
 
 ## Settings
 
-What a deployment changes without a rebuild can go in a file:
+Use `ServerConfig.load` to change settings without rebuilding the server.
 
 ```mojo
 serve(app, "0.0.0.0", 8080, workers=16, config=ServerConfig.load("mojo-http.toml"))
 ```
 
-It has a line for each field of `ServerConfig` to change, and the rest keep their
-defaults:
+Set one field per line in `mojo-http.toml`. Fields you omit keep their
+defaults. An unknown field or an invalid value stops startup.
 
 ```toml
-# Behind Caddy, which adds its own.
+# The reverse proxy supplies the Date header.
 date_header = false
 max_body = 10_485_760
 ```
 
-A name that isn't a field, or a value of the wrong kind, stops the server at startup, so
-that a typo can't leave a setting at its default without a word.
+| Setting | When to change it |
+|---|---|
+| `date_header = false` | A proxy supplies `Date`. Leave it enabled for direct connections. |
+| `pin_workers = false` | Workers share CPUs with other busy processes. |
+| `share_idle_core = false` | Keep each worker on its own CPU even at low traffic. |
+| [`h1 = false`](#http2-only-listeners) | Reserve a TCP listener for HTTP/2. |
+| `h3 = true` | Enable HTTP/3 over UDP. On the public internet, `h3_retry = true` checks the client address at the cost of a round trip. |
+| [`memory_budget`](#memory) | Adjust when workers start closing connections to recover memory. |
+| `max_upload` (256 MiB) | Change the total size allowed for a multipart body. |
+| `max_upload_memory` (8 MiB) | Limit how much of that body stays in memory before route dependencies run. |
+| `ws_max_message` (1 MiB) | Allow larger WebSocket messages. Also check `ws_message_timeout_ms` (30 s). |
 
-The defaults are what to run unless there's a reason. These are the reasons:
+### HTTP/2-only listeners
 
-| Setting | When | What it does |
-|---|---|---|
-| `date_header = false` | Behind a proxy that adds its own (nginx and Caddy do). Leave it on if clients reach the server directly: RFC 9110 asks for it. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
-| `pin_workers = false` | Other busy work shares the CPUs. | See above. |
-| `share_idle_core = false` | The first two of the server's CPUs have other work that an idle server's workers shouldn't crowd. | See above. |
-| `h1 = false` | A listener for HTTP/2 alone: a gRPC service, a backend that a proxy reaches over h2c. | No HTTP/1.1 is spoken there: in cleartext a connection opens with HTTP/2's preface or is closed, over TLS `h2` is the one protocol offered. |
-| `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
-| `max_upload` (256 MiB), `max_upload_memory` (8 MiB) | Forms with files (`mojo_http.api`) larger than that, or a machine that should hold less for a client it hasn't authenticated yet. | The first bounds a multipart body, mostly on disk; the second is how much of one body is in memory before the route's dependencies have run. |
-| `ws_max_message` (1 MiB), `ws_message_timeout_ms` (30 s) | WebSocket messages larger than that (documents, images, a model's context), or large ones over slow links. | A connection may hold a message of that size while it arrives; the timeout is from a message's first byte to its last. |
+Both `h1` and `h2` default to `true`. If a backend accepts only HTTP/2,
+for example a gRPC service behind a proxy, use these settings.
+
+```toml
+h1 = false
+h2 = true
+```
+
+With TLS the listener advertises only `h2` through ALPN. On a cleartext
+port, clients must start with the HTTP/2 preface (prior knowledge).
+Keep `h1` enabled if a health check or proxy uses HTTP/1.1. Disabling
+both protocols prevents startup, even with HTTP/3 enabled.
 
 ### Long-lived connections
 
@@ -91,76 +103,49 @@ together with whatever its supervisor waits before killing the process
 largest value: a figure past what the clock can count (146 years of
 milliseconds) means a stop that waits for every request, however long.
 
-### Memory
+## Memory
 
-Every limit above is one connection's: a megabyte of body, a megabyte of
-WebSocket message, a few hundred kilobytes of response a client has not
-read yet. Twenty thousand connections each within its limits hold more
-than most machines have, and the kernel's own buffers for their sockets
-are charged to the same container. `memory_budget` is the limit on the
-sum.
+A per-request body limit still lets many simultaneous uploads fill a
+container. `ServerConfig.memory_budget` tells workers when to start
+closing connections to recover memory. Usage can briefly exceed this
+threshold. Keep a separate container limit.
 
-| `memory_budget` | The budget |
+| Value | Behaviour |
 |---|---|
-| `0` (the default) | In a container with a memory limit: the limit less a quarter of it (less 256 MiB in a small one, and never under half). With no limit: half of the machine's memory, for this process alone. |
-| a number | That many bytes, for everything in the container. |
-| `-1` | None. |
+| `0` (default) | Calculate the threshold from the container or machine. |
+| Positive integer | Use that many bytes. For example, `536_870_912` sets a 512 MiB threshold. |
+| `-1` | Disable connection shedding. Per-request limits still apply. |
 
-What is compared with it is the kernel's own count of what the container
-holds and cannot give back: the processes' memory, the socket buffers and
-tmpfs files, not the page cache. So other processes in the container
-count, and so does this one's memory that is nobody's buffer.
+**With a finite Linux cgroup v2 limit**, the server counts memory across
+the group, including other processes, socket buffers and tmpfs. It
+excludes reclaimable file cache. The automatic budget reserves a quarter
+of the limit for headroom. In smaller containers it reserves at least
+256 MiB where possible, up to half the limit.
 
-Under the budget nothing changes. Past it, each worker closes the
-connections holding the most, heaviest first: its share of what is held
-over seven eighths of the budget. A connection's weight is what it holds:
-a request or a WebSocket message being received, responses not yet sent
-or not yet acknowledged, its HTTP/2 or HTTP/3 streams' share of both. TCP
-connections are reset and HTTP/3 connections closed with
-H3_EXCESSIVE_LOAD, and what they held is freed at once: nothing more is
-sent to them, since what they were holding is the point. The server says
-so on its output, once a second at most, and `HttpServer.stats().shed`
-counts the connections closed this way.
+| Container limit | Automatic budget | Headroom |
+|---|---|---|
+| 4 GiB | 3 GiB | 1 GiB |
+| 768 MiB | 512 MiB | 256 MiB |
+| 256 MiB | 128 MiB | 128 MiB |
 
-Two kinds of connection are never closed for it:
+**Without a finite cgroup limit**, the server compares its own resident
+memory, less shared pages, with half the machine’s RAM by default.
+An explicit budget changes the threshold while keeping the same scope.
+If neither source is available, the server cannot enforce a budget.
 
-- **One holding less than 16 KiB.** Closing it gives nothing back, and it
-  is what an ordinary request looks like: requests go on being answered
-  while a flood is shed.
-- **Any, when the connections are not what fills the memory.** If those
-  holding 16 KiB or more hold less between them than an eighth of what
-  would have to be freed, the memory is the application's (a model it
-  has loaded, a cache, the Python process behind the ASGI bridge) or
-  another process's, and closing connections would cost each its request
-  and give back next to nothing. A service that means to hold most of
-  its container in its own memory needs no setting for that; it can also
-  give the budget as a number, or turn it off.
+**When usage crosses the threshold**, workers close the connections
+holding the most memory first, aiming to get back to seven eighths of the
+budget. They skip connections holding less than 16 KiB. If the candidates
+together hold less than an eighth of the memory to recover, the server
+leaves them open. In that case, check application caches and other processes.
 
-What a shed frees does not all show at once: the allocator keeps some of
-the pages it is given back, and the kernel goes on counting them. So
-after a shed the server closes more only for a reason:
+A large upload can be interrupted. TCP clients see a reset and HTTP/3
+clients see `H3_EXCESSIVE_LOAD`. Monitor `HttpServer.stats().shed` for
+the total number of connections closed this way across workers. Memory
+can take time to return to the OS after a connection closes.
 
-- more is held than that shed left, by the kernel's count, which is a
-  flood going on;
-- or the connections' own total, which each worker adds up once a second
-  until the container is back under the budget, has grown: connections
-  can grow back into the kept pages without the kernel's count moving;
-- or the count is past a ceiling, a quarter of the way from the budget to
-  the container's limit, where it closes at every look whatever came
-  before: there is too little room left to be wrong in.
-
-Back under the budget, the next time past it starts afresh.
-
-A worker looks when it is busy and at most every 50 ms, every 10 ms close
-to the budget: between two batches of the work it is doing anyway. A
-worker with nothing to do is not woken to look, since nothing of its
-grows; so a budget that is never reached costs a comparison a turn and
-one small read every 50 ms of work. Only while the budget is passed does
-each worker wake once a second for it.
-
-An honest connection can be among the heaviest: a large upload in
-progress while a flood fills the memory is closed with the rest. That is
-the price of staying up.
+See the [HttpArena checks](PROTOCOLS.md#httparena-checks) for results
+with the automatic budget in a 4 GiB container.
 
 ## Stopping
 

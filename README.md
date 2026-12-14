@@ -2,62 +2,27 @@
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/drobertson-dev/mojo-http)
 
-A native Mojo HTTP server and runtime built around compiler-generated
-coroutines, its own cooperative scheduler, and nonblocking I/O on io_uring
-(epoll and kqueue where it is not available). Each worker owns its executor
-and connections.
-
-![mojo-http's composite score in each of HttpArena's seven families, beside the untuned frameworks of the Flagship and Emerging leagues](docs/images/families-dark.png)
-
-From [HttpArena](https://github.com/http-arena/HttpArena)'s official run of
-this project's entry: one build, the framework's defaults, no setting
-changed between profiles. [Benchmarks](#benchmarks) has every profile.
-
-It is built with **its own toolchain: Mojo 1.2 with this project's compiler
-and standard-library patches**, whose recipe is in this repository
-([toolchain/](toolchain/README.md): what the patches repair, and what
-validates them). `pixi run toolchain-install` unpacks a built one into the
-checkout; the ASGI wheel and the conda packages bring it with them.
-Modular's own 1.2.0 release does not build this code.
-
-The toolchain is a bridge, not a fork. Each patch repairs one fault of
-Modular's release and has a reproduction that Modular's own compiler can
-be run against (those of a few recent repairs are kept back while Modular
-looks at them), so at every Mojo release the toolchain moves to it, the
-patches that release has made unnecessary are dropped, and the rest are
-carried over. When a release of Modular's builds this code and gets every
-reproduction right, the project goes back to Modular's compiler and the
-toolchain is retired.
+Mojo HTTP is a native HTTP server, runtime and application framework for
+Mojo. Each worker owns its connections. When one handler waits for I/O,
+the worker can serve another request.
 
 ## Quick start
 
-Install [Pixi](https://pixi.sh/latest/installation/). The host is Linux
-x86-64 (Ubuntu 24.04 with a system C toolchain; glibc 2.35 or later): the
-one platform the toolchain is built for so far. Linux ARM64 and Apple
-Silicon macOS follow when it is built for them.
+| I want to | Start here |
+| --- | --- |
+| Write a Mojo app | [Serve your first request](docs/GETTING-STARTED.md) with a packaged compiler and library. |
+| Build a JSON API | [Declare typed routes](docs/API.md) and generate OpenAPI documentation. |
+| Serve an existing Python app | [Install the ASGI wheel](docs/ASGI.md) in the app's Python environment. |
+| Preview a static site | [Serve a generated directory](docs/STATIC-SITES.md) with Mojo HTTP. |
+| Work on the server | [Build from a checkout](docs/BUILDING.md#building) and [run checks](CONTRIBUTING.md). |
 
-From a clone of this repository:
-
-```sh
-pixi install --locked
-pixi run toolchain-install   # the compiler, downloaded from this repository's release
-pixi run check
-pixi run build-examples
-./build/hello_server 8080 4
-```
-
-From another terminal:
-
-```sh
-curl http://127.0.0.1:8080/
-curl -N http://127.0.0.1:8080/stream
-```
-
-On Linux, install the system C/C++ tools (`build-essential` on Ubuntu).
-Independent protocol suites and reference benchmarks also need Go and Python;
-their script headers document additional setup.
+The native packages target Linux x86-64. The
+[getting started guide](docs/GETTING-STARTED.md#install-the-package)
+includes the `pixi.toml` you need to run the examples below.
 
 ## An application
+
+Save this program as `main.mojo` in your Pixi project.
 
 ```mojo
 from mojo_http.http import Request, Response, Router, serve
@@ -73,6 +38,10 @@ def main() raises:
     app.get("/hello/:name", hello)
     serve(app^, "127.0.0.1", 8080, workers=4)
 ```
+
+Build it with `pixi run mojo-patched build main.mojo` and start it with
+`./main`. From another terminal, `curl http://127.0.0.1:8080/hello/Mojo`
+returns `Hello, Mojo!`.
 
 ## A FastAPI-shaped API
 
@@ -144,12 +113,17 @@ it as one, failures, cancellations and concurrency included.
 
 ## Benchmarks
 
-[HttpArena](https://github.com/http-arena/HttpArena) runs every entry on
-one 64-core machine, with the same load and connection counts for each. The
-figures here are from its official run of [this project's
-entry](bench/httparena/README.md) ([pull request
-1893](https://github.com/http-arena/HttpArena/pull/1893)), the same binary
-for all 26 profiles, beside the leaderboard's current results.
+In local [HttpArena checks](docs/PROTOCOLS.md#httparena-checks), development
+builds passed all 645 scored protocol cases and stayed responsive in all
+37 resilience workloads run. Six more workloads require a `/parse` route
+and remain untested.
+
+These charts show the [official HttpArena run](https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672)
+of the [0.0.5 submission](https://github.com/http-arena/HttpArena/pull/1893)
+on 30 November 2026. The same build ran across 26 distinct profiles.
+See the [entry](bench/httparena/README.md) for the test setup.
+
+![Scores by workload family in the November run](docs/images/families-dark.png)
 
 Profile by profile, against the best untuned framework that ran each:
 
@@ -281,12 +255,9 @@ how to report a vulnerability.
 
 [Building and testing](docs/BUILDING.md) has every task and its prerequisites.
 
-Mojo async support is experimental, and Modular's 1.2.0 compiler gets a
-number of async shapes wrong: [the record of them](docs/ASYNC-ENVELOPE.md)
-is what this project's toolchain repairs, and the probes keep each one
-executable. One rule is the language's own and stays: an address kept as an
-`Int` does not keep its value alive. The lint (`pixi run lint PATH`, or
-`mojo-http-lint` from the package) reports it in an application's own code.
+The [toolchain](toolchain/README.md) pins the compiler and standard library.
+Use `pixi run lint PATH` in a checkout or `mojo-http-lint PATH` in a
+packaged environment to check [address lifetimes](docs/ASYNC-ENVELOPE.md#the-rule-that-remains).
 
 ## Layout and documentation
 
@@ -300,9 +271,13 @@ probes/     compiler behavior and failure reproducers
 bench/      benchmarks, load tools and reference history
 scripts/    build, sanitizer and conformance commands
 docs/       design, reference and compiler fault reports
+site/       Nuxt documentation, changelog and benchmark explorer
 ```
 
+- [Getting started](docs/GETTING-STARTED.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Static sites](docs/STATIC-SITES.md)
+- [Build and publish the documentation site](site/README.md)
 - [Building and testing](docs/BUILDING.md)
 - [The FastAPI-shaped layer](docs/API.md)
 - [The ASGI bridge](docs/ASGI.md)
@@ -311,7 +286,6 @@ docs/       design, reference and compiler fault reports
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
 - [What Modular's Mojo 1.2.0 gets wrong in async code](docs/ASYNC-ENVELOPE.md)
 - [Portable application contract](docs/APP-CONTRACT.md)
-- [Modularity](docs/MODULARITY.md)
 - [Compiler probes](probes/README.md)
 - [Security](SECURITY.md), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md)
 
