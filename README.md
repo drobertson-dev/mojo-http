@@ -6,6 +6,8 @@ Mojo HTTP is a native HTTP server, runtime and application framework for
 Mojo. Each worker owns its connections. When one handler waits for I/O,
 the worker can serve another request.
 
+Read the documentation at [mojohttp.dev](https://mojohttp.dev).
+
 ## Quick start
 
 | I want to | Start here |

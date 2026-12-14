@@ -24,9 +24,10 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/drobertson-dev/mojo-http"
-Documentation = "https://github.com/drobertson-dev/mojo-http/blob/main/docs/ASGI.md"
-Changelog = "https://github.com/drobertson-dev/mojo-http/blob/main/CHANGELOG.md"
+Homepage = "https://mojohttp.dev"
+Documentation = "https://mojohttp.dev/docs/asgi/"
+Repository = "https://github.com/drobertson-dev/mojo-http"
+Changelog = "https://mojohttp.dev/changelog/"
 Issues = "https://github.com/drobertson-dev/mojo-http/issues"
 
 [project.scripts]

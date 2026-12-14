@@ -15,7 +15,7 @@ and dependencies run in CPython as they do under any ASGI server, and
 mojo-http carries HTTP/1.1, HTTP/2 and WebSockets to it. `mojo-http --help`
 lists the options (HTTPS, worker processes or free-threaded worker threads,
 proxy headers, a Unix socket);
-[the ASGI bridge's guide](https://github.com/drobertson-dev/mojo-http/blob/main/docs/ASGI.md)
+[the ASGI bridge's guide](https://mojohttp.dev/docs/asgi/)
 has the details and the differences from uvicorn.
 
 **What it needs:**
