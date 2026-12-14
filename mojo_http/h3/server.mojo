@@ -1054,7 +1054,10 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                 return H3_FRAME_UNEXPECTED
             if t == H3_DATA or t == H3_HEADERS or t == H3_PUSH_PROMISE or is_http2_frame(t):
                 return H3_FRAME_UNEXPECTED
-            if t == H3_SETTINGS and n > 16384:
+            if (t == H3_SETTINGS or _has_push_id(t)) and n > 16384:
+                # A frame this server would hold, declared longer than it
+                # will: refused before a byte of it is kept (a GOAWAY of a
+                # gigabyte is no frame with a wrong length, it is a load).
                 return H3_EXCESSIVE_LOAD
             if _has_push_id(t) and n != 1 and n != 2 and n != 4 and n != 8:
                 return H3_FRAME_ERROR

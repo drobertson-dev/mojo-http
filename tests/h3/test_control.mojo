@@ -116,6 +116,30 @@ def test_control_stream_limits_and_lifetime() raises:
     put_frame_header(b, H3_SETTINGS, 16385)
     assert_equal(_feed(h, q, s, b), H3_EXCESSIVE_LOAD)
     assert_equal(s.block.cap, 0)
+    # A frame that carries one push ID, declared a gigabyte long (h3spec's
+    # over-long frame): a load, refused before any of it is kept. One a few
+    # bytes too long is a frame with the wrong length.
+    for kind in [0x07, 0x0D, 0x03]:  # GOAWAY, MAX_PUSH_ID, CANCEL_PUSH
+        var long_q = _quic(Int(Pointer(to=config)))
+        var long_h = H3Conn(0, 0)
+        var long_s = H3Stream(2, 0, 0)
+        assert_equal(_feed(long_h, long_q, long_s, _bytes("\x00\x04\x00")), 0)
+        var bytes = ByteBuf(0)
+        bytes.append_byte(UInt8(kind))
+        # A length of 2^30 in eight bytes for GOAWAY, as h3spec sends it; 16,385 in four for the others.
+        var length: List[Int] = [0xC0, 0, 0, 0, 0x40, 0, 0, 0] if kind == 0x07 else [0x80, 0, 0x40, 0x01]
+        for value in length:
+            bytes.append_byte(UInt8(value))
+        assert_equal(_feed(long_h, long_q, long_s, bytes), H3_EXCESSIVE_LOAD)
+        assert_equal(long_s.block.readable(), 0)
+    var near_q = _quic(Int(Pointer(to=config)))
+    var near_h = H3Conn(0, 0)
+    var near_s = H3Stream(2, 0, 0)
+    assert_equal(_feed(near_h, near_q, near_s, _bytes("\x00\x04\x00")), 0)
+    var near = ByteBuf(0)
+    for value in [0x07, 0x80, 0, 0x40, 0]:
+        near.append_byte(UInt8(value))
+    assert_equal(_feed(near_h, near_q, near_s, near), H3_FRAME_ERROR)  # 16,384: not over the limit
     for code in [H3_FRAME_ERROR, H3_FRAME_UNEXPECTED, H3_CLOSED_CRITICAL_STREAM, H3_STREAM_CREATION_ERROR]:
         var other = _quic(Int(Pointer(to=config)))
         var hc = H3Conn(0, 0)
