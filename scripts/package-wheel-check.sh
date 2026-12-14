@@ -63,7 +63,8 @@ print(r.status, json.loads(r.read())['http_version'])" "$PORT" 2>/dev/null || ec
     else
         libs=$(grep -o '/[^ ]*\.dylib' "$CHECK/server-$python.log" | sort -u)
     fi
-    kill "$server" 2>/dev/null
+    # (A server that has already gone is the failure reported below, not this script's.)
+    kill "$server" 2>/dev/null || true
     wait "$server" 2>/dev/null || true
     stray=$(printf '%s\n' "$libs" | grep -e '/\.pixi/' -e 'conda' -e '/build/toolchain/' -e 'mojo-http-toolchain' || true)
     bundled=$(printf '%s\n' "$libs" | grep -c -e 'mojo_http_asgi' || true)
@@ -71,6 +72,8 @@ print(r.status, json.loads(r.read())['http_version'])" "$PORT" 2>/dev/null || ec
         echo "ok   wheel on CPython $python ($mode): GET /scope -> 200; $bundled libraries from the wheel, none from Pixi or the toolchain"
     else
         echo "FAIL wheel on CPython $python: GET /scope -> $answer; from Pixi or the toolchain: ${stray:-none}; from the wheel: $bundled (see $CHECK)"
+        echo "     what the server said:"
+        tail -n 30 "$CHECK/server-$python.log" | sed 's/^/       /'
         status=1
     fi
 done
