@@ -1,10 +1,10 @@
 <script setup>
-import { ArrowUpRight } from '@lucide/vue'
+import { ArrowRight, ArrowUpRight, ListChecks, Activity } from '@lucide/vue'
 import runs from '../../arena.json'
 useSeoMeta({
   title: 'Benchmarks',
   description:
-    'Official HttpArena results for Mojo HTTP 0.0.5 by profile, connection count and server configuration.',
+    'Local conformance and resilience checks alongside published HttpArena throughput for Mojo HTTP 0.0.5.',
 })
 const stack = ref('Direct')
 const rows = computed(() => runs.filter((r) => r[0] === stack.value))
@@ -33,11 +33,30 @@ const plot = computed(() =>
 </script>
 <template>
   <div class="official">
-    <div class="eyebrow"><span />HttpArena <i>/</i> 30 November 2026</div>
+    <div class="eyebrow"><span />HttpArena <i>/</i> Mojo HTTP</div>
     <h1>Benchmark <em>results</em></h1>
+
+    <section class="checks bench-box" aria-labelledby="checks-title">
+      <h2 id="checks-title">Local checks <span>Development builds</span></h2>
+      <NuxtLink to="/docs/protocols#protocol-conformance">
+        <b><ListChecks :size="18" /> Protocol conformance <ArrowRight :size="15" /></b>
+        <strong>645 <span>/ 645</span></strong>
+        <small>Scored cases passed across HTTP/1.1, HTTP/2, HTTP/3 and WebSocket.</small>
+      </NuxtLink>
+      <NuxtLink to="/docs/protocols#resilience">
+        <b><Activity :size="18" /> Resilience <ArrowRight :size="15" /></b>
+        <strong>37 <span>/ 37</span></strong>
+        <small
+          >Workloads passed in a 4 GiB container. Six more require <code>/parse</code> and remain
+          untested.</small
+        >
+      </NuxtLink>
+    </section>
+
+    <h2>Published throughput</h2>
     <p class="lead">
-      HttpArena tested Mojo HTTP <code>v0.0.5</code> on a 64-core machine across 26 distinct
-      profiles. Pick a configuration and see how throughput varied with the number of connections.
+      On 30 November 2026, HttpArena tested Mojo HTTP <code>v0.0.5</code> on a 64-core machine
+      across 26 profiles. Compare the direct and nginx configurations below.
     </p>
     <div class="choices">
       <div class="switch">
@@ -94,6 +113,87 @@ const plot = computed(() =>
   </div>
 </template>
 <style scoped>
+.checks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 30px 0 36px;
+}
+.checks h2 {
+  grid-column: 1/-1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 22px;
+  font-size: 15px;
+  margin: 0;
+  background: var(--paper);
+}
+.checks a {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  border-top: 1px solid var(--hair);
+  padding: 19px 22px 22px;
+}
+.checks a + a {
+  border-left: 1px solid var(--hair);
+}
+.checks a:hover,
+.checks a:focus-visible {
+  background: var(--tint);
+}
+.checks b {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+.checks svg {
+  color: var(--gold);
+}
+.checks svg:last-child {
+  margin-left: auto;
+}
+.checks strong {
+  font: 460 32px/1.3 var(--mono);
+  color: var(--gold);
+  letter-spacing: -0.045em;
+}
+.checks strong span {
+  color: var(--soft);
+  font-size: 21px;
+}
+.checks h2 span {
+  font: 12px var(--mono);
+  letter-spacing: 0;
+  color: var(--soft);
+}
+.checks small {
+  color: var(--sub);
+  font-size: 14px;
+}
+.official .lead {
+  margin: 8px 0 0;
+  font-size: 16px;
+}
+.choices {
+  margin-top: 18px;
+}
+@media (max-width: 660px) {
+  .checks {
+    grid-template-columns: 1fr;
+  }
+  .checks a + a {
+    border-left: 0;
+  }
+  .checks h2,
+  .checks a {
+    padding: 14px 16px;
+  }
+}
 figure {
   margin: 17px 0 35px;
   padding: 20px 23px 23px;

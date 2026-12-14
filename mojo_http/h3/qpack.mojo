@@ -2,8 +2,8 @@
 
 This server advertises SETTINGS_QPACK_MAX_TABLE_CAPACITY 0, so a client's
 field sections may refer only to the static table (tables.mojo) or carry
-literals, and the encoder and decoder streams carry nothing (they are
-read and dropped). A field section that names a dynamic entry, or a
+literals. Its encoder can set the capacity to zero, and its decoder
+can cancel streams. A field section that names a dynamic entry, or a
 Required Insert Count other than 0, is QPACK_DECOMPRESSION_FAILED.
 
 `qpack_decode` gives fields as HPACK's decoder does (h2/hpack.mojo): their
@@ -24,6 +24,8 @@ comptime QPACK_TOO_LARGE = -1
 """Over the field section size limit (measured as RFC 9114 4.2.2 does:
 name + value + 32 per field)."""
 comptime QPACK_DECOMPRESSION_FAILED = 0x200
+comptime QPACK_ENCODER_STREAM_ERROR = 0x201
+comptime QPACK_DECODER_STREAM_ERROR = 0x202
 
 
 @always_inline
@@ -66,6 +68,34 @@ def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
             break
     value = v
     return True
+
+
+def qpack_instructions(p: Int, n: Int, encoder: Bool) -> Int:
+    """Bytes of complete instructions, or a negated connection error.
+    Neither side uses a dynamic table (RFC 9204 4.3 and 4.4)."""
+    var at = 0
+    while at < n:
+        var first = _b(p + at)
+        if encoder:
+            # Only Set Dynamic Table Capacity to zero is possible. Any
+            # insertion would exceed the capacity, even an empty field.
+            if first != 0x20:
+                return -QPACK_ENCODER_STREAM_ERROR
+            at += 1
+        else:
+            # We sent no inserts and no field sections referring to
+            # any. Stream Cancellation is still permitted (2.2.2).
+            if (first & 0xC0) != 0x40:
+                return -QPACK_DECODER_STREAM_ERROR
+            var start = at
+            var id = 0
+            if not _int(p, n, at, 6, id):
+                # A 62-bit integer fits in the prefix plus nine more
+                # bytes. Leave a split instruction in the QUIC buffer.
+                if n - start < 10:
+                    return start
+                return -QPACK_DECODER_STREAM_ERROR
+    return at
 
 
 def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
@@ -209,6 +239,7 @@ def _string(t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut out: 
     return True
 
 
+@always_inline
 def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
     """Decode the field section at `p` (`n` bytes): field bytes onto `out`,
     four Ints per field onto `fields` (offsets from `out`'s base). QPACK_OK,

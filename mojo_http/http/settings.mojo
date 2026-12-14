@@ -58,6 +58,10 @@ def _set(mut config: ServerConfig, name: StringSpan, value: StringSpan) -> Bool:
     comptime names = reflect[ServerConfig].field_names()
     comptime for f in range(reflect[ServerConfig].field_count()):
         if name == materialize[names[f]]():
+            if name == "memory_budget" and value == "-1":
+                # The one setting with a negative value to write: no budget.
+                config.memory_budget = -1
+                return True
             return _assign(reflect[ServerConfig].field_ref[f](config), value)
     return False
 

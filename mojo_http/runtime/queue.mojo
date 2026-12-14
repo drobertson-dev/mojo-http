@@ -40,6 +40,15 @@ struct IntRing(Movable, Sized):
         self._len += 1
 
     @always_inline
+    def push_front(mut self, v: Int):
+        """Add `v` ahead of everything queued: the next `pop` returns it."""
+        if self._len == self._cap:
+            self._grow()
+        self._head = (self._head - 1) & (self._cap - 1)
+        self._buf.unsafe_ptr()[unsafe_offset=self._head] = v
+        self._len += 1
+
+    @always_inline
     def pop(mut self) -> Int:
         """Remove and return the oldest element. Queue must be non-empty."""
         var v = self._buf.unsafe_ptr()[unsafe_offset=self._head]

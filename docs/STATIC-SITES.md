@@ -72,6 +72,30 @@ the Mojo example for local previews or CI checks. For a self-hosted service,
 run a compiled server on a host you control and follow the
 [deployment guide](DEPLOYING.md).
 
+### Cloudflare Pages
+
+For this repository, connect the GitHub project to Pages and choose
+`main` as the production branch. Keep the project root at the repository
+root so Nuxt can read the guides, examples and changelog.
+
+| Pages setting | Value |
+|---|---|
+| Framework preset | None |
+| Build command | `npm --prefix site ci && npm --prefix site run generate` |
+| Build output directory | `site/.output/public` |
+| `NODE_VERSION` | `24.22.3` |
+| `SKIP_DEPENDENCY_INSTALL` | `1` (the build command installs dependencies) |
+
+Leave `MOJO_HTTP_PLAYGROUND` and `MOJO_HTTP_RACE_ORIGINS` unset for the
+static build. Pages serves the generated files directly. The playground
+shows sample responses, and the protocol race and load charts use
+recorded measurements. Check a nested page on the Pages preview before
+adding a custom domain.
+
+To serve requests with Mojo HTTP itself, run the compiled server on
+a separate host. A live protocol race needs direct connections to its
+origins so the browser negotiates each protocol with Mojo HTTP.
+
 ## Run the playground
 
 The standard static build shows the handler source and example responses.

@@ -66,6 +66,10 @@ struct TaskRecord(Movable):
     """Completed by raising (raising tasks only)."""
     var detached: Bool
     """No join handle: the executor drops the result on completion."""
+    var urgent: Bool
+    """It was cancelled to run first (`Executor.cancel` with `first`): what it holds is
+    wanted back now, and what it cancels in its turn (a connection's handler) is
+    cancelled the same way."""
     var joiner: Int
     """Record of the task waiting in `join`, or 0."""
     var joiner_gen: Int
@@ -96,6 +100,7 @@ struct TaskRecord(Movable):
         self.timer_due = -1
         self.timer_at = -1
         self.cancel_requested = False
+        self.urgent = False
         self.raising = False
         self.failed = False
         self.detached = False

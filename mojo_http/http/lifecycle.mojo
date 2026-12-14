@@ -10,6 +10,7 @@ from mojo_http.h2.server import (
     h2_body_step,
     h2_drain,
     h2_file_send,
+    h2_held,
     h2_pool_free,
     h2_shared_send,
     h2_step,
@@ -22,8 +23,10 @@ from mojo_http.h3.server import (
     h3_endpoint,
     h3_endpoint_free,
     h3_file_send,
+    h3_active,
     h3_server_of,
     h3_shared_send,
+    h3_shed,
     h3_stream_send,
     h3_tables_free,
 )
@@ -45,19 +48,21 @@ from mojo_http.net.transport import (
 )
 from mojo_http.platform.clock import NEVER_NS, deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
-from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_setsockopt_int
+from mojo_http.platform.memory import MemoryGauge
+from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_queued, sys_setsockopt_int
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN, TokenLog
 from mojo_http.tls.crypto import random_bytes
 from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
+from mojo_http.tls.session import H2_ALPN, H2_ONLY_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_held, tls_reload
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
     exec_at,
     raw_cancel,
+    raw_cancel_first,
     raw_done,
     raw_join_step,
     raw_release,
@@ -88,6 +93,7 @@ from .app import (
     _wants_head,
 )
 from .buffer import ByteBuf
+from .budget import SHED_FLOOR, WATCH_MS, WATCH_PACE_MS, BudgetWatch
 from .parser import (
     ChunkedDecoder,
     RequestHead,
@@ -129,7 +135,9 @@ from .handles import (
 )
 
 from .server import (
+    ConnPtr,
     Handler,
+    no_tls_held,
     S_H2,
     S_HEAD,
     ServerConfig,
@@ -140,6 +148,7 @@ from .server import (
     _conn,
     _ctx,
     _serve_conn,
+    conn_buffers,
 )
 
 
@@ -201,6 +210,8 @@ struct _ServeArgs(Movable):
     token works once, whichever workers it is shown to."""
     var client_cert: def(Int) thin -> ClientCertificate
     """For each worker's `ServerCtx.client_cert`."""
+    var tls_held: def(Int) thin -> Int
+    """For each worker's `ServerCtx.tls_held`."""
     var share: Int
     """The workers' `CoreShare` (runtime/share.mojo) when each has a CPU of its
     own (`ServerConfig.pin_workers`), else 0: where each is kept, and the
@@ -253,6 +264,7 @@ struct _ServeArgs(Movable):
         self.h3_token_key = List[UInt8]()
         self.h3_token_log = TokenLog(64)  # a server with HTTP/3 makes a whole one
         self.client_cert = no_client_certificate
+        self.tls_held = no_tls_held
         self.share = 0
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
@@ -319,6 +331,7 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     cx[].head_hook = a[].head_hook
     cx[].head_hooks = a[].wants_head(app)
     cx[].client_cert = a[].client_cert
+    cx[].tls_held = a[].tls_held
     var cap = a[].config.max_connections
     if cap > 0:
         cx[].conn_cap = connection_share(cap, a[].workers, worker)
@@ -335,6 +348,7 @@ def _ctx_new(args: Int, worker: Int) -> Int:
 @no_inline
 def _ctx_free(addr: Int):
     var p = _ctx(addr)
+    _budget_end(addr)
     if p[].h2_tables != 0:
         h2_tables_free(p[].h2_tables)
     h2_pool_free(p[].h2_pool)
@@ -503,6 +517,326 @@ __async def _http_supervisor(ctx: Int) -> Int:
         var code = __await _ConnsClosed(ctx)
         if code == ERR_TIMED_OUT:
             _cancel_conns(ctx)
+    _budget_end(ctx)  # nothing is left to hold to it
+    _ctx_release(ctx)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# The memory budget (`ServerConfig.memory_budget`)
+# --------------------------------------------------------------------------
+
+comptime _INDEX_BITS = 24
+
+
+def conn_held(c: ConnPtr) -> Int:
+    """What closing a connection would give back of the worker's own memory, near
+    enough: what its buffers hold, what the I/O driver keeps for its socket (input moved
+    off the ring, the send queue, the send in flight), and its HTTP/2 streams' and
+    WebSockets' share."""
+    var ex = exec_at(_ctx(c[].ctx)[].executor)
+    var n = conn_buffers(c) + ex[].io.held(c[].src) + _ctx(c[].ctx)[].tls_held(c[].tls)
+    if c[].h2 != 0:
+        n += h2_held(c[].h2)
+    return n
+
+
+def conn_queued(c: ConnPtr) -> Int:
+    """The bytes the kernel has queued for a connection's socket, either way (two
+    system calls)."""
+    var s = src_at(c[].src)
+    if s[].open and s[].gen == c[].gen:
+        return sys_queued(Int32(s[].fd))
+    return 0
+
+
+comptime _OWN_BIT = 1 << _INDEX_BITS
+"""In a candidate's key, above its index: it is at the floor on the worker's own
+memory, without what the kernel holds for it."""
+
+
+@no_inline
+def _shed(ctx: Int, need: Int, kernel: Bool, mut worth: Int, mut left: Int) -> Int:
+    """Close this worker's connections that hold the most, heaviest first, until those
+    closed held `need` bytes between them or none is left above the floor. A connection
+    already told to go and not yet gone counts towards `need`: it is not closed twice,
+    and what it will give back is not asked of another. Each goes at once: its socket
+    is reset and what the kernel and the driver hold for it is dropped (`IoDriver.abort`),
+    then its task is cancelled as a `stop` cancels it, and runs ahead of everything
+    waiting to run: under the load that fills memory that is thousands of tasks, and
+    what a connection holds is not given back until its own task has let go of it.
+
+    `kernel`: a connection under the floor on the worker's own memory is weighed with
+    what the kernel has queued for its socket too (asked, a connection at a time, only
+    when the kernel's share of what is held is large). That is for ranking and for
+    covering the need.
+
+    Nothing is closed when the connections at the floor or above hold less than an
+    eighth of `need` between them: they are then not what fills the memory.
+
+    How many went. `worth` is how many connections were at the floor or above, those
+    already going included (none: there is nothing here to close, now or in a moment).
+    `left` is what those at the floor on the worker's own memory, neither closed nor
+    going, hold of it between them, HTTP/3's with the rest: the same sum whether or not
+    the kernel was asked, so that one pass's can be compared with another's. With a
+    `need` of 0 nothing is closed, no list is made, and `left` is that sum alone."""
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    var heavy = List[Int]()
+    var going = 0
+    var total = 0
+    var total_ranked = 0
+    var seen = 0
+    for k in range(len(cx[].conns)):
+        var c = _conn(cx[].conns[k])
+        var own = conn_held(c)
+        var held = own
+        if kernel and own < SHED_FLOOR:
+            held += conn_queued(c)
+        if held < SHED_FLOOR:
+            continue
+        seen += 1
+        if c[].task.rec != 0 and rec_at(c[].task.rec)[].gen == c[].task.gen and rec_at(c[].task.rec)[].cancel_requested:
+            going += held
+            continue
+        if own >= SHED_FLOOR:
+            total += own
+        total_ranked += held
+        if need > 0:
+            heavy.append((held << (_INDEX_BITS + 1)) | (_OWN_BIT if own >= SHED_FLOOR else 0) | k)
+    worth = seen
+    var count = 0
+    var taken = 0
+    var taken_own = 0
+    var quic = 0
+    var quic_worth = 0
+    var h3 = cx[].h3_env != 0 and not cx[].h3_draining
+    var sums = [0, 0]  # how many of HTTP/3's connections are at the floor, and what they hold
+    if h3:
+        _ = cx[].h3_shed(cx[].h3_env, 0, Int(sums.unsafe_ptr()))  # a sum, nothing closed
+        quic_worth = sums[0]
+        quic = sums[1]
+    if need > 0 and going + total_ranked + quic < need // 8:
+        # The connections here hold less than an eighth of what is asked. Then they
+        # are not what fills the memory: the application is, or another process, or
+        # pages the allocator has kept. Closing them would give back next to nothing
+        # and cost each of them its request. Nothing is closed, and the pass counts
+        # as one that found nothing worth closing.
+        worth = 0
+        left = total + quic
+        return 0
+    if need > going and len(heavy) > 0:
+        sort(heavy)
+        # Where the selection stops: the heaviest down to `first` cover the need.
+        var first = len(heavy)
+        while first > 0 and going + taken < need:
+            first -= 1
+            taken += heavy[first] >> (_INDEX_BITS + 1)
+            if (heavy[first] & _OWN_BIT) != 0:
+                taken_own += heavy[first] >> (_INDEX_BITS + 1)
+        # Cancelled lightest of them first: each goes to the front of the ready queue,
+        # so the heaviest, told last, lets go of what it holds first.
+        for i in range(first, len(heavy)):
+            var c = _conn(cx[].conns[heavy[i] & (_OWN_BIT - 1)])
+            ex[].io.abort(c[].src)
+            raw_cancel_first(c[].task)
+            count += 1
+    left = total - taken_own
+    worth += quic_worth
+    if h3 and need > going + taken:
+        # HTTP/3's connections are QUIC's, not in the list above: what the others did
+        # not cover is asked of them.
+        sums[0] = 0
+        sums[1] = 0
+        count += cx[].h3_shed(cx[].h3_env, need - going - taken, Int(sums.unsafe_ptr()))
+        quic = sums[1]
+    left += quic
+    if count > 0:
+        _ = _StatsPtr(unsafe_from_address=cx[].stats)[].shed.fetch_add[ordering=Ordering.RELAXED](count)
+    return count
+
+
+struct _Budget(Movable):
+    """One worker's hold on the server's memory budget."""
+
+    var ctx: Int
+    var gauge: MemoryGauge
+    var watch: BudgetWatch
+    var budget: Int
+    var due: Int
+    """When this worker next looks, by its executor's clock."""
+    var said: Int
+    var pacer: RawTask
+    """The task that wakes the worker while the budget is passed, or none."""
+    var near: Bool
+    """The last look found the budget close, or passed: the next comes soon."""
+
+    def __init__(out self, ctx: Int, workers: Int, configured: Int):
+        self.ctx = ctx
+        self.gauge = MemoryGauge()
+        self.budget = self.gauge.budget(configured)
+        self.watch = BudgetWatch(self.budget, self.gauge.limit, workers)
+        self.due = 0
+        self.said = 0
+        self.pacer = RawTask(0, 0)
+        self.near = False
+
+
+comptime _TASKS_NEAR = 4
+"""Tasks between two chances to look while the budget is close (`Executor.tick_every`)."""
+
+comptime _BudgetPtr = Pointer[_Budget, MutUntrackedOrigin]
+
+
+def _budget_begin(ctx: Int):
+    """This worker starts holding to the server's memory budget, if there is one and
+    there is something to measure memory with: a look between batches of tasks, at most
+    every `WATCH_MS`, on turns of the loop the worker is making anyway. No task and no
+    timer: a worker with nothing to do is not woken for it."""
+    var cx = _ctx(ctx)
+    var workers = max(_ArgsPtr(unsafe_from_address=cx[].args)[].workers, 1)
+    var mem = alloc(Layout[_Budget].single())
+    mem.unsafe_ptr().unsafe_write(_Budget(ctx, workers, cx[].config.memory_budget))
+    var addr = Int(mem^.unsafe_leak())
+    if _BudgetPtr(unsafe_from_address=addr)[].budget <= 0:
+        _budget_drop(addr)
+        return
+    cx[].budget = addr
+    var ex = exec_at(cx[].executor)
+    ex[].tick_args.append(addr)
+    ex[].tick_fn = _budget_ticks
+    ex[].tick_due = ex[].now()
+
+
+def _budget_drop(addr: Int):
+    var b = _BudgetPtr(unsafe_from_address=addr)
+    b.unsafe_deinit_pointee()
+    dealloc(ThinAllocation(unsafe_owned_ptr=b).unsafe_with_layout(Layout[_Budget].single()))
+
+
+def _budget_end(ctx: Int):
+    """This worker stops holding to it: its connections are gone (a drain is over), or
+    its context is."""
+    var cx = _ctx(ctx)
+    if cx[].budget == 0:
+        return
+    var b = _BudgetPtr(unsafe_from_address=cx[].budget)
+    var ex = exec_at(cx[].executor)
+    var k = 0
+    while k < len(ex[].tick_args):
+        if ex[].tick_args[k] == cx[].budget:
+            ex[].tick_args[k] = ex[].tick_args[len(ex[].tick_args) - 1]
+            _ = ex[].tick_args.pop()
+            continue
+        k += 1
+    if len(ex[].tick_args) == 0:
+        ex[].tick_due = 0
+        ex[].tick_every = 0
+    if b[].pacer.rec != 0:
+        # The pacer still reads this record: it is told to go, and frees it as it does.
+        raw_cancel(b[].pacer)
+        b[].due = -1
+        cx[].budget = 0
+        return
+    cx[].budget = 0
+    _budget_drop(Int(b))
+
+
+def _budget_ticks(ex_addr: Int):
+    """The executor's hook (`Executor.tick_fn`): every budget on this executor that is
+    due looks, and the hook is set for the earliest of their next looks."""
+    var ex = exec_at(ex_addr)
+    var next = 0
+    var near = False
+    for k in range(len(ex[].tick_args)):
+        var b = _BudgetPtr(unsafe_from_address=ex[].tick_args[k])
+        if ex[].now() >= b[].due:
+            _budget_look(b)
+        if next == 0 or b[].due < next:
+            next = b[].due
+        near = near or b[].near
+    ex[].tick_due = next
+    # Close to the budget, the worker comes back here after a few tasks, not after a
+    # batch of 256: one HTTP/2 connection's turn can answer a hundred requests, and a
+    # batch of those is a second of memory filling with nobody looking.
+    ex[].tick_every = _TASKS_NEAR if near else 0
+
+
+@no_inline
+def _budget_look(b: _BudgetPtr):
+    """Holds this worker to the server's memory budget: when what the container holds
+    (`MemoryGauge`: the kernel's count, its own socket buffers included) is past the
+    budget, this worker's share of the excess over seven eighths of it is shed, and
+    after that what `BudgetWatch` decides. Every worker of every server process in
+    the container reads the same figure and does the same, each among its own
+    connections."""
+    var cx = _ctx(b[].ctx)
+    var ex = exec_at(cx[].executor)
+    var now = ex[].now()
+    # HTTP/3's connections are QUIC's: `connections` counts the TCP ones alone.
+    var active = cx[].connections > 0 or (cx[].h3_env != 0 and not cx[].h3_draining and h3_active(cx[].h3_env))
+    var used = b[].gauge.used() if active else 0
+    var held = b[].gauge.held() if used > b[].budget else 0
+    if held <= b[].budget:
+        b[].watch.under()
+        var period = b[].watch.period(used, held)
+        b[].near = period < WATCH_MS
+        b[].due = now + ms_to_ns(period)
+        return
+    if b[].pacer.rec == 0:
+        # Past the budget some things are decided by time, and a worker with nothing
+        # else to do would not come back to them: until it is back under, a task
+        # wakes it once a second.
+        cx[].holders += 1
+        var h = spawn(_budget_pacer(b[].ctx, Int(b)))
+        b[].pacer = RawTask(h.rec, h.gen)
+        h^.detach()
+    b[].watch.seen(held)
+    var worth = 0
+    var left = 0
+    var count = 0
+    if b[].watch.walk(held, now):
+        # The kernel's buffers are asked about, a connection at a time, when they are
+        # a quarter or more of what is held.
+        count = _shed(b[].ctx, b[].watch.need(held), b[].gauge.sockets * 4 >= held, worth, left)
+        b[].watch.walked(held, worth, count, left, now)
+    elif b[].watch.recheck(now):
+        # The count gives no reason to walk; what the connections hold is added up
+        # here instead, and growth it did not show is shed.
+        _ = _shed(b[].ctx, 0, False, worth, left)
+        var more = b[].watch.rechecked(left, held, now)
+        if more > 0:
+            count = _shed(b[].ctx, more, False, worth, left)
+            b[].watch.reshed(left, now)
+    b[].near = True
+    b[].due = now + ms_to_ns(b[].watch.period(used, held))
+    if count > 0 and now - b[].said >= 1_000_000_000:
+        b[].said = now
+        print(
+            String(
+                "mojo_http: ", held >> 20, " MiB held, past the memory budget of ", b[].budget >> 20,
+                " MiB: a worker closed the ", count, " connections holding the most",
+            ),
+            flush=True,
+        )
+
+
+__async def _budget_pacer(ctx: Int, budget: Int) -> Int:
+    """While the budget is passed: wakes this worker once a second to look, so that a
+    worker gone quiet still makes the decisions that are made by time. It ends when a
+    look finds the container back within the budget, or the worker has no more use for
+    the budget (`_budget_end`, which leaves the record for this task to free)."""
+    var b = _BudgetPtr(unsafe_from_address=budget)
+    while True:
+        var st = __await sleep_ms(WATCH_PACE_MS)
+        if not st.ok() or b[].due < 0:
+            break
+        _budget_look(b)
+        if b[].watch.mark < 0 and b[].watch.quiet < 0 and b[].watch.live < 0:
+            break  # that look found it back within the budget
+    b[].pacer = RawTask(0, 0)
+    if b[].due < 0:
+        _budget_drop(budget)
     _ctx_release(ctx)
     return 0
 
@@ -521,6 +855,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
     _ctx_start(ctx)
     _h3_begin(ctx, args, worker)
     spawn(_http_supervisor(ctx)).detach()
+    _budget_begin(ctx)
     while True:
         if __await _ConnSlot(ctx) != 0:
             l.close()  # cancelled while at the connection cap
@@ -593,12 +928,25 @@ def _h3_begin(ctx: Int, args: Int, worker: Int):
     var a = _ArgsPtr(unsafe_from_address=args)
     a[].h3_start(ctx, args, worker)
 
+def _h3_shed(env: Int, need: Int, sums: Int) -> Int:
+    """`h3_shed`, for `ServerCtx.h3_shed`: reached through a pointer, as the endpoint
+    itself is, so that a server without HTTP/3 links none of it."""
+    var p = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=sums)
+    var worth = p[]
+    var left = p[unsafe_offset=1]
+    var count = h3_shed(env, need, SHED_FLOOR, worth, left)
+    p[] = worth
+    p[unsafe_offset=1] = left
+    return count
+
+
 def _h3_start(ctx: Int, args: Int, worker: Int):
     """A worker's HTTP/3 endpoint: its UDP socket and task (`start_tls`
     sets this with `config.h3`)."""
     var a = _ArgsPtr(unsafe_from_address=args)
     if worker >= len(a[].h3_fds):
         return
+    _ctx(ctx)[].h3_shed = _h3_shed
     var env = h3_endpoint(
         ctx,
         a[].h3_tls,
@@ -766,11 +1114,11 @@ struct HttpServer(Movable):
         """Like `start`, over TLS 1.3 (mojo_http/tls): `cert_pem` holds the
         certificate chain (leaf first), `key_pem` its unencrypted private
         key (ECDSA P-256 or RSA). ALPN offers h2 (with `config.h2`) and
-        http/1.1. `client_auth` asks clients for certificates (mutual TLS:
+        http/1.1 (unless `config.h1` is off). `client_auth` asks clients for certificates (mutual TLS:
         `ClientAuth.required(ca_pem)` or `.optional(ca_pem)`), over every
         protocol; handlers see them with `Request.client_certificate`.
         `reload_tls` replaces the certificate while the server runs."""
-        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
+        var tls = _tls_config_new(cert_pem, key_pem, _alpn(config), client_auth)
         var h3_tls = 0
         if config.h3:
             # QUIC's own: ALPN h3 only (its TLS runs without records).
@@ -800,6 +1148,7 @@ struct HttpServer(Movable):
                 h3_start=_h3_start,
                 h3_token_key=token_key,
                 client_cert=tls_client_certificate,
+                tls_held=tls_held,
             )
             server._tls_free = _free_tls_config
             server._h3_tls = h3_tls
@@ -822,10 +1171,10 @@ struct HttpServer(Movable):
     ) raises -> HttpServer:
         """`start_driven` over TLS 1.3, with `start_tls`'s certificate, key
         and client certificates."""
-        var tls = _tls_config_new(cert_pem, key_pem, H2_ALPN if config.h2 else HTTP11_ALPN, client_auth)
+        var tls = _tls_config_new(cert_pem, key_pem, _alpn(config), client_auth)
         try:
             var server = HttpServer._start(
-                app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate
+                app^, host, port, 1, config, transport_ops[TlsTransport](), tls, driven=True, client_cert=tls_client_certificate, tls_held=tls_held
             )
             server._tls_free = _free_tls_config
             server._tls_reload = _reload_tls_configs
@@ -859,9 +1208,12 @@ struct HttpServer(Movable):
         h3_start: def(Int, Int, Int) thin -> None = _no_h3_start,
         h3_token_key: List[UInt8] = List[UInt8](),
         client_cert: def(Int) thin -> ClientCertificate = no_client_certificate,
+        tls_held: def(Int) thin -> Int = no_tls_held,
     ) raises -> HttpServer:
         if config.max_connections > 0 and config.max_connections < workers:
             raise Error("max_connections is shared out between the workers, so it can't be fewer than them")
+        if not config.h1 and not config.h2:
+            raise Error("h1 is off and h2 is too: turning HTTP/1.1 off leaves HTTP/2, which must be on")
         # Several threaded workers on Linux: a listening socket each, with
         # SO_REUSEPORT, the first deciding the port (`_ServeArgs.own_fds`).
         # A Unix-domain socket is one, shared.
@@ -892,6 +1244,7 @@ struct HttpServer(Movable):
         a.unsafe_ptr()[].head_hook = _on_head[A]
         a.unsafe_ptr()[].wants_head = _wants_head[A]
         a.unsafe_ptr()[].client_cert = client_cert
+        a.unsafe_ptr()[].tls_held = tls_held
         a.unsafe_ptr()[].own_fds = own_fds^
         if unix.byte_length() > 0 and getenv(LISTEN_FD_ENV).byte_length() == 0:
             a.unsafe_ptr()[].unix_path = String(unix)
@@ -954,7 +1307,7 @@ struct HttpServer(Movable):
         server is alive; each counter is read on its own, so a snapshot
         taken under load may be off by the requests in flight)."""
         var p = _ArgsPtr(unsafe_from_address=self._args)
-        var t = ServerStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var t = ServerStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         var closed = 0
         for i in range(p[].workers):
             var st = _StatsPtr(unsafe_from_address=p[].stats).unsafe_offset(i)
@@ -968,6 +1321,7 @@ struct HttpServer(Movable):
             t.s3xx += st[].s3xx.load[ordering=Ordering.RELAXED]()
             t.s4xx += st[].s4xx.load[ordering=Ordering.RELAXED]()
             t.s5xx += st[].s5xx.load[ordering=Ordering.RELAXED]()
+            t.shed += st[].shed.load[ordering=Ordering.RELAXED]()
         t.connections = t.accepted - closed
         return t
 
@@ -1017,6 +1371,14 @@ struct HttpServer(Movable):
 
 def _no_tls_free(addr: Int):
     pass
+
+def _alpn(config: ServerConfig) -> StaticString:
+    """What a TLS listener offers: h2 first where HTTP/2 is on, http/1.1
+    unless it is off (`ServerConfig.h1`)."""
+    if not config.h2:
+        return HTTP11_ALPN
+    return H2_ALPN if config.h1 else H2_ONLY_ALPN
+
 
 def _tls_config_new(cert_pem: StringSpan, key_pem: StringSpan, alpn: StringSpan, client_auth: ClientAuth) raises -> Int:
     """A TlsConfig on the heap (its address), asking for client

@@ -374,7 +374,7 @@ def test_forwarding() raises:
     assert_true(out[6].startswith("504|504 Gateway Timeout"), out[6])
     assert_true(out[7].startswith("502|502 Bad Gateway"), out[7])
     assert_true(out[8].startswith("404|"), out[8])
-    assert_true(out[9].startswith("405|405 Method Not Allowed"), out[9])
+    assert_true(out[9].startswith("501|501 Not Implemented"), out[9])  # a method no one defines
     assert_true(out[10].startswith("200|hello /hello?after|"), out[10])
     assert_equal(String(counts[0], " ok, ", counts[1], " bad"), "300 ok, 0 bad")
     assert_true(absolute.startswith("HTTP/1.1 200") and absolute.endswith("hello /hello?abs"), absolute)

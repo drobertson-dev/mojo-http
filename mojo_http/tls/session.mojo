@@ -194,6 +194,7 @@ from .record import (
 
 comptime HTTP11_ALPN = "\x08http/1.1"
 comptime H2_ALPN = "\x02h2\x08http/1.1"
+comptime H2_ONLY_ALPN = "\x02h2"
 """HTTP/2 preferred, HTTP/1.1 offered too (the server's order decides)."""
 comptime H3_ALPN = "\x02h3"
 """HTTP/3's, for a QUIC listener's configuration (RFC 9114 3.1)."""
@@ -1736,6 +1737,21 @@ def tls_send_pieces(src: Int, gen: Int, state: Int, pieces: Int, count: Int, n: 
     if r != 1:
         return r  # WANT_WRITE: the record waits in tx; call again with the same pieces
     t[].pending = 0
+    return n
+
+
+def tls_held(state: Int) -> Int:
+    """Readable bytes in the session's own buffers. Count once on the
+    connection, even when many requests share it. pending is a length
+    within the send already accounted for, with no storage of its own."""
+    if state == 0:
+        return 0
+    var t = _tls(state)
+    var n = t[].rx.readable() + t[].hs.readable() + t[].plain.readable() + t[].tx.readable()
+    if t[].q != 0:
+        var q = _q(t)
+        for k in range(len(q[].out)):
+            n += q[].out[k].readable()
     return n
 
 

@@ -134,9 +134,10 @@ __async def forever(req: Request, res: Response) -> Int:
     return 0 if st.ok() else 1
 
 
-def start_server() raises -> HttpServer:
+def start_server(h1: Bool = True) raises -> HttpServer:
     var config = ServerConfig.default()
     config.h2 = True
+    config.h1 = h1
     var app = Router()
     app.get[later]("/a/later")
     app.get[parts]("/a/parts")
@@ -573,6 +574,43 @@ def test_h2_connection_closed_cancels_handlers() raises:
     var waited_ms = (monotonic() - t0) // 1_000_000
     free_buf(c.addr)
     assert_true(waited_ms < 2000, String("the stop waited ", waited_ms, " ms for a stream whose client left"))
+
+
+def test_http2_alone_on_a_listener() raises:
+    # `h1` off: HTTP/2 by prior knowledge is served as ever, and what doesn't open
+    # with its preface is closed without an answer (an HTTP/1.1 request, and the
+    # line h2spec sends for an invalid preface, which reads as one).
+    var server = start_server(h1=False)
+    var c = Client()
+    c.request(1, "GET", "/info?x=1")
+    var resp = run(server.port(), c.addr)
+    var goaway = 0
+    var r = parse(resp, 1, goaway)
+    assert_equal(r.status, "200")
+    assert_equal(r.body, "GET /info?x=1 example.test h2=True")
+    free_buf(c.addr)
+    free_buf(resp)
+    for text_ in ["GET /info HTTP/1.1\r\nHost: h1.test\r\n\r\n", "INVALID CONNECTION PREFACE\r\n\r\n", "PRI * HTTP/1.1\r\n\r\n"]:
+        var req = new_buf()
+        BufPtr(unsafe_from_address=req)[].append(Int(text_.unsafe_ptr()), text_.byte_length())
+        var closed = run(server.port(), req, goaway=False)
+        assert_equal(buf_len(closed), 0, text_)
+        free_buf(req)
+        free_buf(closed)
+    server.stop()
+    _ = server.join()
+    # Neither protocol is no listener.
+    var config = ServerConfig.default()
+    config.h1 = False
+    config.h2 = False
+    var refused = False
+    try:
+        var none = HttpServer.start(Router(), "127.0.0.1", 0, workers=1, config=config)
+        none.stop()
+        _ = none.join()
+    except e:
+        refused = True
+    assert_true(refused)
 
 
 def test_h1_on_an_h2_server() raises:

@@ -86,6 +86,7 @@ from mojo_http.tls.session import (
     quic_peer_params,
     quic_secrets,
     quic_session,
+    tls_held,
 )
 from mojo_http.tls.keys import TLS_AES_128_GCM_SHA256
 
@@ -457,7 +458,13 @@ struct QStream(Movable):
         if self.reset_code >= 0:
             send_done = self.reset_acked or theirs_uni
         else:
-            send_done = self.send.all_acked() or self.stopped or theirs_uni
+            # A one-way stream of ours is over when we end it, not when what
+            # we have written so far is acknowledged: HTTP/3's control stream
+            # carries a GOAWAY long after its SETTINGS. (Retired at their
+            # acknowledgement, it left the GOAWAY nowhere to go, and a
+            # STOP_SENDING for it no stream to be an error on.)
+            var written = self.send.all_acked() and (self.send.fin or not ours_uni)
+            send_done = written or self.stopped or theirs_uni
         return recv_done and send_done
 
 
@@ -840,6 +847,18 @@ struct QuicConn(Movable):
     def is_closed(self) -> Bool:
         return self.state == STATE_CLOSED
 
+    def held(self) -> Int:
+        """The bytes this connection's streams hold: what was written and is not yet
+        acknowledged (a response the client gives no credit for, or does not
+        acknowledge, stays here whole), and what arrived and was not yet read.
+        Include TLS and its CRYPTO queues once per connection."""
+        var n = tls_held(self.tls)
+        for level in range(len(self.crypto_rx)):
+            n += self.crypto_rx[level].buf.readable() + self.crypto_tx[level].buf.readable()
+        for i in range(len(self.streams)):
+            n += self.streams[i].send.buf.readable() + self.streams[i].recv.buf.readable()
+        return n
+
     # ------------------------------------------------------------ receiving
 
     def on_datagram(mut self, data: Int, n: Int, peer: Int, now: Int, ecn: Int = 0):
@@ -909,6 +928,13 @@ struct QuicConn(Movable):
                 # never be acknowledged, and would go on being sent.
                 self.validated = True
                 self._drop_keys(QUIC_INITIAL)
+            # Reserved bits are protected. Only act on them after both
+            # header removal and authentication (RFC 9000 17.2 and 17.3).
+            var reserved = 0x18 if h.type == ONE_RTT else 0x0C
+            if (_byte(packet) & reserved) != 0 or plen == 0:
+                # Even a packet with nothing to say needs a frame (12.4).
+                self.close(PROTOCOL_VIOLATION)
+                return
             self.idle_deadline = now + self.idle_ns
             self.rx_cid = packet + h.dcid
             var eliciting = False
@@ -1042,20 +1068,23 @@ struct QuicConn(Movable):
                 code = self._on_stream(payload, f)
             elif t == MAX_DATA:
                 self.max_data_peer = max(self.max_data_peer, f.a)
-            elif t == MAX_STREAM_DATA:
-                var i = self.find_stream(f.a)
-                if i >= 0:
-                    self.streams[i].send_limit = max(self.streams[i].send_limit, f.b)
             elif t == RESET_STREAM:
                 code = self._on_reset(f)
-            elif t == STOP_SENDING:
-                var i = self.find_stream(f.a)
+            elif t == STREAM_DATA_BLOCKED:
+                var i = -1
+                code = self._open_client_stream(f.a, i)
+            elif t == STOP_SENDING or t == MAX_STREAM_DATA:
+                var i = -1
+                code = self._send_stream(f.a, i)
                 if i >= 0:
-                    self.streams[i].stopped = True
-                    # Answered with RESET_STREAM, with its code (RFC 9000
-                    # 3.5), unless all we sent is acknowledged already.
-                    if not self.streams[i].send.all_acked():
-                        self.stream_reset(i, f.b)
+                    if t == MAX_STREAM_DATA:
+                        self.streams[i].send_limit = max(self.streams[i].send_limit, f.b)
+                    else:
+                        self.streams[i].stopped = True
+                        # STOP_SENDING can precede the first response byte.
+                        # Only a fully acknowledged FIN ends our side (3.5).
+                        if not self.streams[i].send.fin or not self.streams[i].send.all_acked():
+                            self.stream_reset(i, f.b)
             elif t == PATH_CHALLENGE:
                 self._on_challenge(payload + f.data)
             elif t == PATH_RESPONSE:
@@ -1068,7 +1097,7 @@ struct QuicConn(Movable):
                 self.state = STATE_DRAINING
                 self.drain_deadline = now + self._drain_ns()
                 return 0
-            # PING, the BLOCKED frames and MAX_STREAMS need nothing more here.
+            # PING, DATA_BLOCKED, STREAMS_BLOCKED and MAX_STREAMS need nothing more here.
             if code != 0:
                 return code
         return 0
@@ -1305,14 +1334,25 @@ struct QuicConn(Movable):
                 return i
         return -1
 
+    def _send_stream(mut self, id: Int, mut index: Int) -> Int:
+        """Our sending side for MAX_STREAM_DATA and STOP_SENDING. Either
+        can open a client's bidirectional stream (RFC 9000 3.2). We open
+        only unidirectional streams, in order, up to `next_uni`."""
+        if (id & 3) == 0:
+            return self._open_client_stream(id, index)
+        if (id & 3) != 3 or id >= self.next_uni:
+            return STREAM_STATE_ERROR
+        index = self.find_stream(id)  # -1 if already retired
+        return 0
+
     def _open_client_stream(mut self, id: Int, mut index: Int) -> Int:
         """The client's stream `id`, opened by its first frame: 0, or the
         error to close with."""
+        if (id & 1) != 0:
+            return STREAM_STATE_ERROR  # ours: send-only or never opened
         index = self.find_stream(id)
         if index >= 0:
             return 0
-        if (id & 1) != 0:
-            return STREAM_STATE_ERROR  # ours, and never opened
         var uni = (id & 2) != 0
         var number = id >> 2
         # Ignored only if it was here and is over (`retired_*`). A stream
@@ -1381,9 +1421,18 @@ struct QuicConn(Movable):
         self.recv_data += f.c - self.streams[i].recv.highest
         self.streams[i].recv.highest = f.c
         self.streams[i].recv.final_size = f.c
+        var first = not self.streams[i].reset
         self.streams[i].reset = True
         if self.recv_data > self.max_data_local:
             return FLOW_CONTROL_ERROR
+        if first:
+            # What the stream had left to read goes back to the connection's
+            # window here, all of it, the bytes that never came with the
+            # rest: the application may never read on, and what it does
+            # read after this is not counted again (`stream_consume`). Left
+            # out, every stream a client reset mid-upload took its unread
+            # tail out of the connection's window for good.
+            self._return_credit(f.c - self.streams[i].recv.read_offset)
         return 0
 
     # ------------------------------------------------------------ the application
@@ -1397,12 +1446,19 @@ struct QuicConn(Movable):
     def stream_consume(mut self, i: Int, n: Int):
         """The application took `n` bytes: the windows move on."""
         self.streams[i].recv.consume(n)
-        self.consumed_data += n
         var s = Pointer(to=self.streams[i])
+        if s[].reset:
+            return  # its whole length went back at the reset (`_on_reset`)
         if s[].recv.final_size < 0 and s[].recv_limit - s[].recv.read_offset < STREAM_WINDOW // 2:
             s[].recv_limit = s[].recv.read_offset + STREAM_WINDOW
             s[].recv_limit_sent = False
             self.stream_frames_due = True
+        self._return_credit(n)
+
+    @always_inline
+    def _return_credit(mut self, n: Int):
+        """`n` more of the connection's window is the client's to use again."""
+        self.consumed_data += n
         if self.max_data_local - self.consumed_data < CONN_WINDOW // 2:
             self.max_data_local = self.consumed_data + CONN_WINDOW
             self.max_data_pending = True

@@ -37,10 +37,11 @@ from aioquic.h3.connection import H3_ALPN, H3Connection, Setting
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic import tls
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ConnectionTerminated, StreamReset
+from aioquic.quic.events import ConnectionTerminated, StreamDataReceived, StreamReset
 
 H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
+H3_MESSAGE_ERROR = 0x10E
 RFC = open("tests/h3/data/rfc9204.txt", "rb").read()
 """Served from /s/ (Static's cache: sent by reference) and /u/ (no cache:
 read from the file into the stream)."""
@@ -127,6 +128,26 @@ class Ws:
         return "fin" if self.ended else ("reset", self.reset)
 
 
+def control_frames(data):
+    """The types of the frames on a control stream's bytes, after its stream type."""
+
+    def varint(i):
+        n = 1 << (data[i] >> 6)
+        return int.from_bytes(data[i : i + n], "big") & ((1 << (8 * n - 2)) - 1), i + n
+
+    types = []
+    i = 1
+    while i < len(data):
+        try:
+            t, i = varint(i)
+            n, i = varint(i)
+        except IndexError:
+            break
+        types.append(t)
+        i += n
+    return types
+
+
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -136,8 +157,12 @@ class Client(QuicConnectionProtocol):
         self.sockets = {}
         self.terminated = None
         """The connection's ConnectionTerminated, once it comes."""
+        self.control = b""
+        """The server's control stream, as it came (`control_frames`)."""
 
     def quic_event_received(self, event):
+        if isinstance(event, StreamDataReceived) and event.stream_id == 3:
+            self.control += event.data
         ws = self.sockets.get(getattr(event, "stream_id", None))
         if ws is not None and isinstance(event, StreamReset):
             ws.reset = event.error_code
@@ -175,16 +200,22 @@ class Client(QuicConnectionProtocol):
                         waiter.set_result(self.responses.pop(ev.stream_id))
 
     async def request(self, method, path, body=b"", gzip_ok=False, extra=()):
-        sid = self._quic.get_next_available_stream_id()
         headers = [(b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path)]
         if gzip_ok:
             headers.append((b"accept-encoding", b"gzip"))
         headers.extend(extra)
         if body:
             headers.append((b"content-length", str(len(body)).encode()))
-        self.http.send_headers(sid, headers, end_stream=not body)
+        return await self.request_fields(headers, body)
+
+
+    async def request_fields(self, headers, body=b"", trailers=None):
+        sid = self._quic.get_next_available_stream_id()
+        self.http.send_headers(sid, headers, end_stream=not body and trailers is None)
         if body:
-            self.http.send_data(sid, body, end_stream=True)
+            self.http.send_data(sid, body, end_stream=trailers is None)
+        if trailers is not None:
+            self.http.send_headers(sid, trailers, end_stream=True)
         waiter = asyncio.get_running_loop().create_future()
         self.waiters[sid] = waiter
         self.transmit()
@@ -408,6 +439,8 @@ async def drain(port):
         ws.send(8, struct.pack("!H", 1001))
         ws.finish()
         await asyncio.sleep(0.15)  # the GOAWAY arrives
+        # (On the control stream, whose SETTINGS were acknowledged long before.)
+        check(control_frames(c.control) == [0x04, 0x07], f"drain: the server sends GOAWAY: {control_frames(c.control)}")
         late = await c.request(b"GET", b"/hello")
         check(late.get("reset") == H3_REQUEST_REJECTED, f"drain: a request after GOAWAY is refused (H3_REQUEST_REJECTED): {late}")
         r = await slow
@@ -533,23 +566,28 @@ class Watch(QuicConnectionProtocol):
             self.closed.set_result(ev.error_code)
 
 
-async def bad_qpack(port):
-    """A request whose field section doesn't decode (a dynamic table
-    reference, the table being empty), with its FIN in the same packet:
-    the connection closes with QPACK_DECOMPRESSION_FAILED, and the server
-    goes on. (h3_fuzz.py found it running the handler, with no request to
-    run it for, in the turn after the close.)"""
-    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
-    config.verify_mode = ssl.CERT_NONE
-    async with connect("127.0.0.1", port, configuration=config, create_protocol=Watch) as c:
-        q = c._quic
-        ctl = q.get_next_available_stream_id(is_unidirectional=True)
-        q.send_stream_data(ctl, b"\x00\x04\x00")
-        block = b"\x00\x00\x80"  # an indexed field line, dynamic index 0
-        q.send_stream_data(q.get_next_available_stream_id(), bytes([1, len(block)]) + block, end_stream=True)
-        c.transmit()
-        code = await asyncio.wait_for(c.closed, 5)
-    check(code == 0x200, f"a field section that doesn't decode, with FIN: QPACK_DECOMPRESSION_FAILED ({code:#x})")
+async def request_errors(port):
+    """A bad frame with FIN closes the connection. In particular a field
+    section that fails to decode must never run a handler (h3_fuzz.py)."""
+    # GET / over HTTPS, authority "a", followed by an empty trailer section.
+    trailers = b"\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a\x01\x02\x00\x00"
+    for frames, expected, reason in (
+        (b"\x01\x03\x00\x00\x80", 0x200, "dynamic index 0 in an empty table"),
+        (b"\x01\x00", 0x200, "missing field section prefix"),
+        (b"\x01\x40", 0x106, "FIN in a frame length"),
+        (trailers + b"\x00\x00", 0x105, "DATA after trailers"),
+        (trailers + b"\x01\x02\x00\x00", 0x105, "HEADERS after trailers"),
+    ):
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Watch) as c:
+            q = c._quic
+            ctl = q.get_next_available_stream_id(is_unidirectional=True)
+            q.send_stream_data(ctl, b"\x00\x04\x00")
+            q.send_stream_data(q.get_next_available_stream_id(), frames, end_stream=True)
+            c.transmit()
+            code = await asyncio.wait_for(c.closed, 5)
+        check(code == expected, f"{reason}: expected {expected:#x}, got {code:#x}")
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
@@ -560,7 +598,7 @@ async def bad_qpack(port):
 async def method_and_host(port):
     """A `:method` that is not a token, and a Host that names another host
     than `:authority` (or comes twice), make a request malformed over
-    HTTP/3 as over HTTP/2: each is answered 400 and no handler sees it.
+    HTTP/3 as over HTTP/2. HTTP/3 resets the request stream before dispatch.
     What forwards a request writes its method into a request line, and
     what routes by one name must not answer by the other."""
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
@@ -568,7 +606,7 @@ async def method_and_host(port):
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
         for bad in (b"G ET", b"GET /other HTTP/1.1\r\nX: y", b"GET\t", b"G(E)T", b""):
             r = await c.request(bad, b"/hello")
-            check(r.get("headers", {}).get(":status") == "400", f"a method of {bad!r}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a method of {bad!r} resets the stream")
         r = await c.request(b"PURGE", b"/hello")
         check(r.get("headers", {}).get(":status") not in (None, "400"), "a method that is a token, known or not, is no malformed request")
         for hosts, what in (((b"other.example",), "another host than :authority"),
@@ -576,7 +614,23 @@ async def method_and_host(port):
                             ((b"localhost", b"localhost"), "twice, the same"),
                             ((b"localhost", b"other.example"), "twice, the second another")):
             r = await c.request(b"GET", b"/hello", extra=[(b"host", h) for h in hosts])
-            check(r.get("headers", {}).get(":status") == "400", f"a Host {what}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a Host {what} resets the stream")
+        for name, value in ((b":method", b"GET"), (b":status", b"200"), (b"connection", b"close"),
+                            (b"te", b"gzip"), (b"content-length", b"bad"), (b"content-length", b"1")):
+            r = await c.request(b"GET", b"/hello", extra=[(name, value)])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid {name!r} {value!r} resets only the request")
+        target = [(b":method", b"GET"), (b":path", b"/hello")]
+        for scheme in (b"http", b"https", b"HTTPS", b"", b"1https"):
+            r = await c.request_fields(target + [(b":scheme", scheme)])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid origin with scheme {scheme!r} resets the stream")
+        host = target + [(b":scheme", b"https"), (b"host", b"localhost")]
+        r = await c.request_fields(host)
+        check(r["headers"][":status"] == "200", "Host alone supplies the authority")
+        for name in (b":path", b"connection", b"Bad"):
+            r = await c.request_fields(host, trailers=[(name, b"invalid")])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid trailer {name!r} resets the stream")
+        r = await c.request_fields(host, trailers=[(b"x-checksum", b"abc123")])
+        check(r["headers"][":status"] == "200", "a request can end with trailers")
         r = await c.request(b"GET", b"/hello", extra=[(b"host", b"LocalHost")])
         check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "a Host that is :authority in another case: answered")
         r = await c.request(b"GET", b"/hello")
@@ -859,12 +913,12 @@ async def main(port):
         r = await c.request(b"GET", b"/nope")
         check(r["headers"].get(":status") == "404", "a route that isn't there: 404")
         # A host that is no host and port (RFC 9110 7.2) makes the request
-        # malformed, which HTTP/3 answers (RFC 9114 4.1.2).
+        # malformed, which HTTP/3 resets (RFC 9114 4.1.2).
         # So does an IP literal holding what no address does: a field
         # value's bytes are any bytes (RFC 9110 5.5).
         for bad in (b"one two", b"user@localhost", b"localhost:bad", b"localhost/path", b"", b"[\x80.]", b"[::\xbf.1]:443"):
             r = await c.request(b"GET", b"/hello", extra=[(b"host", bad)])
-            check(r.get("headers", {}).get(":status") == "400", f"a host of {bad!r}: 400")
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"a host of {bad!r} resets the stream")
         # Middleware (tests/h3/h3_server.mojo's `Seen`): `on_head` before a
         # buffered response's HEADERS and before a streamed one's; its own
         # answer; and nothing on what Static serves, which never reaches it.
@@ -880,7 +934,7 @@ async def main(port):
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(method_and_host(port), 30)
-    await asyncio.wait_for(bad_qpack(port), 30)
+    await asyncio.wait_for(request_errors(port), 30)
     await asyncio.wait_for(views_outlive_a_cancel(port), 30)
     await asyncio.wait_for(rapid_resets(port), 60)
     await asyncio.wait_for(many_connections(port), 60)
@@ -891,6 +945,63 @@ async def main(port):
     alt_svc(port)
     await asyncio.wait_for(websockets(port), 60)
     await asyncio.wait_for(drain(port), 30)
+    print("== all passed")
+
+
+class Mute(Client):
+    """A client that can stop listening: what the server sends it is dropped unread, so
+    nothing is acknowledged and the server goes on holding what it sent."""
+
+    mute = False
+
+    def datagram_received(self, data, addr):
+        if not self.mute:
+            super().datagram_received(data, addr)
+
+
+async def budget_lane(port):
+    """The memory budget (`ServerConfig.memory_budget`) over HTTP/3: 24 connections ask
+    for eight 300 KB responses each and stop listening, which is 57 MiB the server holds
+    for them against a budget with room for 20. The connections holding the most are
+    closed (H3_EXCESSIVE_LOAD) and freed; an ordinary request on a connection of its own
+    is answered all the while."""
+
+    def cfg():
+        c = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        c.verify_mode = ssl.CERT_NONE
+        return c
+
+    async with connect("127.0.0.1", port, configuration=cfg(), create_protocol=Client) as w:
+        r = await w.request(b"GET", b"/shed")
+        if r["body"] == b"-1":
+            print("ok   budget: nothing to measure memory with here, so no budget is kept")
+            print("== all passed")
+            return
+        check(r["body"] == b"0", f"budget: nothing shed before the load: {r['body']}")
+    async with contextlib.AsyncExitStack() as stack:
+        hoarders = []
+        for _ in range(24):
+            hoarders.append(await stack.enter_async_context(connect("127.0.0.1", port, configuration=cfg(), create_protocol=Mute)))
+        for c in hoarders:
+            for _ in range(8):
+                sid = c._quic.get_next_available_stream_id()
+                c.http.send_headers(
+                    sid,
+                    [(b":method", b"GET"), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", b"/big")],
+                    end_stream=True,
+                )
+            c.transmit()
+            c.mute = True
+        answered = 0
+        shed = 0
+        for _ in range(15):
+            async with connect("127.0.0.1", port, configuration=cfg(), create_protocol=Client) as w:
+                r = await w.request(b"GET", b"/hello")
+                answered += r["headers"].get(":status") == "200"
+                shed = int((await w.request(b"GET", b"/shed"))["body"])
+            await asyncio.sleep(0.1)
+        check(answered == 15, f"budget: ordinary requests answered throughout ({answered} of 15)")
+        check(1 <= shed <= 24, f"budget: the connections holding the most were closed ({shed} of 24)")
     print("== all passed")
 
 
@@ -909,5 +1020,7 @@ if __name__ == "__main__":
         asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
     elif sys.argv[2:] == ["nodate"]:
         asyncio.run(asyncio.wait_for(nodate_lane(int(sys.argv[1])), 60))
+    elif sys.argv[2:] == ["budget"]:
+        asyncio.run(asyncio.wait_for(budget_lane(int(sys.argv[1])), 60))
     else:
         asyncio.run(main(int(sys.argv[1])))

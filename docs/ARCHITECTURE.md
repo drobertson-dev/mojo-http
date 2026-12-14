@@ -148,8 +148,9 @@ without HTTP.
   copy, one at a time per connection; TLS seals its records straight into
   that copy; a copy that fills, 256 KiB, is written to the socket there and
   then if the socket has room, so a large response leaves through one warm
-  buffer), and a connection closed with bytes still going lingers until
-  they're sent. `runtime/io.mojo` has the
+  buffer). When a connection closes, the runtime gives its last pending
+  send up to ten seconds to finish before requesting cancellation.
+  `runtime/io.mojo` has the
   details; `ServerConfig.io_uring` (on by default) or
   `MOJO_HTTP_IO_URING=0` turns it off.
 
@@ -187,6 +188,16 @@ HPACK's tables aren't zeroed, and the encoder's index starts small and grows wit
 the entries in it.
 
 `bench/conn_memory.py` measures the result on a running server.
+
+### Memory across connections
+
+A worker can have thousands of partially filled buffers at once. A limit
+on each request leaves the total free to grow. Workers check the
+[shared memory budget](DEPLOYING.md#memory) between batches of work.
+When usage crosses the threshold, each worker releases its share by
+closing its largest connections first. The worker already owns those
+connections, so it can make that choice locally. `HttpServer.stats().shed`
+reports the combined count.
 
 ## Serving a connection
 
@@ -289,11 +300,13 @@ The following sequence covers TCP. For HTTP/3, see the
 | A connection: its state, sending, response assembly, the state machine | `mojo_http/http/server.mojo` |
 | What a handler holds: `Request`, `Response`, `Context`, `Stream` | `mojo_http/http/handles.mojo` |
 | A server from start to stop: `HttpServer`, workers, draining | `mojo_http/http/lifecycle.mojo` |
+| Memory accounting and connection shedding | `mojo_http/platform/memory.mojo`, `mojo_http/http/budget.mojo`, `mojo_http/http/lifecycle.mojo` |
 | The buffers connections borrow | `mojo_http/http/buffer.mojo` |
 | Applications, router | `mojo_http/http/app.mojo`, `router.mojo` |
 | Static files, access log, proxy headers | `mojo_http/http/static.mojo`, `access_log.mojo`, `proxy.mojo` |
 | WebSockets | `mojo_http/http/websocket.mojo` |
 | HTTP/2 | `mojo_http/h2/server.mojo`, `hpack.mojo`, `frame.mojo`, `stall.mojo` |
+| HTTP/3 and QUIC | `mojo_http/h3/server.mojo`, `qpack.mojo`, `mojo_http/quic/conn.mojo` |
 | The ASGI bridge | `mojo_http/asgi/bridge.mojo` (records, the worker endpoint, the host), `bridge_py.mojo` (the Python side), `mojo_http/runtime/notice.mojo` (wakes from other threads) |
-| The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `cleanup.mojo` (dependencies with cleanup), `multipart.mojo` (forms and uploads), `json.mojo`, `schema.mojo` and `openapi.mojo` (OpenAPI) |
+| The API layer | `mojo_http/api/api.mojo` (routes, inputs, `Api`), `cleanup.mojo` (dependencies with cleanup), `multipart.mojo` (forms and uploads), `document.mojo` (JSON trees), `json.mojo`, `schema.mojo` and `openapi.mojo` (OpenAPI) |
 | TLS 1.3 | `mojo_http/tls/session.mojo` (handshake and transport), `record.mojo`, `keys.mojo`, `kex.mojo`, `messages.mojo`, `ticket.mojo`, `crypto.mojo` (AWS-LC bindings) |

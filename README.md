@@ -113,6 +113,11 @@ it as one, failures, cancellations and concurrency included.
 
 ## Benchmarks
 
+In local [HttpArena checks](docs/PROTOCOLS.md#httparena-checks), development
+builds passed all 645 scored protocol cases and stayed responsive in all
+37 resilience workloads run. Six more workloads require a `/parse` route
+and remain untested.
+
 These charts show the [official HttpArena run](https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672)
 of the [0.0.5 submission](https://github.com/http-arena/HttpArena/pull/1893)
 on 30 November 2026. The same build ran across 26 distinct profiles.
@@ -266,11 +271,13 @@ probes/     compiler behavior and failure reproducers
 bench/      benchmarks, load tools and reference history
 scripts/    build, sanitizer and conformance commands
 docs/       design, reference and compiler fault reports
+site/       Nuxt documentation, changelog and benchmark explorer
 ```
 
 - [Getting started](docs/GETTING-STARTED.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Static sites](docs/STATIC-SITES.md)
+- [Build and publish the documentation site](site/README.md)
 - [Building and testing](docs/BUILDING.md)
 - [The FastAPI-shaped layer](docs/API.md)
 - [The ASGI bridge](docs/ASGI.md)

@@ -28,14 +28,14 @@ own CPU always.
 
 ## Settings
 
-What a deployment changes without a rebuild can go in a file:
+Use `ServerConfig.load` to change settings without rebuilding the server.
 
 ```mojo
 serve(app, "0.0.0.0", 8080, workers=16, config=ServerConfig.load("mojo-http.toml"))
 ```
 
-It has a line for each field of `ServerConfig` to change, and the rest keep their
-defaults:
+Set one field per line in `mojo-http.toml`. Fields you omit keep their
+defaults. An unknown field or an invalid value stops startup.
 
 ```toml
 # The reverse proxy supplies the Date header.
@@ -43,19 +43,32 @@ date_header = false
 max_body = 10_485_760
 ```
 
-A name that isn't a field, or a value of the wrong kind, stops the server at startup, so
-that a typo can't leave a setting at its default without a word.
+| Setting | When to change it |
+|---|---|
+| `date_header = false` | A proxy supplies `Date`. Leave it enabled for direct connections. |
+| `pin_workers = false` | Workers share CPUs with other busy processes. |
+| `share_idle_core = false` | Keep each worker on its own CPU even at low traffic. |
+| [`h1 = false`](#http2-only-listeners) | Reserve a TCP listener for HTTP/2. |
+| `h3 = true` | Enable HTTP/3 over UDP. On the public internet, `h3_retry = true` checks the client address at the cost of a round trip. |
+| [`memory_budget`](#memory) | Adjust when workers start closing connections to recover memory. |
+| `max_upload` (256 MiB) | Change the total size allowed for a multipart body. |
+| `max_upload_memory` (8 MiB) | Limit how much of that body stays in memory before route dependencies run. |
+| `ws_max_message` (1 MiB) | Allow larger WebSocket messages. Also check `ws_message_timeout_ms` (30 s). |
 
-The defaults are what to run unless there's a reason. These are the reasons:
+### HTTP/2-only listeners
 
-| Setting | When | What it does |
-|---|---|---|
-| `date_header = false` | Use this behind a proxy that adds its own `Date` header. Leave it on for direct connections to meet RFC 9110. | Clients sending many pipelined requests: +35%, since a batch takes fewer packets. Otherwise no measurable difference. |
-| `pin_workers = false` | Other busy work shares the CPUs. | See above. |
-| `share_idle_core = false` | The first two of the server's CPUs have other work that an idle server's workers shouldn't crowd. | See above. |
-| `h3 = true`, with `h3_retry = true` on the open internet | Clients that can use HTTP/3. | Retry proves a client's address before its handshake, for a round trip. |
-| `max_upload` (256 MiB), `max_upload_memory` (8 MiB) | Forms with files (`mojo_http.api`) larger than that, or a machine that should hold less for a client it hasn't authenticated yet. | The first bounds a multipart body, mostly on disk; the second is how much of one body is in memory before the route's dependencies have run. |
-| `ws_max_message` (1 MiB), `ws_message_timeout_ms` (30 s) | WebSocket messages larger than that (documents, images, a model's context), or large ones over slow links. | A connection may hold a message of that size while it arrives; the timeout is from a message's first byte to its last. |
+Both `h1` and `h2` default to `true`. If a backend accepts only HTTP/2,
+for example a gRPC service behind a proxy, use these settings.
+
+```toml
+h1 = false
+h2 = true
+```
+
+With TLS the listener advertises only `h2` through ALPN. On a cleartext
+port, clients must start with the HTTP/2 preface (prior knowledge).
+Keep `h1` enabled if a health check or proxy uses HTTP/1.1. Disabling
+both protocols prevents startup, even with HTTP/3 enabled.
 
 ### Long-lived connections
 
@@ -89,6 +102,50 @@ together with whatever its supervisor waits before killing the process
 0 is no grace: what is in progress is cancelled at once. There is no
 largest value: a figure past what the clock can count (146 years of
 milliseconds) means a stop that waits for every request, however long.
+
+## Memory
+
+A per-request body limit still lets many simultaneous uploads fill a
+container. `ServerConfig.memory_budget` tells workers when to start
+closing connections to recover memory. Usage can briefly exceed this
+threshold. Keep a separate container limit.
+
+| Value | Behaviour |
+|---|---|
+| `0` (default) | Calculate the threshold from the container or machine. |
+| Positive integer | Use that many bytes. For example, `536_870_912` sets a 512 MiB threshold. |
+| `-1` | Disable connection shedding. Per-request limits still apply. |
+
+**With a finite Linux cgroup v2 limit**, the server counts memory across
+the group, including other processes, socket buffers and tmpfs. It
+excludes reclaimable file cache. The automatic budget reserves a quarter
+of the limit for headroom. In smaller containers it reserves at least
+256 MiB where possible, up to half the limit.
+
+| Container limit | Automatic budget | Headroom |
+|---|---|---|
+| 4 GiB | 3 GiB | 1 GiB |
+| 768 MiB | 512 MiB | 256 MiB |
+| 256 MiB | 128 MiB | 128 MiB |
+
+**Without a finite cgroup limit**, the server compares its own resident
+memory, less shared pages, with half the machine’s RAM by default.
+An explicit budget changes the threshold while keeping the same scope.
+If neither source is available, the server cannot enforce a budget.
+
+**When usage crosses the threshold**, workers close the connections
+holding the most memory first, aiming to get back to seven eighths of the
+budget. They skip connections holding less than 16 KiB. If the candidates
+together hold less than an eighth of the memory to recover, the server
+leaves them open. In that case, check application caches and other processes.
+
+A large upload can be interrupted. TCP clients see a reset and HTTP/3
+clients see `H3_EXCESSIVE_LOAD`. Monitor `HttpServer.stats().shed` for
+the total number of connections closed this way across workers. Memory
+can take time to return to the OS after a connection closes.
+
+See the [HttpArena checks](PROTOCOLS.md#httparena-checks) for results
+with the automatic budget in a 4 GiB container.
 
 ## Stopping
 

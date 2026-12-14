@@ -136,10 +136,10 @@ watch(() => route.query, fromLink)
         <h2>Before you choose a server</h2>
         <p>
           The white tick marks your CPU budget. Check the measured p99 against your latency target.
-          Peak RSS covers only this server process. Allow room for the OS, socket buffers, TLS and
-          application data, and test on your host before sizing it.
+          This recording predates the connection memory budget. Peak RSS covers the server process.
+          The budget in a limited container also counts socket buffers and other processes.
         </p>
-        <NuxtLink to="/docs/deploying">Deployment guide <ArrowRight :size="15" /></NuxtLink>
+        <NuxtLink to="/docs/deploying#memory">Memory budget <ArrowRight :size="15" /></NuxtLink>
       </div>
     </div>
     <LoadMethod />

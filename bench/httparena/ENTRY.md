@@ -43,7 +43,7 @@ driver. This entry is an application on its `Router`.
 - `entrypoint.sh` starts one server for each listener, each with a worker
   per CPU (`WORKERS` overrides the count):
   - 8080: HTTP/1.1, HTTP/2 cleartext by prior knowledge, WebSockets;
-  - 8082: the same, for the h2c profiles;
+  - Port 8082 accepts only cleartext HTTP/2 with prior knowledge (`h1 = false`).
   - 8081: TLS 1.3, HTTP/1.1 only;
   - 8443: TLS 1.3 with HTTP/2, and HTTP/3 over QUIC on UDP 8443.
 

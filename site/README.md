@@ -41,7 +41,9 @@ proxy sits between them.
 
 ## Performance demos
 
-The HttpArena table at `/benchmarks` uses the published run. The other tabs
+The HttpArena throughput table at `/benchmarks` uses the published run.
+The conformance and resilience totals come from [local checks](../docs/PROTOCOLS.md#httparena-checks).
+The other tabs
 use separate, dated measurements from the docs examples. No page starts a
 load generator. A normal static build works with no demo servers.
 
@@ -126,8 +128,9 @@ memory budget. Run `npm --prefix site run generate` and
   and the [Mojo manual](https://mojolang.org/docs/manual/) dark palette.
   Published examples use `async` and `await`, including excerpts from older releases.
 - Each entry in [the changelog](../CHANGELOG.md) gets a local page. Add the
-  highlights and a related documentation link in
-  [releases.js](app/utils/releases.js) when preparing a release. The first
+  release headline as a `###` heading just below the version. The first
+  three bold change titles become highlights automatically. To customise
+  them or add a guide link, edit [releases.js](app/utils/releases.js). The first
   tagged version is `v0.0.4`. Compare links start at the following release.
 - The diagram map in [guides.mjs](scripts/guides.mjs) uses heading IDs.
   Keep it in sync with the Markdown when renaming headings. The illustrations
@@ -143,9 +146,12 @@ memory budget. Run `npm --prefix site run generate` and
 
 ## Static hosting
 
-Keep the repository root as the project root so the build can read
-the Markdown and examples. Select a static build preset. The same output
-works on Vercel or Cloudflare Pages.
+For Cloudflare Pages, use the [Pages build settings](../docs/STATIC-SITES.md#cloudflare-pages).
+The static deployment uses sample responses and recorded measurements.
+No Mojo compiler or container is needed.
+
+For Vercel or another host with separate install and build commands,
+keep the repository root as the project root and select a static preset.
 
 | Setting | Value |
 | --- | --- |

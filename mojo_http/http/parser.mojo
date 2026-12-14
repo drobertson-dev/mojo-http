@@ -252,8 +252,8 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     var a = skip
     while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
         a += 1
-    if a == skip or not _uri_bytes(p + skip, a - skip, _HOST):
-        return False
+    if a == skip or not host_valid(p + skip, a - skip):
+        return False  # (a host and perhaps a port, as a Host field: `Request.host` hands it on)
     return path_query_valid(p + a, n - a)
 
 
@@ -301,7 +301,9 @@ def host_valid(p: Int, n: Int) -> Bool:
     one), or an IP literal in brackets; then perhaps a colon and digits.
     So no userinfo, path, list or space. Nor is it empty: an "http" URI has
     a host (RFC 9110 4.2.1), and a server with no name of its own has none
-    to put in an empty one's place (RFC 9112 3.3).
+    to put in an empty one's place (RFC 9112 3.3). (The one empty Host the
+    parser takes is beside an absolute-form target, whose authority is the
+    request's host: `Request.host`.)
 
     Every request has one, nearly always a plain name and perhaps a port:
     that much is decided here, a table load a byte; an escape, a bracket or
@@ -693,6 +695,22 @@ def _has_token(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     return False
 
 
+def _has_empty_element(p: Int, off: Int, n: Int) -> Bool:
+    """Whether a comma-separated list has an element with nothing in it
+    but white space: a leading or trailing comma, two in a row, or no
+    element at all."""
+    var blank = True
+    for i in range(n):
+        var c = _byte(p, off + i)
+        if c == byte[","]():
+            if blank:
+                return True
+            blank = True
+        elif c != SP and c != HTAB:
+            blank = False
+    return blank
+
+
 def _last_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     """Whether the last element of a comma-separated list is `token`."""
     var j = n
@@ -830,7 +848,26 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
         # fields are none of these.
         if word_is(p + n0, name_len, "host"):
             host_count += 1
-            if not host_valid(p + v_off, v_len):
+            var t = p + h[].target_off
+            var after = 0
+            if _byte(t, 0) != byte["/"]():  # (nearly never: one byte's test for the rest)
+                after = path_start(t, h[].target_len, p + h[].method_off, h[].method_len)
+            if after > 0:
+                # An absolute-form target carries the authority, and a server
+                # ignores the Host field it came with for it (RFC 9112
+                # 3.2.2): the field reads as the target's authority from
+                # here on, whichever host it named (none, often: it may be
+                # empty here). So what reads the field, a handler or an
+                # application behind the ASGI bridge, is told the host that
+                # `TrustedHost` and the rest judged, never another. A value
+                # that is no host at all is still an invalid field (3.2).
+                if v_len != 0 and not host_valid(p + v_off, v_len):
+                    return -400
+                var scheme = 7 if _byte(t, 4) == byte[":"]() else 8
+                var last = len(h[].headers)
+                h[].headers[last - 2] = h[].target_off + scheme
+                h[].headers[last - 1] = after - scheme
+            elif not host_valid(p + v_off, v_len):
                 return -400
         elif word_is(p + n0, name_len, "content-length"):
             var v = _content_length_field(p, v_off, v_len)
@@ -842,6 +879,11 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
             if te_seen:
                 return -400  # repeated field: chunked applied twice, or worse
             te_seen = True
+            if _has_empty_element(p, v_off, v_len):
+                # ", chunked" or "chunked,": a list a recipient may read as
+                # "chunked" (RFC 9110 5.6.1) and a stricter one as nothing it
+                # knows. A message's framing can't hang on that.
+                return -400
             te_chunked_last = _last_token_is(p, v_off, v_len, "chunked")
             if te_chunked_last and not _only_token_is(p, v_off, v_len, "chunked"):
                 return -501  # e.g. "gzip, chunked": we do not decode gzip
@@ -903,7 +945,6 @@ def _looks_like_coding(p: Int) -> Bool:
 # --------------------------------------------------------------------------
 
 comptime _CH_SIZE = 0
-comptime _CH_EXT = 1
 comptime _CH_SIZE_LF = 2
 comptime _CH_DATA = 3
 comptime _CH_DATA_CR = 4
@@ -913,6 +954,35 @@ comptime _CH_TRAILER_LINE = 7
 comptime _CH_TRAILER_LF = 8
 comptime _CH_FINAL_LF = 9
 comptime _CH_DONE = 10
+
+# In a chunk extension, states of their own (`>= _X_BWS`), where its grammar
+# is (RFC 9112 7.1.1):
+#   chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+# a name is a token and a value a token or a quoted string. An extension is
+# dropped, but only one that reads as one: a size line two parsers could cut
+# differently (a bare ";", a byte no token has, white space with nothing
+# after it) is refused.
+comptime _X_BWS = 11
+"""White space after the size, a name's value or a quoted string: more of
+it, or the ";" it must lead to."""
+comptime _X_NAME0 = 12
+"""After ";": white space, then a name must start."""
+comptime _X_NAME = 13
+comptime _X_NAME_BWS = 14
+"""White space after a name: "=" or ";" follows."""
+comptime _X_VAL0 = 15
+"""After "=": white space, then a token or a quoted string must start."""
+comptime _X_VAL = 16
+comptime _X_QUOTED = 17
+comptime _X_QPAIR = 18
+"""In a quoted string, after a backslash."""
+comptime _X_AFTER = 19
+"""After a quoted string's closing quote."""
+comptime _X_LOOSE = 20
+"""A response's extension (`unfold`: the client's and the proxy's decoder):
+dropped up to the line's end whatever it holds but a control character. A
+request's is held to the grammar because another server may read the same
+bytes; a response is read by this code alone, and servers are not all strict."""
 
 
 @always_inline
@@ -1017,13 +1087,19 @@ struct ChunkedDecoder(Movable):
                 if v >= 0:
                     self.size_line += 1
                     if self.size_line > _MAX_SIZE_DIGITS:
-                        return -413
+                        # Sixteen hex digits name no chunk anyone sends (an
+                        # exabyte and up): the line is malformed. A size that
+                        # fits and passes the body's limit is the 413, below.
+                        return -400
                     self.remaining = self.remaining * 16 + v
                     i += 1
                 elif self.size_line == 0:
                     return -400
                 elif c == byte[";"]() or c == SP or c == HTAB:
-                    self.state = _CH_EXT
+                    if self.unfold:
+                        self.state = _X_LOOSE
+                    else:
+                        self.state = _X_NAME0 if c == byte[";"]() else _X_BWS
                     self.size_line = _MAX_SIZE_DIGITS
                     i += 1
                 elif c == CR:
@@ -1031,14 +1107,67 @@ struct ChunkedDecoder(Movable):
                     i += 1
                 else:
                     return -400
-            elif self.state == _CH_EXT:
-                # chunk-ext is ignored, but must not contain bare LF / CTLs,
-                # nor go on for ever.
-                if c == CR:
-                    self.state = _CH_SIZE_LF
-                elif (c < UInt8(32) and c != HTAB) or c == UInt8(127):
-                    return -400
+            elif self.state >= _X_BWS:
+                # A chunk extension is read as its grammar has it and dropped;
+                # it may not go on for ever.
+                var x = self.state
+                var ws = c == SP or c == HTAB
+                if c == CR and (x == _X_NAME or x == _X_VAL or x == _X_AFTER or x == _X_LOOSE):
+                    self.state = _CH_SIZE_LF  # after a name, a value or a quoted string
+                elif x == _X_LOOSE:
+                    if (c < SP and c != HTAB) or c == UInt8(127):
+                        return -400
+                elif x == _X_BWS:
+                    if c == byte[";"]():
+                        self.state = _X_NAME0
+                    elif not ws:
+                        return -400
+                elif x == _X_NAME0:
+                    if _is_tchar(c):
+                        self.state = _X_NAME
+                    elif not ws:
+                        return -400  # (a bare ";" ends here, at the CR)
+                elif x == _X_NAME or x == _X_NAME_BWS:
+                    if c == byte["="]():
+                        self.state = _X_VAL0
+                    elif c == byte[";"]():
+                        self.state = _X_NAME0
+                    elif ws:
+                        self.state = _X_NAME_BWS
+                    elif x == _X_NAME_BWS or not _is_tchar(c):
+                        return -400
+                elif x == _X_VAL0:
+                    if c == byte['"']():
+                        self.state = _X_QUOTED
+                    elif _is_tchar(c):
+                        self.state = _X_VAL
+                    elif not ws:
+                        return -400
+                elif x == _X_VAL:
+                    if c == byte[";"]():
+                        self.state = _X_NAME0
+                    elif ws:
+                        self.state = _X_BWS
+                    elif not _is_tchar(c):
+                        return -400
+                elif x == _X_QUOTED:
+                    if c == byte['"']():
+                        self.state = _X_AFTER
+                    elif c == byte["\\"]():
+                        self.state = _X_QPAIR
+                    elif (c < SP and c != HTAB) or c == UInt8(127):
+                        return -400
+                elif x == _X_QPAIR:
+                    if (c < SP and c != HTAB) or c == UInt8(127):
+                        return -400
+                    self.state = _X_QUOTED
+                elif c == byte[";"]():  # _X_AFTER
+                    self.state = _X_NAME0
+                elif ws:
+                    self.state = _X_BWS
                 else:
+                    return -400
+                if self.state != _CH_SIZE_LF:  # (the line's CR is not the extension's)
                     self.size_line += 1
                     if self.size_line > _MAX_SIZE_DIGITS + _MAX_CHUNK_EXT:
                         return -400

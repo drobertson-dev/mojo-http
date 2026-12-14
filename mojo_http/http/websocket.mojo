@@ -58,7 +58,10 @@ An async handler turns its request into a WebSocket. Any async route can
 - **Closing.** `close(code, reason)` sends a close frame. When the handler
   returns, the core finishes the closing handshake: it sends a close if
   none went out (1000 after a return of 0, 1011 otherwise), waits up to two
-  seconds for the peer's, and closes the connection.
+  seconds for the peer's, and closes the connection. A connection the core
+  failed (1002, 1007, 1009) is not waited on: once the close frame is out
+  the server ends its side, and drops what the peer still sends until the
+  peer closes or a second has passed.
 - **One reader and one sender** at a time (else ERR_BUSY): a second task
   may send while another receives. Each waits in a place of its own on the
   connection's source, also when both wait for room (over TLS a receive may
@@ -803,6 +806,15 @@ comptime _WsPtr = Pointer[_Ws, MutUntrackedOrigin]
 @always_inline
 def _ws(c: ConnPtr) -> _WsPtr:
     return _WsPtr(unsafe_from_address=c[].ws)
+
+
+def ws_held(c: ConnPtr) -> Int:
+    """The bytes a connection's WebSocket holds: the message being joined, above all.
+    For choosing which connections to shed when memory runs short."""
+    if c[].ws == 0:
+        return 0
+    var w = _WsPtr(unsafe_from_address=c[].ws)
+    return w[].msg.readable() + w[].ctl.readable() + w[].reason.readable() + w[].zin.readable() + w[].window.readable()
 
 
 def ws_free(c: ConnPtr):
@@ -1568,10 +1580,21 @@ def ws_finish(c: ConnPtr, ok: Bool):
     c[].state = S_WS_CLOSE
 
 
+comptime WS_LINGER = 1
+"""`ws_closing_step`: the connection was failed and our close frame is out.
+The server ends its side now and drops what the peer still sends until it
+closes (the core's lingering close)."""
+
+
 def ws_closing_step(c: ConnPtr) -> Int:
     """S_WS_CLOSE: send our close, then read (and drop) until the peer's
-    close, its EOF or the deadline. IO_PENDING, or 0 to close the
-    connection (the server closes first, RFC 6455, 7.1.1)."""
+    close, its EOF or the deadline. IO_PENDING; 0 to close the connection
+    (the server closes first, RFC 6455, 7.1.1); or WS_LINGER after a
+    protocol failure. A failed connection is not waited on for the peer's
+    close frame: its frames can't be trusted, and the peer is told at once,
+    by the end of our side, that nothing more is coming (7.1.7). The input
+    is still dropped until the peer closes, since a close with input unread
+    would reset the connection and could lose our close frame."""
     var w = _ws(c)
     c[].deadline = w[].close_deadline
     if c[].stream_out.readable() > 0:
@@ -1586,11 +1609,7 @@ def ws_closing_step(c: ConnPtr) -> Int:
             if w[].close_received:
                 return 0
         if w[].failed != 0:
-            # After a protocol failure the frames can't be trusted: drop
-            # input until the peer closes, so closing doesn't reset the
-            # connection and lose our close frame.
-            c[].inbuf.end = c[].head.head_len
-            c[].raw_pos = c[].head.head_len
+            return WS_LINGER
         var got = _recv(c, c[].inbuf.writable())
         if got == IO_PENDING:
             return got

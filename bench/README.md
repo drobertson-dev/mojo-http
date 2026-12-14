@@ -4417,15 +4417,56 @@ pass with it, none fail):
 
 | Suite | Tool | Passed | What missed |
 |---|---|---:|---|
-| HTTP/1.1 | Http11Probe `d91311d` | 169 of 170 | A chunk size of more than fifteen hex digits is answered 413 and the connection closed; the probe wants 400. |
+| HTTP/1.1 | Http11Probe `d91311d` | 169 of 170 | A chunk size of more than fifteen hex digits is answered 413 and the connection closed; the probe wants 400. *Since `3167585`: 400, and 170 of 170.* |
 | HTTP/2 | h2spec 2.6.0 | 145 of 146 | An invalid preface on the cleartext port, which also speaks HTTP/1.1, is answered as the HTTP/1.1 request it then is. On the TLS port the case passes. |
-| WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. |
+| WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. *Since `94fb084` the server ends its side once the close frame is out: 244 of 244.* |
 | HTTP/3 | h3spec v0.1.15 | 54 of 85 | The server refuses or ignores what it should, but does not close with the error the standard names: eight transport cases (reserved bits, a frame on a stream of the wrong kind, a packet with no frames) and twenty-three HTTP/3 and QPACK ones (malformed requests answered instead of reset, critical streams, push identifiers). |
 
-The entry subscribes to the first two. The other two are work to do, and
-each is one thing: close the TCP connection ourselves once a failed
-WebSocket's close frame is out, and give HTTP/3's and QUIC's refusals
-their error codes.
+The entry subscribed to the first two when this was measured. Since then
+each miss has been put right, and the entry takes all four suites. On the
+commit that added the last of them (`7c82359`, upstream's validator 161
+checks passed and none failed):
+
+| Suite | Passed | What changed |
+|---|---:|---|
+| HTTP/1.1 | 170 of 170 | The chunk size above; and eight of the probe's fifteen warnings, below. |
+| HTTP/2 | 146 of 146 | The entry's port 8082, which the h2c profiles alone use, is a listener for HTTP/2 alone (`ServerConfig.h1` off): what doesn't open with the preface is closed. A port shared with HTTP/1.1 still answers it as HTTP/1.1, which is right for it. |
+| WebSocket | 244 of 244 | The server ends its side after a failure. Four cases (6.4.1 to 6.4.4) are "non-strict": text that stops being UTF-8 partway is failed, though not at the byte where it does. |
+| HTTP/3 | 85 of 85 | QUIC's and HTTP/3's refusals carry the errors the standards name: a malformed request is reset with H3_MESSAGE_ERROR where it was answered 400, critical streams and control frames are held to their rules, trailers are read and checked. |
+
+Http11Probe's 170 passes held fifteen it marks as warnings: answers the
+standard allows and the probe would rather were stricter or kinder. Eight
+were worth a change and are gone: a chunk extension that is a bare
+semicolon, has a character no token has, or is white space with no
+semicolon is refused (three cases); one empty line before the request
+line is skipped; `OPTIONS *` is answered 204; an unknown method 501; an
+empty `Host` beside an absolute-form target is accepted, the target
+carrying the authority; a `Transfer-Encoding` that begins with a comma is
+400. Seven stay, as answers this server means: two `Content-Type` fields
+are the application's to judge; a 100 KB method is a head too large (431)
+before it is a bad method; `%00` and `%0d%0a` in a path are valid escapes
+of a path that isn't there (404), and nothing here decodes a path into a
+header; `Content_Length` and `Transfer_Encoding` are fields of their own,
+passed on as sent and never read as the framing fields; and a WebSocket
+upgrade of another version is not an upgrade, so the route answers as it
+does any GET, where the probe would like a 426.
+
+What the HTTP/3 changes cost a request was measured before they went in
+(HttpArena's baseline over HTTP/3, one connection a client thread, the
+server's own instructions a request): 17,530 before them, 18,130 with
+them, 17,610 after two changes. All of it came with one commit. Its check
+that a request names its origin searched the request's fields, where the
+function that builds the head has the answer in hand: the rule is checked
+there. And the field decoder, called from a second place for trailers,
+was no longer compiled into the request's path: it is again. The rate is
+the same within what runs differ by (1.31 to 1.32 million requests a
+second on both).
+
+An independent read of the HTTP/3 changes found two older faults beside
+them, both fixed with them: the server's control stream was dropped once
+its SETTINGS were acknowledged, so a graceful shutdown's GOAWAY was never
+sent; and a stream the client reset never gave its unread bytes back to
+the connection's flow control.
 
 ### The resilience suite
 
@@ -4451,10 +4492,91 @@ Five ended with the container out of memory:
 
 They are one gap seen five ways. What a connection may hold is bounded (a
 send queue, a body's limit, a message's limit), and the bounds are
-generous; nothing bounds what all of a worker's connections hold together,
-so twenty thousand connections each within its own limit pass 4 GiB. A
-budget for buffered bytes across a worker, with reading stopped or the
-slowest connections closed when it is spent, is the work to do. The entry
-does not opt into the suite until then. Six more attacks need a `/parse`
-route the entry does not have yet (decompression, hash collisions, JSON
-nesting and big numbers, multipart).
+generous; nothing bounded what all of a worker's connections hold
+together, so twenty thousand connections each within its own limit pass
+4 GiB. Sampled by kind twice a second (`anon` is the server's heap, `sock`
+the kernel's socket buffers, both charged to the container), the last
+reading before the kill:
+
+| Attack | Seconds to the kill | anon, MiB | sock, MiB |
+|---|---:|---:|---:|
+| slow-read | 3 | 2,225 | 1,236 |
+| pipelining-flood | 3.5 | 3,342 | 552 |
+| window-stall | 2 | 3,746 | 5 |
+| tiny-chunk-flood | 5 | 3,261 | 440 |
+| ws-fragment-bomb | 3 | 3,236 | 645 |
+
+A heap histogram of three of them, at a size that fits: the pipelining
+flood holds 690 KiB a connection (the send queue, the send in flight,
+input read ahead); a stalled HTTP/2 stream 22 KiB, a hundred of them a
+connection; the slow reader's memory is the kernel's, 175 KiB a
+connection here, until the kernel stops taking it and the send queue
+fills. (This host's loopback MTU is 65,536; the suite's own machine runs
+1,500, where the kernel's share should be less.)
+
+**With the memory budget** (`ServerConfig.memory_budget`, on by default;
+docs/DEPLOYING.md has the rules): the server compares the kernel's own
+count of what the container holds with three quarters of its limit, and
+past that closes the connections holding the most. All thirty-seven are
+survived, on the whole suite and on two more passes of these five:
+
+| Attack | Peak, MiB of 4,096, three passes | Liveness probes failed |
+|---|---|---|
+| slow-read | 3,091, 3,084, 3,086 | none |
+| pipelining-flood | 3,103, 3,099, 3,137 | 1 of 19, 1 of 19, 1 of 21 |
+| window-stall | 3,359, 3,335, 3,393 | none |
+| tiny-chunk-flood | 3,182, 3,130, 3,101 | none |
+| ws-fragment-bomb | 3,302, 3,269, 3,245 | none |
+
+The budget is 3,072 MiB there; what is over it is what arrives between
+one look and the next and what a shed takes to give back. The pipelining
+flood loses a probe or two in its first seconds in every pass, with and
+without the budget's later rules (the suite counts an attack as survived
+with up to half its probes lost). A build that times its workers shows
+where the time goes: with four thousand tasks ready on each of the two
+workers, a task waits up to a quarter of a second for its turn, a walk of
+the connections takes 2 to 6 ms, and the probe that failed connected in
+under a millisecond and had no byte of an answer two seconds later. A new
+connection needs several turns before it is answered, behind the
+thousands dialled just before it. That is the flood's weight on two CPUs,
+and what shortens a turn there (a connection working through a deep
+pipeline giving way sooner) is the next thing to measure.
+
+Three things the measurements decided, each of which was first built the
+other way and failed:
+
+- **The trigger is the kernel's count, the choice of what to close the
+  server's own.** A count of its own buffers does not see the kernel's
+  share or another process's; the kernel's count does not come down when
+  a shed frees memory, because the allocator keeps pages (62 MiB held, 19
+  of 24 groups dropped, 11 MiB live, and the count stayed at 30 for the
+  two seconds it was watched). So after a shed the server closes more only
+  when more is held than the shed left, or when its connections' own
+  total, added up once a second, has grown.
+- **The look is between tasks, not a task.** A task with a timer was late
+  behind thousands of runnable ones (peaks of 3.3 to 3.9 GiB) and woke
+  every idle worker; a look between batches of 256 tasks was late by a
+  batch (3.7 GiB); a batch cut to four made the worker reap input faster
+  than it dealt with it (two attacks killed). Near the budget the look
+  comes after every four tasks of an ordinary batch.
+- **Connections are closed only when they are what fills the memory.** A
+  server whose own memory passes the budget, a model it has loaded, would
+  otherwise have every connection of 16 KiB or more reset for ever.
+
+What it costs a server that never reaches its budget, main against the
+budget on five loads, four runs each in both orders (the server's own
+instructions a request, and the rate):
+
+| Load | Instructions a request | Requests a second |
+|---|---|---|
+| baseline, 512 connections | 5,268 to 5,255 | 1.376M to 1.384M |
+| json-comp, 512 | 239.3k to 240.1k (+0.3%) | 252.8k to 250.7k |
+| HTTP/2 cleartext, 256 | 6,064 to 6,072 | 8.64M to 8.63M |
+| baseline over HTTP/3, 8 | 17,539 to 17,550 | 1.292M to 1.308M |
+| static over HTTP/2, 256 | 33,336 to 33,513 (+0.5%) | 1.111M to 1.117M |
+
+Nothing outside what two runs of one build differ by.
+
+The entry opts into the suite. Six more attacks need a `/parse` route the
+entry does not have yet (decompression, hash collisions, JSON nesting and
+big numbers, multipart).

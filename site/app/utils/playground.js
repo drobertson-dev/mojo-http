@@ -13,7 +13,7 @@ export const examples = {
     url: '/_demo/scores',
     sample: '{"scores":{"Ada":42,"Lin":17}}',
     description:
-      'Update a dictionary directly, then encode the model as JSON. This example uses the unreleased version on main.',
+      'Update two scores in a Dict[String, Int], then encode the model as a JSON object.',
     docs: ['Dictionaries', '/docs/api#dictionaries'],
   },
   ticks: {

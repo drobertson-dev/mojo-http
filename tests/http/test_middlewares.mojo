@@ -321,6 +321,11 @@ def test_trusted_host() raises:
     var www = raw(port, "/hello?x=1", "other.test")
     assert_equal(status_of(www), 307)
     assert_equal(field_of(www, "location"), "http://www.other.test/hello?x=1")
+    # An absolute-form target names the request's host, whatever the Host field
+    # beside it says, and the redirect is to its path and query alone.
+    assert_equal(status_of(raw(port, "http://example.com/hello", "evil.test")), 200)
+    assert_equal(status_of(raw(port, "http://evil.test/hello", "example.com")), 400)
+    assert_equal(field_of(raw(port, "http://other.test/hello?x=1", "t"), "location"), "http://www.other.test/hello?x=1")
     _ = client^  # (its server, till here)
 
 
@@ -345,6 +350,8 @@ def test_https_redirect() raises:
     assert_equal(field_of(r, "location"), "https://example.com/hello?x=1")
     assert_equal(field_of(raw(port, "/hello", "example.com:80"), "location"), "https://example.com/hello")
     assert_equal(field_of(raw(port, "/hello", "example.com:8000"), "location"), "https://example.com:8000/hello")
+    assert_equal(field_of(raw(port, "http://example.com/hello?x=1", "t"), "location"), "https://example.com/hello?x=1")
+    assert_equal(field_of(raw(port, "http://example.com", "t"), "location"), "https://example.com/")
     _ = client^  # (its server, till here)
 
 

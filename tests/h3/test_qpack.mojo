@@ -6,13 +6,16 @@ from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.h3.qpack import (
     STATIC_ENTRIES,
+    QPACK_DECODER_STREAM_ERROR,
     QPACK_DECOMPRESSION_FAILED,
+    QPACK_ENCODER_STREAM_ERROR,
     QPACK_OK,
     QPACK_TOO_LARGE,
     QpackTables,
     qpack_begin,
     qpack_decode,
     qpack_field,
+    qpack_instructions,
     qpack_status,
 )
 from mojo_http.http.buffer import ByteBuf
@@ -121,6 +124,26 @@ def test_a_value_sent_plain_reads_back_the_same() raises:
     qpack_begin(also)
     qpack_field(also, t, Int("content-length".unsafe_ptr()), 14, Int("7".unsafe_ptr()), 1, plain=True)
     assert_equal(text(same, 0, same.readable()), text(also, 0, also.readable()))
+
+
+def _instructions(text: StringSpan, encoder: Bool) -> Int:
+    var b = unhex(text)
+    var consumed = qpack_instructions(Int(b.unsafe_ptr()), len(b), encoder)
+    _ = b^
+    return consumed
+
+
+def test_instruction_boundaries() raises:
+    assert_equal(_instructions("20 20", True), 2)
+    assert_equal(_instructions("3f", True), -QPACK_ENCODER_STREAM_ERROR)
+    assert_equal(_instructions("20 00", True), -QPACK_ENCODER_STREAM_ERROR)  # duplicate
+    assert_equal(_instructions("41 61 01 62", True), -QPACK_ENCODER_STREAM_ERROR)  # insert
+    assert_equal(_instructions("40 7f 80", False), 1)  # partial cancellation
+    assert_equal(_instructions("7f 80 80 80 80 80 80 80 80 3f", False), 10)
+    assert_equal(_instructions("7f 80 80 80 80 80 80 80 80 40", False), -QPACK_DECODER_STREAM_ERROR)
+    assert_equal(_instructions("7f 80 80 80 80 80 80 80 80 80", False), -QPACK_DECODER_STREAM_ERROR)
+    assert_equal(_instructions("01", False), -QPACK_DECODER_STREAM_ERROR)
+    assert_equal(_instructions("80", False), -QPACK_DECODER_STREAM_ERROR)
 
 
 def test_refused() raises:

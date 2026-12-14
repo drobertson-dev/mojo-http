@@ -30,6 +30,9 @@ from mojo_http.http import (
     WithMiddleware,
 )
 from mojo_http.runtime import sleep_ms
+from std.atomic import Ordering
+from mojo_http.http.server import _StatsPtr, _conn, _ctx
+from mojo_http.platform.memory import MemoryGauge
 
 
 def hello(req: Request, res: Response):
@@ -74,6 +77,16 @@ __async def echo_body(req: Request, res: Response) -> Int:
     res.header("Content-Type", "application/octet-stream")
     res.write_bytes(req.body_bytes())
     return 0
+
+
+def shed(req: Request, res: Response):
+    """How many connections this worker has closed to keep within the memory budget
+    (the server's own count: the lane runs one worker)."""
+    var cx = _ctx(_conn(req._c())[].ctx)
+    if cx[].config.memory_budget < 0:
+        res.text("-1")  # no budget is kept (nothing to measure memory with here): the lane has nothing to check
+        return
+    res.text(String(_StatsPtr(unsafe_from_address=cx[].stats)[].shed.load[ordering=Ordering.RELAXED]()))
 
 
 def big(req: Request, res: Response):
@@ -210,6 +223,7 @@ def app() -> Router:
     r.get("/baseline2", sum_query)
     r.get("/cookie", cookie)
     r.get("/big", big)
+    r.get("/shed", shed)
     r.get("/t/body", trailed)
     r.get[trailed_stream]("/t/stream")
     r.get[stream_parts]("/parts")
@@ -258,6 +272,10 @@ def main() raises:
     config.h3 = True
     config.h3_retry = len(args) > 4 and String(args[4]) == "retry"
     config.date_header = not (len(args) > 4 and String(args[4]) == "nodate")
+    if len(args) > 4 and String(args[4]) == "budget":
+        # Room for 20 MiB more than is held now: h3_check.py's `budget` lane brings 57.
+        var gauge = MemoryGauge()
+        config.memory_budget = gauge.held() + 20 * 1024 * 1024 if gauge.limit > 0 else -1
     # /s/ from Static's cache, /u/ (no cache) read from the files.
     var routes = WithMiddleware(app())
     routes.add(Seen())

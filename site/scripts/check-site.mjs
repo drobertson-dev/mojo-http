@@ -44,6 +44,17 @@ for (const [route, page] of documents) {
   for (const href of page.links) checkLink(route, href)
 }
 for (const entry of search) checkLink('Search', entry.path)
+// The benchmark cards summarise the local runs in the protocol guide.
+const report = read('../../docs/PROTOCOLS.md').split('## HttpArena checks')[1].split('\n## ')[0]
+const suites = [...report.matchAll(/\| (\d+) \/ (\d+) \|/g)]
+const entry = JSON.parse(read('../../bench/httparena/meta.json'))
+assert.equal(suites.length, entry.spec.length, 'Check the list of conformance suites')
+const totals = [1, 2].map((i) => suites.reduce((sum, row) => sum + Number(row[i]), 0))
+const results = read('../.output/public/benchmarks/index.html').replace(/<[^>]+>/g, '')
+assert.ok(results.includes(totals.join(' / ')), 'Check conformance totals')
+const [, passed, run] = report.match(/(\d+) of (\d+) workloads run/)
+assert.ok(entry.resilience && results.includes(passed + ' / ' + run), 'Check resilience totals')
+
 // Only the first example is rendered until the browser reads the query string.
 const { cards, path: source } = JSON.parse(read('../app/generated/playground.json'))
 const tabs = documents.get('/playground').links
@@ -112,6 +123,12 @@ assert.equal(capacity(known, 5000, 30).demand, 40)
 assert.equal(capacity(known, 10000, 30).fits, false)
 assert.equal(capacity(known, 10000, 10).fits, true)
 
+for (const release of releases) {
+  if (!release.headline) continue
+  assert.ok(release.points.length, 'Missing changelog highlights for ' + release.version)
+  const notes = JSON.parse(read('../app/generated/release-' + release.version + '.json'))
+  assert.equal(release.points[0], notes.changes[0].title)
+}
 const listed = documents.get('/changelog').links
 for (const { path } of releases)
   assert.ok(listed.includes(path), 'Missing release link for ' + path)

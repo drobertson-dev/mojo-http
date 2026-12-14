@@ -5,8 +5,8 @@ Each worker serving HTTP/3 runs a `QuicServer` (mojo_http/quic) whose
 application is `h3_turn`: on each connection it opens our control stream
 (SETTINGS: a QPACK table capacity of 0, the field section size the server
 takes, the extended CONNECT), reads the client's control stream (SETTINGS
-first, then GOAWAY and the like) and its QPACK streams (dropped: a
-capacity of 0 leaves them nothing to say), and turns each request stream
+first, then GOAWAY and the like) and its QPACK streams (checked for
+a dynamic table capacity of 0), and turns each request stream
 into a request.
 
 A request stream's HEADERS are decoded (qpack.mojo) into a request context
@@ -45,7 +45,7 @@ tunnels, the QPACK dynamic table.
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.h2.server import build_request_head
+from mojo_http.h2.server import _valid_field, build_request_head
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
@@ -78,6 +78,7 @@ from mojo_http.http.server import (
     _res,
     _resolve_endpoint,
     _stream_result,
+    conn_buffers,
 )
 from mojo_http.http.shared import shared_bytes
 from mojo_http.platform.fs import pread
@@ -94,6 +95,7 @@ from mojo_http.runtime.io_wait import io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 
 from .frames import (
+    H3_CANCEL_PUSH,
     H3_CLOSED_CRITICAL_STREAM,
     H3_DATA,
     H3_EXCESSIVE_LOAD,
@@ -101,7 +103,9 @@ from .frames import (
     H3_FRAME_UNEXPECTED,
     H3_GOAWAY,
     H3_HEADERS,
+    H3_ID_ERROR,
     H3_INTERNAL_ERROR,
+    H3_MAX_PUSH_ID,
     H3_MESSAGE_ERROR,
     H3_MISSING_SETTINGS,
     H3_NO_ERROR,
@@ -123,7 +127,17 @@ from .frames import (
     put_settings,
     read_settings,
 )
-from .qpack import QPACK_DECOMPRESSION_FAILED, QPACK_OK, QPACK_TOO_LARGE, QpackTables, qpack_begin, qpack_decode, qpack_field, qpack_status
+from .qpack import (
+    QPACK_DECOMPRESSION_FAILED,
+    QPACK_OK,
+    QPACK_TOO_LARGE,
+    QpackTables,
+    qpack_begin,
+    qpack_decode,
+    qpack_field,
+    qpack_instructions,
+    qpack_status,
+)
 
 comptime _STREAM_HIGH = 256 * 1024
 """A handler's send waits while more of its stream than this is unsent."""
@@ -135,7 +149,7 @@ comptime _POOL_MAX = 256
 comptime _RESET_BURST = 256
 comptime _RESET_RATE = 128
 """A client's resets of requests we were still working on (RESET_STREAM, STOP_SENDING),
-and the resets it makes us send (a body that disagrees with its content-length): this
+and the resets it makes us send (a malformed request): this
 many at once, and this many a second, as over HTTP/2 (Rapid Reset); past that the
 connection closes with H3_EXCESSIVE_LOAD."""
 
@@ -144,9 +158,10 @@ comptime _KIND_UNKNOWN = 0
 """A unidirectional stream whose type hasn't arrived."""
 comptime _KIND_CONTROL = 1
 comptime _KIND_IGNORED = 2
-"""QPACK's streams (a capacity of 0 leaves them nothing to say) and types
-we don't know: read and dropped."""
+"""Stream types we don't know: read and dropped."""
 comptime _KIND_REQUEST = 3
+comptime _KIND_ENCODER = 4
+comptime _KIND_DECODER = 5
 
 comptime RELEASED = -1
 """A QUIC stream's `app` once HTTP/3 is done with it: never adopted again
@@ -170,10 +185,11 @@ struct H3Stream(Movable):
     """The frame being read (-1: between frames)."""
     var frame_left: Int
     var block: ByteBuf
-    """A HEADERS (or SETTINGS) frame's payload, collected."""
+    """A field section or a known control frame's payload, collected."""
     var ctx: Int
     """The request's context, or 0 (none yet, or the request is over)."""
     var headers_done: Bool
+    var trailers_done: Bool
     var fin: Bool
     """The client's side ended."""
     var task: Bool
@@ -201,6 +217,7 @@ struct H3Stream(Movable):
         self.frame_left = 0
         self.ctx = 0
         self.headers_done = False
+        self.trailers_done = False
         self.fin = False
         self.task = False
         self.producing = False
@@ -225,6 +242,7 @@ struct H3Stream(Movable):
         self.block.clear()
         self.ctx = 0
         self.headers_done = False
+        self.trailers_done = False
         self.fin = False
         self.task = False
         self.producing = False
@@ -247,8 +265,13 @@ struct H3Conn(Movable):
     var control: Int
     """Our control stream's ID (-1 until opened)."""
     var peer_control: Bool
+    var peer_encoder: Bool
+    var peer_decoder: Bool
     var peer_settings: H3Settings
     var have_settings: Bool
+    var max_push_id: Int
+    var peer_goaway: Int
+    """Push IDs from the client's MAX_PUSH_ID and GOAWAY, -1 until received."""
     var streams: List[Int]
     """Each client stream's H3Stream."""
     var fields: List[Int]
@@ -268,8 +291,12 @@ struct H3Conn(Movable):
         self.reset_at = 0
         self.control = -1
         self.peer_control = False
+        self.peer_encoder = False
+        self.peer_decoder = False
         self.peer_settings = H3Settings()
         self.have_settings = False
+        self.max_push_id = -1
+        self.peer_goaway = -1
         self.streams = List[Int]()
         self.fields = List[Int]()
         self.hbuf = ByteBuf(512)
@@ -627,7 +654,7 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
 
 
 def _simple(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
-    """An error response from the server itself (400, 413, 431, 500)."""
+    """An error response from the server itself (413, 431, 500, 501)."""
     var sc = _conn(hs[].ctx)
     sc[].status = code
     sc[].streaming = False
@@ -761,11 +788,9 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         _simple(h, q, hs, 431)
         return 0
     var expect = -1
-    if not build_request_head(sc, h[].fields, expect):
+    if not build_request_head(sc, h[].fields, expect, True):
         _resolve_none(hs)
-        hs[].answered_early = not hs[].fin
-        _simple(h, q, hs, 400)  # malformed (RFC 9114 4.1.2): answered, not reset
-        return 0
+        return _broken(h, q, hs)
     if sc[].ext_connect == EXT_OTHER:
         _resolve_none(hs)
         hs[].answered_early = not hs[].fin
@@ -774,8 +799,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     hs[].expect = expect
     if hs[].fin and expect > 0:
         _resolve_none(hs)
-        _simple(h, q, hs, 400)  # a content-length without the body
-        return 0
+        return _broken(h, q, hs)
     _resolve_endpoint(hs[].ctx)
     if sc[].endpoint.is_task():
         _start_task(h, q, hs)
@@ -798,26 +822,50 @@ def _resolve_none(hs: H3StreamPtr):
     _req_begin(hs[].ctx)
 
 
-comptime _BROKEN = -1
-"""`_on_body`: the request is over (reset by us); the rest of its stream is dropped."""
-
-
 def _broken(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
-    """A request whose body disagrees with its content-length (RFC 9114 4.1.2): our side
-    is reset with H3_MESSAGE_ERROR, and it is counted as a reset of the client's. A
-    client that makes the server reset its requests starts and stops as many handlers
-    as one that resets them itself, and is held to the same rate, as over HTTP/2 (else
-    the limit is passed by not sending RESET_STREAM). _BROKEN, or H3_EXCESSIVE_LOAD past
-    the allowance."""
+    """Malformed fields or a body that disagrees with content-length
+    (RFC 9114 4.1.2). Reset the response and charge the same allowance
+    as a client reset. Return a connection error only past that limit."""
     _abandon(h, q, hs, H3_MESSAGE_ERROR)
     if not _spend_reset(h):
         return H3_EXCESSIVE_LOAD
-    return _BROKEN
+    return 0
+
+
+@no_inline
+def _on_trailers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
+    """Check the final field section without changing any request or
+    body bytes a handler might still be reading (RFC 9114 4.1 and 4.2)."""
+    var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
+    var decoded = ByteBuf(0)
+    h[].fields.clear()
+    var code = qpack_decode(_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), decoded, h[].fields, cx[].config.max_head)
+    hs[].block.clear()
+    hs[].trailers_done = True
+    if code == QPACK_DECOMPRESSION_FAILED:
+        return code
+    if code == QPACK_TOO_LARGE:
+        return _broken(h, q, hs)  # the request's loss, as a head that large is (a 431 there)
+    var base = decoded.ptr()
+    for k in range(0, len(h[].fields), 4):
+        var no = h[].fields[k]
+        var nl = h[].fields[k + 1]
+        var vo = h[].fields[k + 2]
+        var vl = h[].fields[k + 3]
+        # A regular field name cannot contain a colon, so this also
+        # rejects pseudo-headers in trailers.
+        if (
+            not _valid_field(base, no, nl, vo, vl)
+            or _connection_specific(base + no, nl)
+            or (eq_ignore_case(base + no, nl, "te") and not eq_ignore_case(base + vo, vl, "trailers"))
+        ):
+            return _broken(h, q, hs)
+    _ = decoded^
+    return 0
 
 
 def _on_body(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, data: Int, n: Int) -> Int:
-    """DATA bytes for the request: 0, _BROKEN if they break it (reset), or a
-    connection error."""
+    """DATA bytes for the request: 0, or a connection error."""
     if hs[].answered_early or hs[].finished or hs[].ctx == 0:
         return 0  # dropped
     var sc = _conn(hs[].ctx)
@@ -842,8 +890,7 @@ def _on_fin(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         return 0
     var sc = _conn(hs[].ctx)
     if hs[].expect >= 0 and hs[].body != hs[].expect and not hs[].answered_early:
-        var code = _broken(h, q, hs)
-        return 0 if code == _BROKEN else code
+        return _broken(h, q, hs)
     if hs[].task:
         sc[].body_done = True
         _wake_waiter(hs, _ctx(sc[].ctx)[].executor)
@@ -858,6 +905,13 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
     error."""
     while True:
         var avail = q[].stream_readable(i)
+        if hs[].finished and q[].streams[i].reset_code >= 0:
+            # No more frames or handlers for a reset response. Return
+            # credit even when the request ends in a partial frame.
+            if avail > 0:
+                q[].stream_consume(i, avail)
+            hs[].fin = q[].stream_finished(i)
+            return 0
         if avail == 0:
             break
         var p = q[].stream_read_ptr(i)
@@ -866,13 +920,18 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             var n = 0
             var k = frame_header(p, avail, t, n)
             if k == 0:
+                ref s = q[].streams[i]
+                if not s.reset and s.recv.read_offset + avail == s.recv.final_size:
+                    return H3_FRAME_ERROR  # FIN partway through the frame header
                 break  # the header isn't all here yet
             q[].stream_consume(i, k)
-            if is_http2_frame(t) or t == H3_SETTINGS or t == H3_GOAWAY or t == H3_PUSH_PROMISE or t == 0x03 or t == 0x0D:
+            if is_http2_frame(t) or t == H3_SETTINGS or t == H3_GOAWAY or t == H3_PUSH_PROMISE or t == H3_CANCEL_PUSH or t == H3_MAX_PUSH_ID:
                 return H3_FRAME_UNEXPECTED
-            if t == H3_DATA and not hs[].headers_done:
+            if t == H3_DATA and (not hs[].headers_done or hs[].trailers_done):
                 return H3_FRAME_UNEXPECTED
-            if t == H3_HEADERS and not hs[].headers_done:
+            if t == H3_HEADERS:
+                if hs[].trailers_done or (hs[].headers_done and hs[].ctx != 0 and _conn(hs[].ctx)[].ws != 0):
+                    return H3_FRAME_UNEXPECTED  # (an accepted CONNECT's stream carries DATA alone: RFC 9114 4.4)
                 var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
                 if n > cx[].config.max_head:
                     return H3_EXCESSIVE_LOAD  # too large to read and answer 431
@@ -883,7 +942,9 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             if n > 0:
                 continue
         var take = min(avail, hs[].frame_left)
-        if hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
+        if take > 0 and hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
+            # (A DATA frame of no bytes needs no room: left waiting for
+            # some, it read as a frame the stream's end cut off.)
             var sc = _conn(hs[].ctx)
             var room = _BODY_HIGH - (sc[].inbuf.end - sc[].head.head_len)
             if room <= 0:
@@ -891,20 +952,19 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             if sc[].ws != 0 and q[].stream_unsent(i) >= _STREAM_HIGH:
                 break  # a WebSocket's output waits: its pongs can't pile up
             take = min(take, room)  # within the room reserved: the head's views stay put
-        if hs[].frame_type == H3_HEADERS and not hs[].headers_done:
+        if hs[].frame_type == H3_HEADERS:
             hs[].block.append(p, take)
         elif hs[].frame_type == H3_DATA:
             var code = _on_body(h, q, hs, p, take)
             if code != 0:
-                q[].stream_consume(i, take)
-                return 0 if code == _BROKEN else code
+                return code
         q[].stream_consume(i, take)
         hs[].frame_left -= take
         if hs[].frame_left == 0:
             var t = hs[].frame_type
             hs[].frame_type = -1
-            if t == H3_HEADERS and hs[].block.cap > 0 and not hs[].headers_done:
-                var code = _on_headers(h, q, hs)
+            if t == H3_HEADERS:
+                var code = _on_trailers(h, q, hs) if hs[].headers_done else _on_headers(h, q, hs)
                 if code != 0:
                     return code
     if q[].streams[i].reset and not hs[].fin:
@@ -922,6 +982,30 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             _abandon(h, q, hs, H3_REQUEST_INCOMPLETE)
             return 0
         return _on_fin(h, q, hs)
+    return 0
+
+
+def _has_push_id(t: Int) -> Bool:
+    return t == H3_CANCEL_PUSH or t == H3_MAX_PUSH_ID or t == H3_GOAWAY
+
+
+def _push_id(h: H3Ptr, t: Int, block: ByteBuf) -> Int:
+    """The client sends a single push ID in each of these frames (RFC
+    9114 7.2.3, 7.2.6 and 7.2.7). This server never promises a push."""
+    var id = 0
+    var n = block.readable()
+    if n == 0 or get_varint(block.read_ptr(), n, id) != n:
+        return H3_FRAME_ERROR
+    if t == H3_CANCEL_PUSH:
+        return H3_ID_ERROR  # no promised push to cancel
+    if t == H3_MAX_PUSH_ID:
+        if id < h[].max_push_id:
+            return H3_ID_ERROR
+        h[].max_push_id = id
+    else:
+        if h[].peer_goaway >= 0 and id > h[].peer_goaway:
+            return H3_ID_ERROR
+        h[].peer_goaway = id
     return 0
 
 
@@ -944,27 +1028,40 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                 return H3_FRAME_UNEXPECTED
             if t == H3_DATA or t == H3_HEADERS or t == H3_PUSH_PROMISE or is_http2_frame(t):
                 return H3_FRAME_UNEXPECTED
-            if n > 16384:
+            if (t == H3_SETTINGS or _has_push_id(t)) and n > 16384:
+                # A frame this server would hold, declared longer than it
+                # will: refused before a byte of it is kept (a GOAWAY of a
+                # gigabyte is no frame with a wrong length, it is a load).
+                return H3_EXCESSIVE_LOAD
+            if _has_push_id(t) and n != 1 and n != 2 and n != 4 and n != 8:
                 return H3_FRAME_ERROR
             hs[].frame_type = t
             hs[].frame_left = n
             hs[].block.clear()
-            hs[].block.reserve(n)
             if n > 0:
                 continue
         var take = min(avail, hs[].frame_left)
-        hs[].block.append(p, take)
+        # Unknown frames can declare any length. Skip the bytes in
+        # place as they arrive, returning flow control credit (9).
+        var kind = hs[].frame_type
+        var has_id = _has_push_id(kind)
+        if kind == H3_SETTINGS or has_id:
+            hs[].block.append(p, take)
         q[].stream_consume(i, take)
         hs[].frame_left -= take
         if hs[].frame_left == 0:
-            if hs[].frame_type == H3_SETTINGS:
+            if kind == H3_SETTINGS:
                 var code = read_settings(hs[].block.read_ptr(), hs[].block.readable(), h[].peer_settings)
                 if code != 0:
                     return code
                 h[].have_settings = True
+            elif has_id:
+                var code = _push_id(h, kind, hs[].block)
+                if code != 0:
+                    return code
             hs[].frame_type = -1
             hs[].block.clear()
-    if q[].stream_finished(i):
+    if q[].streams[i].recv.final_size >= 0:
         return H3_CLOSED_CRITICAL_STREAM
     return 0
 
@@ -972,27 +1069,52 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
 def _read_uni(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
     if hs[].kind == _KIND_UNKNOWN:
         var avail = q[].stream_readable(i)
-        if avail == 0:
-            return 0
         var t = 0
         var k = get_varint(q[].stream_read_ptr(i), avail, t)
         if k == 0:
-            return 0
-        q[].stream_consume(i, k)
-        if t == STREAM_CONTROL:
+            # A stream can end before its type arrives (RFC 9114 6.2).
+            # With a gap in the data the type might still arrive later.
+            ref s = q[].streams[i]
+            if not s.reset and s.recv.read_offset + avail != s.recv.final_size:
+                return 0
+            hs[].kind = _KIND_IGNORED
+        elif t == STREAM_CONTROL:
             if h[].peer_control:
                 return H3_STREAM_CREATION_ERROR  # a second one
             h[].peer_control = True
             hs[].kind = _KIND_CONTROL
+        elif t == STREAM_QPACK_ENCODER:
+            if h[].peer_encoder:
+                return H3_STREAM_CREATION_ERROR
+            h[].peer_encoder = True
+            hs[].kind = _KIND_ENCODER
+        elif t == STREAM_QPACK_DECODER:
+            if h[].peer_decoder:
+                return H3_STREAM_CREATION_ERROR
+            h[].peer_decoder = True
+            hs[].kind = _KIND_DECODER
         elif t == STREAM_PUSH:
             return H3_STREAM_CREATION_ERROR  # only servers push
         else:
             hs[].kind = _KIND_IGNORED
+        if k > 0:
+            q[].stream_consume(i, k)
     if hs[].kind == _KIND_CONTROL:
         return _read_control(h, q, i, hs)
     var n = q[].stream_readable(i)
+    if hs[].kind == _KIND_ENCODER or hs[].kind == _KIND_DECODER:
+        if q[].streams[i].recv.final_size >= 0:
+            return H3_CLOSED_CRITICAL_STREAM
+        n = qpack_instructions(q[].stream_read_ptr(i), n, hs[].kind == _KIND_ENCODER)
+        if n < 0:
+            return -n
     if n > 0:
-        q[].stream_consume(i, n)  # QPACK's streams, or unknown: dropped
+        q[].stream_consume(i, n)
+    if q[].stream_finished(i):
+        # An ignored stream can be retired as soon as its last byte
+        # is discarded. Return its HTTP/3 state to the worker below.
+        hs[].fin = True
+        hs[].finished = True
     return 0
 
 
@@ -1113,6 +1235,9 @@ def h3_turn(env_addr: Int, conn: Int):
     # The client's streams, as far as they go.
     for i in range(len(q[].streams)):
         var id = q[].streams[i].id
+        if id == h[].control and q[].streams[i].stopped:
+            q[].close(H3_CLOSED_CRITICAL_STREAM, 0, True)
+            return
         if (id & 1) != 0 or q[].streams[i].app == RELEASED:
             continue  # ours, or done with
         if q[].streams[i].app == 0 and (id & 2) == 0 and h[].goaway_id >= 0 and id >= h[].goaway_id:
@@ -1170,7 +1295,7 @@ def h3_turn(env_addr: Int, conn: Int):
                         _wake_waiter(hs, executor)
                 elif i < 0 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
                     _wake_waiter(hs, executor)  # a handler waiting in Request.read
-        if hs[].kind == _KIND_REQUEST and hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
+        if hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
             var i = _qstream(q, hs[].id)
             if i >= 0:
                 q[].streams[i].app = RELEASED
@@ -1203,6 +1328,70 @@ def _goaway(h: H3Ptr, q: QuicPtr):
     put_goaway(b, h[].goaway_id)
     q[].stream_write(c, b.read_ptr(), b.readable())
     _ = b^
+
+
+def h3_active(env_addr: Int) -> Bool:
+    """Whether this worker has an HTTP/3 connection: they are QUIC's, and not among the
+    connections the worker itself counts."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    if env[].server == 0:
+        return False
+    return len(Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)[].conns) > 0
+
+
+def h3_shed(env_addr: Int, need: Int, floor: Int, mut worth: Int, mut left: Int) -> Int:
+    """Close this worker's HTTP/3 connections that hold the most, heaviest first,
+    until those closed held `need` bytes between them or none is left at `floor` or
+    above: the memory budget's shed (`_memory_watch` in http/lifecycle.mojo), for the
+    connections that are QUIC's and not in the worker's list. A connection's weight is
+    what its streams hold in QUIC (responses not yet acknowledged, input not yet read)
+    and what its requests hold here (a field block being collected, a body being
+    received, a response not yet handed over). Each is closed with H3_EXCESSIVE_LOAD
+    and freed at once. How many went; `worth` gains the number at or above the floor,
+    and `left` what those not closed hold between them (with a `need` of 0, what all
+    of them hold, and no list is made: the watcher's own sum)."""
+    var env = EnvPtr(unsafe_from_address=env_addr)
+    if env[].server == 0:
+        return 0
+    # What requests of connections already gone still hold is let go of once their
+    # handlers have returned: here too, since after a shed there may be no HTTP/3
+    # connection left to take a turn and do it.
+    _collect_orphans(env)
+    var server = Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=env[].server)
+    var heavy = List[Int]()
+    var total = 0
+    for i in range(len(server[].conns)):
+        var q = QuicPtr(unsafe_from_address=server[].conns[i])
+        var held = q[].held()
+        if q[].app_state != 0:
+            var h = H3Ptr(unsafe_from_address=q[].app_state)
+            for k in range(len(h[].streams)):
+                var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
+                held += hs[].block.readable()
+                if hs[].ctx != 0:
+                    held += conn_buffers(_conn(hs[].ctx))
+        if held >= floor:
+            worth += 1
+            total += held
+            if need > 0:
+                heavy.append((held << 24) | i)
+    var going = List[Int]()
+    var freed = 0
+    if need > 0:
+        sort(heavy)
+        var k = len(heavy) - 1
+        while k >= 0 and freed < need:
+            going.append(heavy[k] & 0xFFFFFF)
+            freed += heavy[k] >> 24
+            k -= 1
+    left += total - freed
+    # From the highest index down: closing one moves those after it.
+    sort(going)
+    var j = len(going) - 1
+    while j >= 0:
+        server[].shed(going[j], H3_EXCESSIVE_LOAD)
+        j -= 1
+    return len(going)
 
 
 def h3_drain(env: Int):

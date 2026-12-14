@@ -70,7 +70,10 @@ const highlights = {
 // The repository starts tagging releases at v0.0.4.
 const firstTag = releases.findIndex((r) => r.version === '0.0.4')
 export const versions = releases.map((r, i) => {
-  const description = highlights[r.version] || { title: 'Release ' + r.version, points: [] }
+  const description = highlights[r.version] || {
+    title: r.headline || 'Release ' + r.version,
+    points: r.points,
+  }
   const label = r.date ? 'v' + r.version : 'Unreleased'
   const dateLabel =
     r.date &&

@@ -232,6 +232,27 @@ const illustrations = {
   deploying: { settings: 'proxy' },
   building: { building: 'build' },
 }
+// Expose common API and setting names even when a heading uses plain language.
+const topics = {
+  api: {
+    dictionaries: 'Dictionaries · Dict and Map',
+    'json-without-a-fixed-schema': 'JsonDocument · JSON without a fixed schema',
+  },
+  'app-contract': {
+    '4-requests': 'Request.host() · Effective host and port',
+    'routing-in-mojo-http': 'Router · OPTIONS, 404, 405 and 501',
+  },
+  deploying: {
+    'http2-only-listeners': 'h1 and h2 · HTTP/2-only listeners',
+    memory: 'memory_budget · Memory limits and ServerStats.shed',
+  },
+  protocols: {
+    'protocol-conformance': 'HttpArena · Protocol conformance results',
+    resilience: 'HttpArena · Resilience results',
+  },
+  'static-sites': { 'cloudflare-pages': 'Publish the docs on Cloudflare Pages' },
+}
+
 function render(g, search) {
   if (g.group === 'Source') {
     const ext = posix.extname(g.file).slice(1)
@@ -265,12 +286,8 @@ function render(g, search) {
         contents.push({ label, id })
         search.push({ title: label, group: g.title, path: g.path + '#' + id })
       }
-      if (g.slug === 'api' && id === 'dictionaries')
-        search.push({
-          title: 'Dictionaries · Dict and Map',
-          group: g.title,
-          path: g.path + '#' + id,
-        })
+      const topic = topics[g.slug]?.[id]
+      if (topic) search.push({ title: topic, group: g.title, path: g.path + '#' + id })
       const figure = figures[id]
       if (figure) {
         const boundary = blocks.length ? i + 3 : i
@@ -361,9 +378,13 @@ function releaseNotes(search) {
       {},
     )
     for (const token of tokens) if (token.children) linkTokens(token.children, 'CHANGELOG.md')
-    save('release-' + version, releaseSections(tokens, version))
+    // A headline in the changelog follows these changes when a release is tagged.
+    const headline = tokens[0]?.tag === 'h3' ? tokenText(tokens[1].children) : null
+    const notes = releaseSections(headline ? tokens.slice(3) : tokens, version)
+    const points = notes.changes.slice(0, 3).map((change) => change.title)
+    save('release-' + version, notes)
     search.push({ title: date ? 'v' + version : 'Unreleased', group: 'Changelog', path })
-    return { version, date, path }
+    return { version, date, path, headline, points }
   })
 }
 

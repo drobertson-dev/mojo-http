@@ -83,7 +83,9 @@ environment. Run `mojo-http --help` to see all options for the installed version
 - **`--timeout-graceful-shutdown SECONDS`** Give active requests 10 seconds
   by default to finish before cancelling them.
 - **`--config FILE`** Load [server settings](DEPLOYING.md#settings).
-  In the 0.0.7 launcher, `--no-http2` can disable HTTP/2 and
+  Use the file for [`memory_budget`](DEPLOYING.md#memory) and
+  [HTTP/2-only listeners](DEPLOYING.md#http2-only-listeners).
+  The launcher’s `--no-http2` can disable HTTP/2 and
   `--ws-per-message-deflate` can enable compression. For the reverse
   changes, set `h2 = true` or `ws_deflate = false` in the file.
 

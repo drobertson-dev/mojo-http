@@ -27,6 +27,7 @@ const changes = computed(() => {
     <h1 :class="{ pending: !release.date }">{{ release.title }}</h1>
     <ReleaseLinks :entry="release" full />
     <div @click="contentClick">
+      <p v-if="!release.date && release.headline" class="lead">{{ release.headline }}</p>
       <div class="prose" v-html="notes.intro" />
       <template v-if="notes.changes.length">
         <div class="tools" v-if="notes.changes.length > 1">

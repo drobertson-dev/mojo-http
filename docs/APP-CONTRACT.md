@@ -131,6 +131,12 @@ path parameters with `req.add_param(name, value)`; handlers read them with
   the asterisk form. Authority-form CONNECT has no URI path or query and does
   not imply tunnel support. HTTP/2 `:path` allows origin-form and `OPTIONS *`,
   not an absolute URI. Percent escapes remain unchanged in native views.
+- **Effective host (Mojo HTTP extension).** `Request.host()` returns the host with
+  its port if supplied. An absolute URI takes precedence over `Host`.
+  For other requests the value comes from `Host` or the HTTP/2 or
+  HTTP/3 `:authority` field. For `http://api.example.test:8080/items?limit=2`,
+  `host()` returns `api.example.test:8080`, `path()` returns `/items`
+  and `query()` returns `limit=2`.
 - **Head views stay valid until the request is over**, across body reads
   included.
 - **The body is bytes.** `body_bytes()` and `chunk_bytes()` are the
@@ -166,6 +172,21 @@ path parameters with `req.add_param(name, value)`; handlers read them with
     parsed as another request.
   - On HTTP/2 the stream is reset with RST_STREAM(NO_ERROR) once the
     response is complete.
+
+### Routing in Mojo HTTP
+
+The default `Router` handles `OPTIONS *` at the server level. It returns
+204 with `Allow`. Other requests use the path and method together.
+
+| Request | Default response |
+|---|---|
+| Path has no route | 404 |
+| Known method unavailable on this path | 405 with the path’s `Allow` list |
+| Nonstandard method registered nowhere, on a known path | 501 |
+
+A custom `method_not_allowed` handler can read `req.param("*allow")`
+and test `req.param("*unknown") == "1"` to distinguish the 501 case.
+A GET route also accepts HEAD.
 
 ### Client certificates
 

@@ -141,8 +141,8 @@ Use `Dict[String, T]` for a JSON object, just as you would use
 `dict[str, T]` in FastAPI. The keys must be strings. The value type
 determines how Mojo HTTP validates each entry.
 
-**Available on `main`.** This support is newer than v0.0.7. On v0.0.7
-use `Map[T]` from `mojo_http.api` for JSON fields.
+**Using v0.0.7?** Import `Map` from `mojo_http.api` and use `Map[T]` for
+JSON fields on that version. Native `Dict` encoding requires a newer build.
 
 ```mojo
 from std.collections import Dict
@@ -180,6 +180,33 @@ optional field or an element of a list. For example, use
   `"additionalProperties": {"type": "integer"}`.
 
 Existing `Map[T]` fields continue to work and have the same JSON schema.
+
+### JSON without a fixed schema
+
+Use `JsonDocument` when the structure varies between requests. For
+example, a handler can reverse an array while keeping the surrounding
+object and its other fields intact.
+
+```mojo
+from mojo_http.api import JsonDocument, to_json
+
+
+def main() raises:
+    var doc = JsonDocument('{"items":[1,2,3],"page":1}')
+    doc.reverse_array(0)
+    print(to_json(doc))
+```
+
+```json
+{"items":[3,2,1],"page":1}
+```
+
+`array_count()` counts all arrays. Their indexes start at zero in the
+order their closing brackets appear, so nested arrays come before their
+parents. `rotate_array(i, by)` shifts the elements right by `by` places.
+The parser preserves object member order and repeated names. It raises
+an error for invalid JSON or more than 64 levels of nesting. Set
+`max_depth` to a smaller value to lower that limit.
 
 ### Dates, times and UUIDs
 

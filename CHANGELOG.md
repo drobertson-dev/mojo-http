@@ -2,93 +2,117 @@
 
 ## Unreleased
 
-- **HTTP/3: a client gets the streams it asks for, and pays less for each
-  response.** A client may have 256 request streams open on a connection
-  where it had 100. A stream counts until its response is acknowledged,
-  not until it is sent, and a client acknowledges every other packet: with
-  100, a client that wanted 64 requests in flight (HttpArena's load) had
-  81% of them and waited on MAX_STREAMS for the rest. A response's `date`
-  goes as it is and not Huffman-coded: the code saved seven bytes of it,
-  and undoing it for every response was the largest single item in the
-  load generator's profile. And the server no longer codes the same fields
-  again for every response: the date's field is coded once a second, and a
-  handler's fields that are byte for byte the last response's take that
-  response's coding. On the development machine, HttpArena's baseline over
-  HTTP/3: 6% more requests a second with 64 connections on eight client
-  threads (the client is the limit there), 13% more with one connection a
-  client thread (the official run's layout, where a batch's turnaround is),
-  and 7% fewer cycles a request in the server. Static files over HTTP/3
-  are as they were. `bench/README.md` has the measurements and what the
-  rest of the distance is.
+### Memory budgets, native dictionaries and HTTP/2-only listeners
 
-- **WebSockets: a short message is decoded in one step, and a connection
-  holds less.** A whole masked text or binary frame of up to 125 bytes
-  that has already arrived is checked and unmasked in one pass, where it
-  went through the general decoder's states. Messages that arrive
-  together are no longer moved down the buffer after each one, only
-  before the next read. The handshake's fields are found in one scan. The
-  101 response's buffer becomes the connection's send buffer (it starts at
-  256 bytes), and an upgrade takes its input buffer from the worker's pool
-  at the size it will give back. On the development machine, HttpArena's
-  pipelined echo: 2%, 3% and 5% more frames a second at 512, 4,096 and
-  16,384 connections; plain echo at the same rate with 25% less memory at
-  4,096 connections (167 to 125 MiB); connections of ten messages each at
-  the same rate with 41% and 30% less (108 to 64 MiB at 512, 202 to 140 at
-  4,096).
-- **HTTP/2: a connection remembers the coded headers of responses that
-  alternate.** It kept one coded header block, the last response's, and
-  used it again when the next response's fields were the same. Responses
-  that differ only in length missed every time. Eight more are kept, each
-  used only when the table, the date's second, the length and every field
-  byte are the ones it was coded from. HttpArena's JSON over cleartext
-  HTTP/2: 7% more requests a second at 1,024 connections, 5% at 4,096.
-- **TLS: the last record of a read is read where it was decrypted.** The
-  record's content was copied to a second buffer before the reader took
-  it. A record that ends what has arrived is now lent to the reader as it
-  lies, and the second buffer is taken only when records arrive together.
-  HttpArena's JSON over TLS holds 5% less memory at the same rate; echo
-  over TLS at a fixed rate costs about 2% less CPU a request.
-- **`JsonDocument`: a document whose shape the program doesn't know.**
-  `mojo_http.api.JsonDocument(text)` reads any JSON value into a tree it
-  owns: objects keep their members' order (and repeated names), integers
-  stay 64-bit integers, other numbers are doubles, to 64 levels of nesting
-  (`max_depth` lowers that). `reverse_array(i)` and `rotate_array(i, by)`
-  reorder its arrays, numbered as their closing brackets were read
-  (`array_count()`), and `send_json` and `to_json` write it. A document it
-  refuses raises, and leaves nothing behind.
-- **A model's field can be a `Dict[String, T]`.** `to_json`, `from_json`
-  and the OpenAPI schema took a JSON object of string keys only as a
-  `Map[T]`; a `Dict` was written out as its own internals, and refused
-  when read. It is now read, written and described exactly as a `Map[T]`
-  is: the same text, the same errors in the same places, the same schema.
-- **`MOJO_HTTP_DELAY_ACK=1`**, on Linux, for servers whose connections are
-  short: an accepted plain-TCP connection lets its first response carry
-  the acknowledgement of the request, one packet fewer a connection. A
-  request or WebSocket message that arrives in pieces asks for the
-  acknowledgement at once, so a client that waits for it before sending
-  the rest is not held up. Off unless set
-  ([deploying](docs/DEPLOYING.md)). A build that links AWS-LC can also
-  take its SHA-1 for the WebSocket handshake
-  (`-D MOJO_HTTP_AWSLC_SHA1=1`); the library's own stays the default.
-- **The HttpArena entries follow its profiles of this month.** A
-  `POST /json` route for the new JSON round trip (any document read into
-  a `JsonDocument`, its arrays reordered, written back), the new
-  uneven-connections profile on the existing handler, the retired
-  profiles' names gone, and a `/spec` route for its protocol-compliance
-  suites, of which the entry takes HTTP/1.1's and HTTP/2's (169 of 170
-  and 145 of 146 here). The production stack gives nginx more of its
-  CPUs, no longer closes busy connections at ten thousand requests,
-  retires idle upstream connections before the server's own timeout does,
-  and pipelines its Redis commands on one connection a worker: 73% and
-  81% more requests a second here on the same CPUs. The entry with Caddy
-  at the edge is removed; nginx's runs the same profiles at three to four
-  times its rate. `bench/README.md` has every profile measured against
-  the last release's entry.
-- **The toolchain: `async` and `await` compile without a warning.** Mojo
-  1.2 reads them as `__async` and `__await` and warned on every use of the
-  plain spellings. They are what the documentation writes, and the
-  compiler this project ships no longer warns for them (patch 0078,
-  [toolchain](toolchain/README.md)). No program compiles differently.
+- **Workers can recover memory by closing the heaviest connections.**
+  The new [`memory_budget` setting](docs/DEPLOYING.md#memory) defaults
+  to 3 GiB in a 4 GiB container. The threshold adjusts to smaller
+  containers. Without a finite cgroup limit, the default is half the
+  machine’s memory for this process. Set a positive byte count to override
+  the threshold or `-1` to disable it. Large uploads can be interrupted.
+  Monitor `HttpServer.stats().shed` to count closed connections.
+- **JSON models now accept `Dict[String, T]` directly.** Use a
+  [standard dictionary](docs/API.md#dictionaries) for JSON objects.
+  `to_json`, `from_json` and OpenAPI treat it the same way as `Map[T]`,
+  including validation errors and the schema for each value.
+- **A TCP listener can now serve HTTP/2 exclusively.** Set
+  [`h1 = false`](docs/DEPLOYING.md#http2-only-listeners) and keep
+  `h2 = true` for a gRPC service or an HTTP/2 backend. Cleartext clients
+  must use prior knowledge. Over TLS the listener advertises only `h2`.
+  Both HTTP/1.1 and HTTP/2 remain enabled by default.
+- **Handlers can read the effective host with `Request.host()`.**
+  An absolute URI supplies the host and optional port. Otherwise the
+  value comes from `Host` or `:authority`. See the
+  [request example](docs/APP-CONTRACT.md#4-requests).
+- **The direct entry now runs all four HttpArena conformance suites
+  and opts into resilience testing.** Development builds passed 645 of
+  645 scored protocol cases and stayed responsive through all 37
+  resilience workloads run. Six other workloads require `/parse` and
+  remain untested. See the [local results](docs/PROTOCOLS.md#httparena-checks)
+  for the test configuration and scoring notes.
+- **HTTP/3 now allows 256 concurrent request streams per connection.**
+  The previous limit of 100 included responses waiting for acknowledgement.
+  Clients targeting 64 requests in flight could spend time waiting for
+  stream credit. The server also encodes the date once per second, skips
+  Huffman coding for that field and reuses identical response fields.
+  Local HttpArena baseline throughput rose by 6% with 64 connections on
+  eight client threads and 13% with one connection per thread. Server
+  cycles per request fell by 7%. Static file throughput was unchanged.
+- **Short WebSocket messages use less memory.** The server checks and
+  unmasks complete frames of up to 125 bytes in one pass. It also reuses
+  the handshake buffer and moves queued messages only before the next
+  read. In local pipelined echo tests, throughput rose by 2%, 3% and 5%
+  at 512, 4,096 and 16,384 connections respectively. At the same plain
+  echo rate, memory fell from 167 to 125 MiB at 4,096 connections.
+  For sessions of ten messages, memory fell from 108 to 64 MiB at
+  512 connections and from 202 to 140 MiB at 4,096.
+- **WebSocket protocol errors now close TCP promptly.** The server sends
+  a close frame and ends its side of the connection without waiting up to
+  two seconds for a reply. All 117 affected Autobahn cases now pass.
+- **HTTP/3 and QUIC use the error codes required by their protocols.**
+  The local h3spec result rose from 54 to 85 of 85 cases.
+  - Malformed requests now reset the stream with `H3_MESSAGE_ERROR`
+    instead of returning HTTP 400. The connection stays open. These
+    resets count towards the limit on abandoned requests.
+  - The server validates trailers as a single field section after the body.
+  - Control and QPACK streams enforce their ordering, lifetime and table
+    capacity rules. The server skips unknown control frames incrementally.
+  - QUIC checks reserved bits after authentication and reports
+    `STREAM_STATE_ERROR` for a frame sent in the wrong direction.
+- **HTTP/3 sends GOAWAY during graceful shutdown.** The server keeps
+  its control stream open after the peer acknowledges SETTINGS. Clients
+  can use GOAWAY to identify requests they can retry elsewhere.
+- **QUIC restores flow-control credit when a client resets a stream.**
+  Unread bytes on abandoned uploads no longer reduce the connection’s
+  16 MiB receive window permanently.
+- **HTTP/3 accepts a final empty DATA frame.** The server previously
+  returned `H3_FRAME_ERROR` if the handler still had 256 KiB to read.
+- **HTTP/1.1 parsing and routing follow eight more Http11Probe recommendations.**
+  - The server rejects malformed chunk extensions with 400.
+  - It skips one empty line before the request line. A trailing empty
+    line no longer starts a new request or causes a 408 on an idle connection.
+  - `Router` now returns 204 and a server-wide `Allow` header for
+    `OPTIONS *`, which previously returned 404.
+  - On a known path, `Router` now returns 501 for a nonstandard method
+    that no route registers. It still returns 405 with `Allow` when it
+    recognises the method but the path does not support it.
+  - For an absolute URI, `header("host")` now returns the URI’s authority.
+    `TrustedHost`, `HttpsRedirect` and the proxy use the same host.
+    Redirects preserve the path and query.
+  - An empty element in a `Transfer-Encoding` list now returns 400
+    instead of 501.
+- **HTTP/1.1 distinguishes malformed chunk sizes from large bodies.**
+  A chunk size with 16 or more hex digits now returns 400. A valid size
+  that exceeds the body limit still returns 413.
+- **HTTP/2 reuses encoded headers for alternating responses.** Each
+  connection keeps eight more header blocks and checks the dynamic table,
+  date, length and field bytes before reuse. Local JSON throughput over
+  cleartext HTTP/2 improved by 7% at 1,024 connections and 5% at 4,096.
+- **TLS avoids copying the final record in a read.** A single record
+  can now use the buffer where the server decrypted it. At the same
+  request rate, local JSON tests used 5% less memory and echo tests used
+  about 2% less CPU per request.
+- **`JsonDocument` reads JSON without a fixed schema.** It preserves
+  object member order, repeated names and 64-bit integers. The default
+  nesting limit is 64. Use `reverse_array` or `rotate_array` to reorder
+  an array, then `send_json` or `to_json` to write the result.
+- **Linux can defer the first TCP acknowledgement.** Set
+  [`MOJO_HTTP_DELAY_ACK=1`](docs/DEPLOYING.md#requirements) to let the
+  first plaintext response acknowledge the request. The server requests
+  an immediate acknowledgement when it needs more input. The option is
+  off by default. Builds linked with AWS-LC can also opt into its SHA-1
+  implementation for the WebSocket handshake with `-D MOJO_HTTP_AWSLC_SHA1=1`.
+- **HttpArena adds JSON round trips and uneven connections.** The
+  `POST /json` handler reads a [`JsonDocument`](docs/API.md#json-without-a-fixed-schema),
+  reorders its arrays and returns it. The existing handler covers the
+  uneven-connections profile. The nginx stack allocates more CPUs to the
+  proxy, reuses busy connections and pipelines Redis commands on one
+  connection per worker. Local production-stack throughput rose by 73%
+  at 256 connections and 81% at 1,024 with the same total CPU allocation.
+  The direct and nginx entries remain. The Caddy entry has been removed.
+- **The bundled compiler accepts `async` and `await` without a warning.**
+  [Patch 0078](toolchain/README.md) removes the experimental warning for
+  these spellings. Generated code is unchanged.
 
 ## 0.0.7 (2026-12-08)
 

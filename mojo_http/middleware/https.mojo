@@ -12,6 +12,14 @@ to the same URL over https, as Starlette's HTTPSRedirectMiddleware does.
 from mojo_http.http import Middleware, ProxyHeaders, Request, Response, SCHEME_HTTP, SCHEME_HTTPS
 
 
+def _path_and_query(req: Request) -> String:
+    """The target as origin-form has it: an absolute-form target without
+    its scheme and authority, which the redirect names itself."""
+    var query = req.query()
+    if query.byte_length() == 0:
+        return String(req.path())  # ("/" where the target stops at its authority)
+    return String(req.path(), "?", query)
+
 struct HttpsRedirect(Copyable, Middleware):
     """See the module docs."""
 
@@ -30,11 +38,11 @@ struct HttpsRedirect(Copyable, Middleware):
                 secure = False
         if secure:
             return True
-        var host = req.header("host")
+        var host = req.host()
         var colon = host.rfind(":")
         var name = host
         if colon >= 0 and (host[byte = colon + 1 :] == "80" or host[byte = colon + 1 :] == "443"):
             name = host[byte=0:colon]
         res.status(307)
-        res.header("Location", String("https://", name, req.target()))
+        res.header("Location", String("https://", name, _path_and_query(req)))
         return False

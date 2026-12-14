@@ -1,9 +1,43 @@
 # Protocols
 
-What mojo-http implements, its limits and defaults, and what it leaves out
-on purpose. None of this is a claim of production readiness
-([security](../SECURITY.md)). The checks behind each protocol are listed
-with it.
+This reference covers the protocols Mojo HTTP supports, their defaults,
+limits and known omissions. Review the [deployment settings](DEPLOYING.md#settings)
+and [security guidance](../SECURITY.md) before running a public service.
+
+## HttpArena checks
+
+The project ran HttpArena’s suites locally on development builds.
+The published throughput charts for v0.0.5 cover an earlier build.
+
+### Protocol conformance
+
+All **645 scored cases passed** across the four suites on `7c82359`.
+
+| Protocol | Suite | Passed |
+|---|---|---:|
+| HTTP/1.1 | Http11Probe | 170 / 170 |
+| HTTP/2 | h2spec | 146 / 146 |
+| HTTP/3 | h3spec | 85 / 85 |
+| WebSocket | Autobahn | 244 / 244 |
+
+Http11Probe reported seven advisory warnings. Autobahn counted four
+cases as non-strict passes because the server rejected invalid text
+later in the message than the strict check expects.
+
+The HTTP/2 result uses a [dedicated cleartext listener](DEPLOYING.md#http2-only-listeners)
+on port 8082. A shared port can interpret an invalid HTTP/2 preface
+as HTTP/1.1, which explains the different h2spec result below.
+
+### Resilience
+
+Mojo HTTP stayed responsive in **37 of 37 workloads run** with the
+[automatic memory budget](DEPLOYING.md#memory). Each test used a fresh
+container with two CPUs and 4 GiB of memory. The local run used 20,000
+connections where the public runner uses 32,768.
+
+Five workloads previously exhausted the container’s memory. All five
+passed in the full run and on two repeat runs. **Six additional workloads
+remain untested** because the entry does not implement `/parse`.
 
 ## HTTP/1.1 (RFC 9112)
 
@@ -31,16 +65,33 @@ with it.
     a 400, as in uvicorn and Node. The shared cases are
     `tests/compat/request-targets.json`; HTTP/2's `:path` follows the same
     rules.
-  - An absolute-form target's path is what follows the authority, or `/`
-    when nothing does; the target as sent stays in `target()`, and the
-    headers (Host included) stay as sent. CONNECT's authority-form has no
-    path or query. The shared cases are
-    `tests/compat/request-target-forms.json`.
+  - For an absolute URI, `target()` keeps the original URI and `path()`
+    returns its path, defaulting to `/`. Both `Request.host()` and
+    `header("host")` use the URI’s authority, including an explicit port.
+    See [request views](APP-CONTRACT.md#4-requests). An authority-form
+    CONNECT target has no path or query.
+  - One empty line before a request line is skipped (RFC 9112 2.2: some
+    clients send a CR LF after a body), once the line after it has begun
+    to arrive; a second is a 400. Left alone after a body it starts no
+    request: the connection waits out its idle timeout and closes without
+    a 408.
+  - `Router` answers `OPTIONS *` with 204 and a server-wide `Allow` header.
+    For a known path it returns 405 with `Allow` if the method is known
+    but unavailable there, or 501 if the method is nonstandard and no
+    route registers it. An unknown path defaults to 404. See
+    [custom routing responses](APP-CONTRACT.md#routing-in-mojo-http).
   - Errors are answered with 400, 408, 413, 431, 501 or 505.
 - **Bodies:** Content-Length and chunked coding (an incremental, in-place
   decoder with size limits: 15 hex digits of chunk size, 8192 bytes of
   extension to a chunk, 32 trailer lines in 8192 bytes), and
-  `Expect: 100-continue`. A synchronous
+  `Expect: 100-continue`. A request's chunk extensions are held to their
+  grammar (RFC 9112 7.1.1: `;name`, `;name=token`, `;name="quoted"`, white
+  space around the semicolon and the equals sign): a bare semicolon, a
+  character no token has or white space with no extension after it is a
+  400, since another server reading the same bytes may not read them the
+  same way. A response's, read by the client and the proxy, are dropped
+  whatever they hold but a control character. A `Transfer-Encoding` list
+  with an empty element is a 400. A synchronous
   handler gets the body buffered up to `max_body`. An async handler reads
   it as it arrives, with no size limit.
 - **Connections:**
@@ -107,9 +158,10 @@ with it.
 
 ## HTTP/2 (RFC 9113)
 
-- **Getting there:** ALPN `h2` over TLS, offered first; or the connection
-  preface in cleartext (prior knowledge). Both share their port with
-  HTTP/1.1.
+- **Negotiation.** The default TCP listener accepts both HTTP/1.1 and
+  HTTP/2. It offers `h2` first over TLS or recognises the HTTP/2 preface
+  in cleartext. Set [`h1 = false`](DEPLOYING.md#http2-only-listeners)
+  to accept only HTTP/2.
 - **HPACK** (RFC 7541): decoding into one buffer without allocating per
   field. Responses are indexed in the dynamic table, except cookie and
   authorization values. Huffman coding is used when it's shorter.
@@ -183,7 +235,8 @@ with it.
 - **Requests:** `:method` is a token, as in an HTTP/1.1 request line; a
   Host field names the same host as `:authority` (compared without regard
   to case), and there is at most one. Anything else is malformed
-  (RST_STREAM(PROTOCOL_ERROR); a 400 over HTTP/3).
+  (RST_STREAM(PROTOCOL_ERROR); a stream reset with H3_MESSAGE_ERROR over
+  HTTP/3).
 - **Shutdown:** a GOAWAY, then the streams in progress finish. DATA for
   streams above our GOAWAY's last stream ID is dropped (RFC 9113, 6.8).
 - **Extended CONNECT (RFC 8441):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 is
@@ -200,9 +253,9 @@ with it.
 - the h2c upgrade.
 
 **Checked by:**
-- `pixi run h2-check`: h2spec passes 146 of 146 over TLS and 145 of 146 in
-  cleartext (the invalid-preface case is HTTP/1.1 on a shared port, as
-  expected).
+- `pixi run h2-check` passes 146 of 146 h2spec cases over TLS and 145
+  of 146 on a cleartext port shared with HTTP/1.1. The
+  [HttpArena checks](#httparena-checks) use a dedicated port.
 - About 50 raw-frame behaviour checks (`tests/h2/h2_check.py`), in both
   modes and under ASAN.
 - WebSockets over HTTP/2: `pixi run ws-check` (below).
@@ -228,16 +281,34 @@ with it.
   block until they're acknowledged, and sends (and resends) frame them from
   there. An uncached file is read straight into the stream's buffer, behind
   a DATA header of fixed width (a varint needn't be minimal).
-- **QPACK:** a dynamic table capacity of 0 (the default, unsaid in our
-  SETTINGS), so field sections are static references and literals, Huffman
-  coded when shorter; the encoder and decoder streams are read and
-  dropped. The static table is generated from RFC 9204's text (`pixi run
-  qpack-table`).
+- **Concurrency.** A connection allows 256 simultaneous request streams.
+  A stream still awaiting acknowledgement of its response counts towards
+  this limit.
+- **QPACK.** The dynamic table has zero capacity. The server uses static
+  references and literals, and checks instructions on both critical
+  streams. The static table comes from RFC 9204 (`pixi run qpack-table`).
 - **Streams and frames:** the control streams with SETTINGS first; HTTP/2's
   frame types and settings refused; a request's DATA before HEADERS, or a
-  frame cut off by the stream's end, closes the connection; a malformed
-  request gets a 400, one with fields over `max_head` a 431 (larger than a
-  HEADERS frame may be: H3_EXCESSIVE_LOAD).
+  frame cut off by the stream's end, closes the connection; a request with
+  fields over `max_head` gets a 431 (larger than a HEADERS frame may be:
+  H3_EXCESSIVE_LOAD).
+  - A malformed request (RFC 9114 4.1.2: a pseudo-header missing, repeated
+    or after a field, an upper-case name, a connection-specific field, no
+    authority for an `http` or `https` target, a body that disagrees with
+    its `content-length`) is reset with H3_MESSAGE_ERROR, and the
+    connection goes on. Trailers are one field section after the body,
+    checked the same way and then dropped; DATA after them, or HEADERS on
+    an accepted WebSocket's stream, is H3_FRAME_UNEXPECTED.
+  - The control stream and QPACK's two are critical: a second of a kind is
+    H3_STREAM_CREATION_ERROR, one that ends or is reset (or ours refused
+    with STOP_SENDING) H3_CLOSED_CRITICAL_STREAM. On the control stream an
+    unknown frame is read past as it comes, whatever its length; SETTINGS
+    or a frame with a push ID declared longer than 16 KiB is
+    H3_EXCESSIVE_LOAD; CANCEL_PUSH, a MAX_PUSH_ID that goes down and a
+    GOAWAY that goes up are H3_ID_ERROR (there are no pushes to name). With
+    a table capacity of 0, the only encoder instruction there can be is
+    setting that capacity and the only decoder one a stream's
+    cancellation: another is QPACK's own error.
 - **Extended CONNECT (RFC 9220):** SETTINGS_ENABLE_CONNECT_PROTOCOL = 1,
   and WebSockets on request streams, as over HTTP/2
   ([WebSockets](#websockets-rfc-6455)).
@@ -247,8 +318,9 @@ with it.
   of them do. A client may give up 256 requests the server was working
   on at once and 128 a second after, as over HTTP/2; past that the
   connection closes with H3_EXCESSIVE_LOAD. A request the server resets
-  because of what the client sent (a body shorter or longer than its
-  `content-length`: H3_MESSAGE_ERROR) counts as one the client gave up,
+  because of what the client sent (a malformed head or trailers, a body
+  shorter or longer than its `content-length`: H3_MESSAGE_ERROR) counts
+  as one the client gave up,
   as a stream error does over HTTP/2: its handler was started and
   stopped all the same.
 - **Shutdown:** a graceful one (`shutdown`, SIGTERM) takes no new
@@ -306,9 +378,18 @@ reverse proxy (below). Plain and under ASAN.
   the handshake carries every CRYPTO byte not yet acknowledged, at both levels;
   after it, a probe with nothing new to carry is a PING.
 - **Streams:** reassembled in order within the flow control limits we set,
-  which move on as the application reads; ours kept until acknowledged;
+  which move on as the application reads; ours kept until acknowledged,
+  and a one-way stream of ours until we end it (HTTP/3's control stream
+  lasts the connection);
   RESET_STREAM both ways (a stream reset stays until its RESET_STREAM is
-  acknowledged; STOP_SENDING is answered with one). A client's stream
+  acknowledged; STOP_SENDING is answered with one). What a stream had left
+  to read when the client reset it goes back to the connection's window
+  at once. A frame for a stream of the wrong direction or initiator
+  (STREAM or RESET_STREAM on one of ours, MAX_STREAM_DATA or STOP_SENDING
+  on a receive-only one or on one of ours not opened) is
+  STREAM_STATE_ERROR. A packet whose reserved header bits are set once
+  its protection is off, or that carries no frame, is PROTOCOL_VIOLATION.
+  A client's stream
   numbered below the highest it
   has opened is taken when it comes late (reordered, or its first packet
   lost and sent again: RFC 9000 3.2); only the streams that were here and
@@ -629,9 +710,11 @@ certificate when asked) and checks are in [OUTBOUND.md](OUTBOUND.md#https).
   - 1007: invalid UTF-8;
   - 1008: a message too slow;
   - 1009: a message over the limit.
-- **Closing:** a peer's close is echoed. When the handler returns, the core
-  sends a close (1000, or 1011 after a failure), waits up to 2 s for the
-  peer's, and closes first. A graceful shutdown sends 1001.
+- **Closing.** The server echoes a peer’s close. When a handler returns,
+  the server sends 1000 (1011 on handler failure) and waits up to two
+  seconds for the peer. After a protocol error on HTTP/1.1, it sends the
+  close frame and ends its side of the TCP connection immediately.
+  Graceful shutdown sends 1001.
 
 ### Over HTTP/2 and HTTP/3 (RFC 8441, RFC 9220)
 
@@ -773,8 +856,9 @@ nothing different: messages arrive decoded and are coded as they're sent.
     failed while a message was held to 4096 fragments; its size and its
     timeout bound it now.)
   - In the 117 cases where the server fails the connection (1002, 1007),
-    Autobahn marks the close FAILED BY CLIENT. The server then waits for
-    the client to close TCP, and Autobahn would rather it closed first.
+    it ends its side of the TCP connection as soon as its close frame is
+    out, and drops what still arrives until the client closes. Autobahn
+    judges every close OK.
 - `pixi run proto-fuzz`'s `inflate-message` and `message-roundtrip`
   targets, under ASAN.
 - `tests/http/test_websocket.mojo` (with the offer parser and a compressed
