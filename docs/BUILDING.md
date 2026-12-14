@@ -292,6 +292,11 @@ A release is a version, a tag, and the wheel a runner builds from that tag.
    uploads the conda packages to the prefix.dev channel
    `drobertson-dev/mojo-http`, whose repository access names this
    repository and the same workflow, so no key is stored for that either.
+
+   Run it once without either input before the run that uploads. The wheel
+   and the conda packages are built by separate jobs, and one upload does
+   not wait for the other package's check: 0.0.8's conda packages went
+   out while its wheel failed, so that version has no wheel.
 4. Make the GitHub release from the tag, with the run's wheel attached:
 
    ```sh
