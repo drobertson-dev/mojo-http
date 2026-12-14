@@ -433,7 +433,7 @@ async def app(scope, receive, send):
             "base_prefix": sys.base_prefix,
             "path": sys.path,
             "gil": getattr(sys, "_is_gil_enabled", lambda: True)(),
-            "environ": {name: os.environ.get(name) for name in ("MOJO_PYTHON_LIBRARY", "MOJO_HTTP_LAUNCH", "PYTHON_GIL")},
+            "environ": {name: os.environ.get(name) for name in ("MOJO_PYTHON_LIBRARY", "MOJO_HTTP_LAUNCH", "PYTHONHOME", "PYTHON_GIL")},
             "launcher_importable": importlib.util.find_spec("mojo_http_asgi") is not None,
         })
     else:

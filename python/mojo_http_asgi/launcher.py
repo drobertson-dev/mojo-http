@@ -142,6 +142,19 @@ def python_library():
     )
 
 
+def python_home():
+    """Where this interpreter's standard library and extension modules are, as
+    PYTHONHOME has it. The server starts libpython with no `python` program
+    beside it to find them from, and left to itself CPython 3.12 and 3.13 then
+    look beside whatever `python3` is first on PATH: another Python's, or
+    nobody's. That went unnoticed while a build had its extension modules
+    inside libpython; one that keeps them in lib-dynload (uv's, from December
+    2026) stopped at `No module named '_socket'`."""
+    if sys.base_exec_prefix == sys.base_prefix:
+        return sys.base_prefix
+    return sys.base_prefix + os.pathsep + sys.base_exec_prefix
+
+
 def server_program(given):
     """The asgi_server program to run."""
     if given:
@@ -226,6 +239,10 @@ def main(argv=None):
         environ[name] = value
 
     put("MOJO_PYTHON_LIBRARY", python_library())
+    # For the server's own start alone: like the rest, it is put back as it was
+    # before the application runs, or the application's own `python`
+    # subprocesses would lose their environment's packages to it.
+    put("PYTHONHOME", python_home())
     gil = sys._xoptions.get("gil")
     if gil is not None and "PYTHON_GIL" not in os.environ:
         put("PYTHON_GIL", str(gil))  # python -X gil=0 -m mojo_http_asgi ...

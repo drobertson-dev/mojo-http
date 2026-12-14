@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### The ASGI launcher starts on Python builds with separate extension modules
+
+- **`mojo-http` starts on Python builds that keep extension modules in
+  separate files.** The server loads the interpreter as a library. CPython
+  3.12 and 3.13 then looked for their standard library beside whichever
+  `python3` came first on `PATH`. A build with modules such as `_socket`
+  compiled into the library started anyway. The CPython 3.12 and 3.13
+  builds that `uv` installs since 11 December 2026 keep them in
+  `lib-dynload`, and the server stopped with `No module named '_socket'`
+  unless the environment was activated. The launcher now tells the server
+  where the interpreter’s standard library is. Earlier releases have the
+  fault too.
+- **0.0.8 has no wheel on PyPI.** Its release build stopped on this fault
+  after the tag and the conda packages were out. This release is 0.0.8
+  with the fix.
+
 ## 0.0.8 (2026-12-14)
 
 ### Memory budgets, native dictionaries and HTTP/2-only listeners
