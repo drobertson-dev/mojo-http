@@ -113,12 +113,10 @@ struct Task(Copyable):
   (the value in place, as `Dict`'s: `m["tags"].append(t)`; `.copy()` for
   a copy), `"a" in m`, `len(m)` and `m["a"] = 1`, and converts from a
   `Dict`.
-- **Why not `Dict` itself:** Mojo's `Dict` doesn't expose its value type
-  to generic code, so the layer couldn't decode one without reaching into
-  the standard library's internals. `Map` names it, and stays out of the
-  way otherwise: it's for a model's JSON objects, and application code can
-  keep using `Dict`. If `Dict` becomes readable later, it can be accepted
-  beside `Map`.
+- **`Dict[String, T]` itself** is read, written and described in the
+  schema the same way, wherever a `Map[T]` could be: `var scores:
+  Dict[String, Int]`, a list of them, an optional one, a whole body. The
+  keys are strings.
 - **As Pydantic:** a repeated key keeps its last value, the keys keep
   their order, another value is `dict_type`, and a value's error is
   located at its key (`["body", "scores", "a"]`). In the document it is

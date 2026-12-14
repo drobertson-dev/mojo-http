@@ -361,6 +361,95 @@ struct Scored(Copyable):
     var scores: Map[Int]
 
 
+@fieldwise_init
+struct Ledger(Copyable):
+    """`Dict[String, V]` itself, wherever a `Map[V]` could be."""
+
+    var scores: Dict[String, Int]
+    var tags: Dict[String, List[String]]
+    var extra: Optional[Dict[String, Int]]
+    var history: List[Dict[String, Int]]
+    var limits: Field[Dict[String, Int], default="{}"]
+
+
+@fieldwise_init
+struct MapLedger(Copyable):
+    var scores: Map[Int]
+    var tags: Map[List[String]]
+    var extra: Optional[Map[Int]]
+    var history: List[Map[Int]]
+    var limits: Field[Map[Int], default="{}"]
+
+
+def test_a_dict_is_read_and_written_as_a_map_is() raises:
+    var text = String(
+        '{"scores":{"b":2,"a":1},"tags":{"x":["p","q"],"y":[]},"extra":{"k":7},'
+        '"history":[{"n":1},{},{"n":2,"m":3}],"limits":{"max":9}}'
+    )
+    var d = from_json[Ledger](text)
+    assert_equal(len(d.scores), 2)
+    assert_equal(d.scores["b"], 2)
+    assert_equal(len(d.tags["x"]), 2)
+    assert_equal(d.tags["x"][1], "q")
+    assert_equal(len(d.tags["y"]), 0)
+    assert_equal(d.extra.value()["k"], 7)
+    assert_equal(len(d.history), 3)
+    assert_equal(d.history[2]["m"], 3)
+    assert_equal(len(d.history[1]), 0)
+    assert_equal(to_json(d), text)  # insertion order, as a Map's
+    # The same document through the Map types: the same text both ways.
+    assert_equal(to_json(from_json[MapLedger](text)), text)
+    # Built by hand, written, read back.
+    var scores = Dict[String, Int]()
+    scores["z"] = 26
+    var made = Ledger(scores^, Dict[String, List[String]](), None, List[Dict[String, Int]](), Dict[String, Int]())
+    assert_equal(to_json(made), '{"scores":{"z":26},"tags":{},"extra":null,"history":[],"limits":{}}')
+    # A field left out takes its default; a null where one is allowed is one.
+    var short = from_json[Ledger]('{"scores":{},"tags":{},"extra":null,"history":[]}')
+    assert_equal(len(short.limits.value), 0)
+    assert_true(not short.extra)
+    # A repeated key keeps its last value, in its first place.
+    assert_equal(to_json(from_json[Dict[String, Int]]('{"a":1,"b":2,"a":3}')), '{"a":3,"b":2}')
+    assert_equal(to_json(from_json[Dict[String, Int]](" { } ")), "{}")
+
+
+def _refusal[T: Deinitable & Movable](text: StringSpan) -> String:
+    try:
+        _ = from_json[T](text)
+    except e:
+        return String(e)
+    return String("accepted")
+
+
+def test_a_dict_refuses_what_a_map_refuses() raises:
+    # The same errors, word for word and place for place.
+    for text in [
+        '{"scores":{"a":"x"},"tags":{},"extra":null,"history":[]}',
+        '{"scores":[1],"tags":{},"extra":null,"history":[]}',
+        '{"scores":{},"tags":{"t":[1]},"extra":null,"history":[]}',
+        '{"scores":{},"tags":{},"extra":{"k":1.5},"history":[]}',
+        '{"scores":{},"tags":{},"extra":null,"history":[{"n":true},{"n":null}]}',
+        '{"scores":{},"tags":{},"extra":null,"history":[],"limits":"no"}',
+        '{"scores":{"a":1,},"tags":{},"extra":null,"history":[]}',
+        '{"tags":{},"extra":null,"history":[]}',
+    ]:
+        var got = _refusal[Ledger](text)
+        assert_true(got != "accepted", String("accepted: ", text))
+        assert_equal(got, _refusal[MapLedger](text))
+    assert_true('"dict_type"' in _refusal[Dict[String, Int]]("[]"))
+
+
+def test_a_dict_has_a_maps_schema() raises:
+    var a = Schemas()
+    _ = component[Ledger](a)
+    var b = Schemas()
+    _ = component[MapLedger](b)
+    var doc = a._bodies[0].copy()
+    assert_true('"scores":{"additionalProperties":{"type":"integer"},"type":"object"' in doc, doc)
+    assert_true('"additionalProperties":{"items":{"type":"string"},"type":"array"' in doc, doc)
+    assert_equal(doc.replace("Ledger", "L"), b._bodies[0].replace("MapLedger", "L"))
+
+
 def test_map_and_int_choices() raises:
     # What docs/API.md promises of them, by hand.
     var d = Dict[String, Int]()

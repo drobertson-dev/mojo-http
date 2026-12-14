@@ -337,11 +337,9 @@ struct Map[V: Copyable & Deinitable](Copyable, Sized, StrMap):
 
     It holds a `Dict[String, V]` (`.items`), with `m["a"]` (the value in
     place, as `Dict`'s; `.copy()` for a copy), `"a" in m` and `len(m)` on
-    it, and converts from one. Why not `Dict` itself: Mojo's
-    `Dict` doesn't expose its value type to generic code, so the layer
-    couldn't decode one without reaching into the standard library's
-    internals; `Map` names it. A repeated key keeps its last value; the
-    keys keep their order."""
+    it, and converts from one. A field may be a `Dict[String, V]` itself:
+    the codec reads and writes the two alike. A repeated key keeps its
+    last value; the keys keep their order."""
 
     comptime Value = Self.V
     var items: Dict[String, Self.V]
