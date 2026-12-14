@@ -5,6 +5,15 @@ const highlights = {
     title: 'Unreleased changes',
     points: [],
   },
+  '0.0.10': {
+    title: 'Fixed memory budgets for large applications',
+    points: [
+      'A fixed memory_budget now recovers from the memory your application held before its first connection.',
+      'One crossing no longer closes every large connection when the application holds most of the budget.',
+      'The PyPI and conda package pages link to mojohttp.dev.',
+    ],
+    guide: ['Memory budget', '/docs/deploying#memory'],
+  },
   '0.0.9': {
     title: 'ASGI startup in virtual environments',
     points: [

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.10 (2026-12-14)
 
 ### A fixed memory budget recovers from what the application already holds
 
@@ -14,6 +14,9 @@
   The growth allowance is the budget less the memory in use just before
   the first connection. The budget itself is unchanged. See
   [Memory](docs/DEPLOYING.md#memory).
+- **The package pages link to the documentation.** The PyPI project and
+  the conda package now point to [mojohttp.dev](https://mojohttp.dev) for
+  their home page, guide and changelog.
 
 ## 0.0.9 (2026-12-14)
 
