@@ -129,6 +129,9 @@ def handle(req: Request, res: Response):
         res.write_bytes(req.body_bytes())
     elif path == "/big":
         write_pattern(res, query_int(req, "n", 100000))
+    elif path == "/tagged":
+        res.header("X-Tag", query_str(req, "tag"))
+        write_pattern(res, query_int(req, "n", 1))
     elif path == "/headers":
         var n = query_int(req, "n", 10)
         var value = String()

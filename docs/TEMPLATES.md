@@ -66,7 +66,7 @@ The data is a struct. Its fields may be:
   row's text in the result it came in, a constant), so the data needn't
   copy each one into a `String` first. Keep what it points into alive until
   the render returns: an address keeps nothing alive;
-- `List` and `Optional` of any of these;
+- `List`, `Optional` and [`Dict[String, T]`](API.md#dictionaries) of these types;
 - other structs;
 - the API layer's `Field`, `Enum`, `IntEnum`, `Map`, `Date`, `DateTime`
   and `UUID`.

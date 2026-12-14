@@ -294,10 +294,15 @@ def subprotocol(port):
 
 @check
 def cookie_and_views(port):
-    ws = Ws(port, "/info", extra="X-Probe: still here\r\n")
-    assert ws.field("set-cookie") == "ws=1", ws.fields
-    assert ws.read_message() == (1, b"/info still here")
-    ws.close()
+    # Cross pool size boundaries, then reuse a small buffer. The request
+    # view must survive the 101 and multiple refills behind the handshake.
+    for probe in ("still here", "a" * 3900, "b" * 5000, "again"):
+        ws = Ws(port, "/info?read=1", extra="X-Probe: " + probe + "\r\n")
+        assert ws.field("set-cookie") == "ws=1", ws.fields
+        assert ws.read_message() == (1, b"/info " + probe.encode())
+        ws.send_frame(2, b"x" * 32768)
+        assert ws.read_message() == (1, probe.encode())
+        ws.close()
 
 
 # ------------------------------------------------------------------- messages
@@ -306,7 +311,7 @@ def cookie_and_views(port):
 @check
 def echo_lengths(port):
     ws = Ws(port)
-    for n in [0, 1, 125, 126, 127, 65535, 65536]:
+    for n in [0, 1, 125, 126, 127, 511, 512, 1023, 1024, 4096, 65535, 65536]:
         payload = bytes((i * 7) & 0xFF for i in range(n))
         ws.send_frame(2, payload)
         assert ws.read_message() == (2, payload), n
@@ -334,6 +339,23 @@ def a_burst_in_one_write(port):
     ws.s.sendall(b"".join(Ws.encode(2, m) for m in sent))
     for i, m in enumerate(sent):
         assert ws.read_message() == (2, m), i
+    ws.close()
+
+
+@check
+def burst_with_partial_header_and_fragment(port):
+    # The next short frame starts in the unread tail of the same read.
+    # Split its mask across the refill, then switch to the fragment path.
+    ws = Ws(port)
+    first = Ws.encode(1, b"one") + Ws.encode(2, b"")
+    second = Ws.encode(2, bytes(range(125)))
+    ws.s.sendall(first + second[:4])
+    assert ws.read_message() == (1, b"one")
+    assert ws.read_message() == (2, b"")
+    ws.s.sendall(second[4:] + Ws.encode(1, b"thr", fin=False) + Ws.encode(0, b"ee") + Ws.encode(1, b"four"))
+    assert ws.read_message() == (2, bytes(range(125)))
+    assert ws.read_message() == (1, b"three")
+    assert ws.read_message() == (1, b"four")
     ws.close()
 
 
@@ -536,6 +558,18 @@ def server_closes(port):
 
 
 @check
+def server_burst_crosses_send_queue(port):
+    # More than twice the send queue in short frames, then a close.
+    # A writer waiting for room must keep every frame in order.
+    ws = Ws(port, "/count?burst=1")
+    for i in range(5000):
+        assert ws.read_message() == (1, b"x" * 120 + str(i).encode()), i
+    ws.expect_close(1000)
+    ws.send_frame(8, struct.pack("!H", 1000))
+    ws.expect_eof()
+
+
+@check
 def handler_return_closes_1000(port):
     ws = Ws(port, "/count")
     for i in range(5):
@@ -690,9 +724,19 @@ def invalid_protocol_offers_refused(port):
 
 @check
 def repeated_key_or_version_refused(port):
-    for extra in ["Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "Sec-WebSocket-Version: 13\r\n"]:
+    key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    for extra in [key, key + "X-Test: t\r\n" + key, "Sec-WebSocket-Version: 13\r\n"]:
         out = raw_request(port, upgrade_text("/echo", extra=extra))
         assert out.startswith("HTTP/1.1 400"), (extra, out)
+
+
+@check
+def key_after_version(port):
+    key = "dGhlIHNhbXBsZSBub25jZQ=="
+    text = upgrade_text("/echo", key=None, extra="X-Test: t\r\nsEc-WebSocket-kEy: " + key + "\r\n")
+    out = raw_request(port, text)
+    assert out.startswith("HTTP/1.1 101"), out
+    assert "Sec-WebSocket-Accept: " + accept_for(key) in out, out
 
 
 @check

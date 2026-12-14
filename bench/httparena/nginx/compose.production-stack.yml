@@ -1,15 +1,15 @@
 # HttpArena's production-stack: four services on the 64-CPU box, all on
-# the host network.
-#   edge     nginx (proxy-production/): TLS, static files, the JWT check  30 CPUs
+# the host network. Keep each core and its SMT sibling together.
+#   edge     nginx (proxy-production/): TLS, static files, the JWT check  36 CPUs
 #   cache    Redis, seeded by HttpArena's entrypoint                       2
-#   authsvc  HttpArena's shared JWT verifier, unmodified                   8
+#   authsvc  HttpArena's shared JWT verifier, unmodified                  10
 #   server   the mojo-http entry's image on 8080: cache-aside through a
-#            process-wide cache and Redis to Postgres                     24
+#            process-wide cache and Redis to Postgres                     16
 services:
   edge:
     build: ./proxy-production
     network_mode: host
-    cpuset: "0-14,64-78"
+    cpuset: "${EDGE_CPUSET:-0-17,64-81}"
     ulimits:
       memlock: -1
       nofile:
@@ -29,7 +29,7 @@ services:
   cache:
     image: redis:7-alpine
     network_mode: host
-    cpuset: "15,79"
+    cpuset: "${CACHE_CPUSET:-18,82}"
     ulimits:
       memlock: -1
       nofile:
@@ -52,7 +52,7 @@ services:
   authsvc:
     build: ../_shared/authsvc
     network_mode: host
-    cpuset: "16-19,80-83"
+    cpuset: "${AUTH_CPUSET:-19-23,83-87}"
     ulimits:
       memlock: -1
       nofile:
@@ -67,7 +67,7 @@ services:
   server:
     build: ../mojo-http
     network_mode: host
-    cpuset: "20-31,84-95"
+    cpuset: "${SERVER_CPUSET:-24-31,88-95}"
     ulimits:
       memlock: -1
       nofile:
@@ -79,6 +79,7 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - DATABASE_MAX_CONN=256
       - REDIS_URL=redis://127.0.0.1:6379
+      - MOJO_REDIS_POOL=${MOJO_REDIS_POOL:-1}
     volumes:
       - ${DATA_DIR}/dataset.json:/data/dataset.json:ro
     depends_on:

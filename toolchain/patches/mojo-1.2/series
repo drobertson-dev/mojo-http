@@ -75,3 +75,4 @@
 0075-the-default-hasher-has-a-key-of-the-processs-own.patch
 0076-a-string-given-its-own-buffer-keeps-its-capacity.patch
 0077-align-functions-starts-every-function-at-a-multiple.patch
+0078-async-and-await-are-ordinary-spellings.patch

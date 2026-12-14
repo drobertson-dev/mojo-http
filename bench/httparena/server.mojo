@@ -22,7 +22,7 @@ from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
 from std.sys import argv
 
-from mojo_http.api import from_json
+from mojo_http.api import JsonDocument, from_json
 from mojo_http.api.json import Flatten, RawJson, parse_int, send_json, to_json
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.cache import MemoryCache
@@ -54,6 +54,28 @@ def echo_body(req: Request, res: Response):
     """POST /echo: the body back, byte for byte."""
     res.header("Content-Type", "application/octet-stream")
     res.write_bytes(req.body_bytes())
+
+
+def spec(req: Request, res: Response):
+    """GET and HEAD /spec, for HttpArena's compliance suites: a fixed body
+    (h2spec's flow-control test wants five bytes or more)."""
+    res.header("Content-Type", "text/plain")
+    res.text("spec ok")
+
+
+def spec_options(req: Request, res: Response):
+    """OPTIONS /spec: the route's methods. A body sent with it has been read."""
+    res.header("Allow", "GET, HEAD, POST, OPTIONS")
+
+
+def spec_headers(req: Request, res: Response):
+    """GET and POST /spec/headers: the request's fields as the server holds
+    them, a line each."""
+    var lines = String()
+    for i in range(req.header_count()):
+        lines += String(req.header_name(i), ": ", req.header_value(i), "\n")
+    res.header("Content-Type", "text/plain")
+    res.text(lines)
 
 
 @fieldwise_init
@@ -103,6 +125,28 @@ def _load_dataset() -> List[Item]:
 
 
 comptime _DATASET = _Global["httparena.dataset", _load_dataset]
+
+
+def json_arrays(req: Request, res: Response):
+    """POST /json?k=...: reorder every array in the submitted document."""
+    if req.body_len() > 1024 * 1024:
+        res.status(413)
+        return
+    var k = req.query_int("k", -1)
+    if k < 0 or k > 999999999:
+        res.status(400)
+        return
+    try:
+        var doc = JsonDocument(req.body(), max_depth=32)
+        if not doc.is_object() and not doc.is_array():
+            res.status(400)
+            return
+        for i in range(doc.array_count()):
+            doc.reverse_array(i)
+            doc.rotate_array(i, k)
+        send_json(res, doc)
+    except:
+        res.status(400)
 
 
 def json_items(req: Request, res: Response):
@@ -873,7 +917,13 @@ def main() raises:
     router.get("/baseline2", baseline)
     router.get("/pipeline", pipeline)
     router.get("/json/:count", json_items)
+    router.post("/json", json_arrays)
     router.post("/echo", echo_body)
+    router.get("/spec", spec)
+    router.post("/spec", echo_body)
+    router.route("OPTIONS", "/spec", spec_options)
+    router.get("/spec/headers", spec_headers)
+    router.post("/spec/headers", spec_headers)
     router.get[delay]("/delay/:ms")
     router.get[async_db]("/async-db")
     router.get[fortunes]("/fortunes")

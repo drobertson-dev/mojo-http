@@ -68,6 +68,10 @@ def test_base64_vectors() raises:
 def test_accept_value() raises:
     # RFC 6455, section 1.3.
     assert_equal(accept_value("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    # Independent SHA-1 and base64 vectors with zero, high and ascending nonce bytes.
+    assert_equal(accept_value("AAAAAAAAAAAAAAAAAAAAAA=="), "ICX+Yqv66kxgM0FcWaLWlFLwTAI=")
+    assert_equal(accept_value("/////////////////////w=="), "XXpj4jYzLM2yUE0C7TIgMwTQh2g=")
+    assert_equal(accept_value("AAECAwQFBgcICQoLDA0ODw=="), "Bz3qJYTGdOe8gUSpLosEdiLKDrk=")
 
 
 def test_tokens_and_codes() raises:

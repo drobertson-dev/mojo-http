@@ -4043,3 +4043,418 @@ static-h3's official distance (everyone but the leader at 14 to 15 GB/s) does
 not show here: with 64 connections the client is the limit for both servers
 (7.0 and 7.4 GB/s), and with one connection a thread this server is ahead
 (4.2 GB/s against 3.6 and less).
+
+## HttpArena, production stack and WebSockets (2026-12-13)
+
+*The entry as released keeps the framework's defaults. Four settings measured
+in this section are not in it: see "The entry as released" at the end.*
+
+Local Linux runs under WSL2 on a Ryzen 7 9800X3D, Mojo 1.2.0, comparing
+`85fedd4` with the server built from `16f5c16` and the production stack
+through `57b59b4`. HttpArena `e5ffc44` supplied the profiles and competitor
+sources. Separate server and client CPU sets, MTU 1500. These are local
+medians. An Arena ranking needs the Arena machine.
+
+### Production stack
+
+PostgreSQL and both h2load clients shared four logical CPUs. Authsvc and
+Redis had two each. With eight left, the first controlled test moved two
+from the application to nginx, from 4/4 to 6/2. Across two runs per point
+that raised throughput from 49,008 to 83,301/s at 256 connections and from
+40,756 to 71,336/s at 1,024. The proposed split on 64 CPUs is unmeasured.
+
+Next came the connection lifetimes, Redis pool and static files. The
+edge hit its 10,000-request limit during runs. An upstream socket could
+also outlive the server's idle deadline. One traced run lost 11 POSTs
+that way. With a million requests allowed downstream and three seconds
+idle upstream, eight 12-second runs completed 7.64 million requests
+without errors. Each run checked auth, reads, update, invalidation and
+expiry first.
+
+One pipelined Redis connection per worker cut median Redis CPU per
+completion from 23.92 to 1.14 µs at 256 and 7.94 to 0.95 at 1,024. Keep
+both cache layers. Reusing static file descriptors at nginx with a
+one-second validity check added 2.5% and 4.5%. Here are four 12-second
+runs per point at 6/2. Rates sum reads and writes, each divided by
+elapsed time.
+
+| Server | 256/s | of which writes/s | 1,024/s | of which writes/s |
+|---|---:|---:|---:|---:|
+| Before reusing file descriptors | 88,947 | 4,052 | 79,518 | 4,469 |
+| With reuse | 91,174 | 4,053 | 83,087 | 4,888 |
+| libuvcpp | 87,305 | 3,233 | 81,325 | 3,664 |
+
+At 256 one worker was idle in the slowest run (75,755/s). Turning off
+`multi_accept` kept every worker busy but lost 18% of the writes at
+1,024. The shared listener and accept policy stay as they were.
+
+### WebSockets
+
+GCannon 0.12.0, eight CPUs each for the server and client, two runs per
+build in reverse order after three seconds of warm-up. Pipeline depth 16,
+15 seconds. Plain echo and ten messages per connection, 10 seconds.
+
+| Frames/s | Connections | Before | After | Peer | Peer locally |
+|---|---:|---:|---:|---|---:|
+| Pipeline | 512 | 19,317,869 | 20,363,188 | ntex | 20,275,478 |
+| Pipeline | 4,096 | 19,373,202 | 19,905,988 | ntex | 17,562,459 |
+| Pipeline | 16,384 | 13,244,806 | 13,653,687 | ntex | 12,858,334 |
+| Ordinary | 512 | 1,494,121 | 1,497,480 | ntex | 1,460,698 |
+| Ordinary | 4,096 | 1,378,282 | 1,376,132 | ntex | 1,254,373 |
+| Ordinary | 16,384 | 951,791 | 952,243 | ntex | 907,207 |
+| Short-lived | 512 | 806,117 | 807,407 | dusty | 842,959 |
+| Short-lived | 4,096 | 783,633 | 780,393 | mq-bridge | 796,241 |
+
+Pipeline rose 3.8% across sizes. At 512 the bytes compacted per frame
+fell from 82.5 to zero. Both runs still needed one send per 16 frames.
+At 4,096 the frame parser's share of user cycle samples went from 31%
+to 20%. System time accounts for 86% of the resulting CPU cost there.
+Ordinary echo throughput held. Short-lived echo remains behind. The
+handshake uses fewer instructions, and the combined build reduced peak
+memory 8.7% and 4.6% at the two sizes. Neither unrolling SHA-1 nor
+switching to epoll consistently improved throughput.
+
+### Other profiles
+
+Eight lazy HPACK slots for alternating short responses raised JSON h2c
+throughput 9.6% at 1,024 and 8.5% at 4,096. At the latter size CPU per
+request fell 7.6% and peak memory rose 5.2%. Prebuilt static headers and
+skipping the empty static policy both regressed at least one size. The
+original static handler stays. In six runs per build at each point,
+static HTTP/2 at 1,024, JSON over TLS at 4,096 and plaintext unary gRPC
+at 256 were within 1% on throughput.
+
+The new JSON document route served 54,464/s at 4,096 connections,
+GCannon 0.16.1, seed 2026, 15 seconds. All 24 validator cases and
+182 sampled live responses passed. The existing baseline handler also
+serves the uneven connection profile. With 64,000 sockets open, leaving
+only 1,024 active on two workers dropped the rate from 682k to 179k/s.
+No busy connection closed. That is within 0.4% of the previous build
+in the skewed window. GenHTTP-ioxide managed 987k/s there.
+
+All 13 windows of the plaintext connection ramp passed. At one million
+the selected window delivered 250,007/s, p50/p99 of 121/295 µs, 23.99 µs
+of server CPU per request and 5.76 KiB per connection, with no errors or
+reconnects. Under the same limits morojs held the million at 250,003/s,
+140/5,025 µs and 4.64 KiB per connection.
+
+A separate test, `latency-1m`, offers a million requests per second to
+1,024 connections. The median p99 over nine runs per build rose from
+5.43 to 8.10 ms while both served 995k/s at 6.78 µs of CPU per request.
+In the last four runs per build, sampling each worker's time running and
+waiting to run, the two medians were 5.55 and 5.59 ms. The worst of those
+eight had the longest wait on the run queue and the longest scheduling
+delay at the generator. The cause of the earlier difference is open.
+On `8gbit` both cleared the full-rate threshold all five times but CPU
+per request rose 1.4% and p99 from 264 to 273 µs.
+
+## HttpArena short connections and fixed rates (2026-12-13)
+
+*The entry as released keeps the framework's defaults. Four settings measured
+in this section are not in it: see "The entry as released" at the end.*
+
+Follow-up to the production and WebSocket run above. Same Ryzen 7
+9800X3D under WSL2, four physical cores with SMT per side, loopback
+MTU 1,500. The previous release is the 16f5c16 server at 7bb190a. The
+new staged image is 8b337f3. The comparison field comes from HttpArena
+e5ffc44 (December 12). All rates below were measured locally.
+
+Each throughput cell is the median of four fresh runs, two in each
+order, with 2 seconds of warmup and 8 seconds measured. GCannon 0.16.1
+reconnected after ten messages or requests. The TLS client was wrk
+using the seven rotating JSON requests.
+
+| Profile | Connections | Previous /s | New /s | Peer | Peer /s | vs peer |
+|---|---:|---:|---:|---|---:|---:|
+| Short-lived WebSockets | 512 | 807,924 | 832,715 | dusty | 828,677 | +0.49% |
+| Short-lived WebSockets | 4,096 | 766,235 | 795,076 | dusty | 779,672 | +1.98% |
+| Short-lived WebSockets | 4,096 | 766,235 | 795,076 | mq-bridge | 784,009 | +1.41% |
+| Limited HTTP/1 | 4,096 | 790,555 | 833,836 | GenHTTP-ioxide | 798,806 | +4.39% |
+| JSON over TLS | 4,096 | 448,973 | 527,615 | ntex | 473,448 | +11.44% |
+| JSON over TLS | 4,096 | 448,973 | 527,615 | morojs | 467,646 | +12.82% |
+
+The two-size mean for short-lived WebSockets was 813,896/s against
+804,174 for dusty (+1.21%). The ranges overlapped at both sizes. At
+512 connections dusty still had a lower p99 and a smaller memory peak.
+A difference this small needs a repeat on the actual host.
+
+### Where the gains came from
+
+The entry uses the linked AWS-LC SHA-1 implementation for the handshake.
+Both images set `MOJO_HTTP_DELAY_ACK=1` for accepted plaintext TCP
+connections on Linux. When a request or WebSocket message is incomplete
+the server asks for an immediate ACK before waiting. Pure ACKs per
+connection dropped from 2.0 to about 1.1 for short-lived WebSockets at
+512 and from 2.0 to 1.0 for limited HTTP/1.
+
+An upgrade takes an input buffer of the size it returns to the pool.
+Starting the 101 in a 256-byte output buffer when no output is pending
+saved another 61 MiB of anonymous memory at 16,384 live WebSockets
+(216.9 to 155.7 MiB). Two runs per build checked every handshake and
+binary echo, plus 736 frames per run across length boundaries. Reducing
+space behind the handshake as well hurt short-lived throughput at both
+sizes. The extra poll for the number of queued input bytes could go
+away altogether. The frame reader already has room behind the request
+head and the transport uses all the free space. Skipping that poll and
+the decoder on empty input saved 4% of user instructions per short-lived
+frame. Across all changes, instructions fell 25% and 26% at the two sizes.
+
+The TLS reader can take the last authenticated record in place. With
+eight CPUs detected automatically, the HTTP/1 TLS listener uses five
+workers. Server CPU for JSON over TLS fell from 12.16 to 8.93 µs per
+request. Its p99 rose from 9.40 to 13.23 ms, against 59.40 ms for ntex
+and 41.51 ms for morojs. Six workers traded some rate for lower p99
+in the separate worker sweep. See [listener settings](httparena/README.md).
+
+### Fixed rates
+
+These are medians of four runs per build. The earlier starting point
+85fedd4 is included to check the two regressions recorded above. Each
+score uses the pinned Arena formula and only the four builds for that
+profile. Scores from a different comparison field are not interchangeable.
+
+| Profile | Build | Requests/s | CPU µs/req | Mean µs | p99 µs | Score |
+|---|---|---:|---:|---:|---:|---:|
+| latency-1m | 85fedd4 | 993,759 | 6.82 | 815.7 | 7,577 | 92.77 |
+| latency-1m | previous | 994,787 | 6.83 | 565.1 | 3,093 | 99.98 |
+| latency-1m | new | 995,008 | 6.84 | 573.9 | 3,601 | 99.17 |
+| latency-1m | GenHTTP-ioxide | 994,889 | 7.42 | 1,479.0 | 27,712 | 77.60 |
+| 8gbit | 85fedd4 | 49,610 | 48.54 | 170.7 | 250.0 | 93.26 |
+| 8gbit | previous | 49,571 | 47.29 | 177.1 | 273.0 | 93.69 |
+| 8gbit | new | 49,523 | 42.22 | 167.2 | 260.5 | 99.85 |
+| 8gbit | lute | 49,565 | 77.62 | 182.8 | 295.5 | 75.62 |
+
+All 16 TLS echo trials cleared 47,500/s. CPU per request drove the
+recovery in score. P99 remained 10.5 µs above 85fedd4.
+
+At a million GETs/s the new p99 ranged from 3.009 to 12.948 ms over
+the four 20-second runs. The previous build ranged from 3.039 to
+3.473 ms. The original slowdown from 85fedd4 to the previous build
+did not repeat, but the new median was 0.508 ms higher than the
+previous build here. Across the 16 trials, p99 tracked the largest
+total time a server worker spent waiting to run (Spearman 0.93).
+This association alone cannot distinguish scheduler load from the
+server's effect on it.
+
+Four more 20-second trials per setting on the same staged binary gave
+p99 medians of 3.844 ms with delayed ACKs enabled and 5.275 ms with
+them disabled. The slowest p99 was 14.604 and 79.968 ms respectively.
+Disabling the option did not reliably fix the tail. Seven plaintext
+workers improved both the fixed-rate and short-lived results here.
+At 4,096 persistent connections the same setting lost 16.0% of GETs,
+16.3% of WebSocket echoes and 17.4% of pipelined echoes. Keep eight
+by default. Use `H1_WORKERS` for the separate plaintext setting.
+
+A second client (GCannon at 1M/s, 1,024 connections) gave 6.295 ms
+median p99 on the staged build and 2.810 ms on the previous one in
+four runs each. CPU per completion was within 0.2%. The two slower
+staged runs had a worker with 267 and 277 ms of cumulative run-queue
+wait, against 54 and 77 ms in the faster two. Two trials with delayed
+ACKs off gave 5.075 ms. These separate trials do not enter the scores.
+
+### Other checks
+
+Against the previous version, the six persistent WebSocket cases
+were between −0.05% and +3.33% in rate. Peak memory at 4,096 fell
+about 20% for both ordinary and pipelined echoes. The latter's p99
+rose 7.4% there. A separate 8 KiB binary client checked every reply
+and measured 391,561/s at 64 connections (−0.90%, 479 µs p99 against
+501 µs). Compressed JSON fell 0.65% at 4,096 and 0.24% at 16,384.
+Unweighted static content over HTTP/1 TLS improved 25.95% at 1,024,
+with three trials per build, and its p99 fell from 8.18 to 6.63 ms.
+
+The production stack passed its checks throughout. At 256 connections
+the four-run medians rose from 85,934 to 93,603/s. Two of the four
+previous runs had an idle nginx worker. Comparing only runs with all
+six workers active gave a difference of +0.36%. At 1,024 connections
+the two-run medians were 79,935 and 80,767/s (+1.04%).
+
+All 13 windows passed on the way to one million open connections,
+with 250,002/s, 313 µs p99, 5.73 KiB per connection and no reconnects
+or errors in the selected window. The previous pass recorded 295 µs.
+
+### Static files at the gateway
+
+The first HTTP/2 gateway check fell 13.3% at 1,024 connections. After
+seven samples per build both versions showed a wide range. Both were
+within 0.3% of morojs on the average of the two size medians. Reusing
+open files from the read-only mount, as in the production stack,
+helped both gateways. This affects only the static alias. File entries
+are valid for one second and removed after a minute of inactivity.
+
+These are four-run medians against the same staged server with the
+original nginx configuration. Two blocks reversed the order and gave
+each size six seconds per run.
+
+| Gateway | Connections | Original /s | Reuse /s | Rate change | nginx CPU change per request |
+|---|---:|---:|---:|---:|---:|
+| HTTP/2 | 512 | 60,272 | 63,404 | +5.20% | −5.04% |
+| HTTP/2 | 1,024 | 56,145 | 65,416 | +16.51% | −14.71% |
+| HTTP/3 | 64 | 54,735 | 55,811 | +1.97% | −2.13% |
+| HTTP/3 | 256 | 55,930 | 57,594 | +2.98% | −2.79% |
+
+The HTTP/2 ranges at 1,024 overlapped. At 512 all four runs with reuse
+beat all four without. Each of the four configurations passed 205
+checks on the TCP listener including identity, gzip, ranges,
+conditional responses, replacement and removal. HTTP/2 and HTTP/3
+timed requests completed with no errors.
+
+In the separate local comparison with morojs, two trials per size and
+build, the mean of the two size medians was 67,607 against 61,858/s
+on HTTP/2 (+9.29%) and 56,978 against 55,056/s on HTTP/3 (+3.49%).
+These results use the gateway configurations at e8df900, with the
+same staged server as the direct comparisons above.
+
+## The entry as released (2026-12-13)
+
+HttpArena's entries are declared `mode: standard`: the framework's
+defaults, and only the settings its own production guide recommends. Four
+things the two sections above measured are outside that, and the released
+entries do not have them:
+
+- five workers on the HTTP/1 TLS listener when eight CPUs are seen. No
+  profile on HttpArena's machine gives the server eight CPUs (the database
+  profiles give 32, the rest 64), so the rule could only ever change a
+  local number: it is where the 17% on JSON over TLS above came from;
+- `MOJO_HTTP_DELAY_ACK=1` in the images;
+- the build option `-D MOJO_HTTP_AWSLC_SHA1=1`;
+- nginx's `open_file_cache` on the static mount, which serves a replaced
+  file's old bytes for up to a second.
+
+The library keeps the delayed-ACK setting and the SHA-1 option, off unless
+asked for. The entry with Caddy at the edge is gone as well: it ran the two
+gateway profiles at a quarter to a half of nginx's rate.
+
+What that leaves, measured with HttpArena's own driver at `e5ffc442`
+(gcannon 0.16.1), main at `85fedd4` against the released entry, two passes
+each in the order new, main, main, new. Server on CPUs 0-7 (four cores and
+their siblings), load generators on 8-15, loopback at its default MTU, host
+untuned. Requests a second, the mean of the two passes:
+
+| Profile | Connections | main | released | change |
+|---|---:|---:|---:|---:|
+| baseline | 4,096 | 1,207,782 | 1,214,344 | +0.5% |
+| limited-conn | 4,096 | 621,515 | 633,268 | +1.9% |
+| json (new upstream) | 4,096 | | 56,452 | |
+| json-comp | 4,096 | 305,018 | 307,803 | +0.9% |
+| json-comp | 16,384 | 247,052 | 248,194 | +0.5% |
+| json-tls | 4,096 | 477,592 | 479,557 | +0.4% |
+| static-tls | 1,024 | 287,530 | 285,207 | -0.8% |
+| async-db | 1,024 | 67,004 | 67,846 | +1.3% |
+| fortunes | 1,024 | 98,652 | 99,180 | +0.5% |
+| baseline-h2 | 256 | 7,048,081 | 7,063,558 | +0.2% |
+| baseline-h2 | 1,024 | 6,956,172 | 6,955,306 | 0.0% |
+| static-h2 | 256 | 1,097,206 | 1,114,943 | +1.6% |
+| static-h2 | 1,024 | 863,775 | 868,420 | +0.5% |
+| baseline-h2c | 256 | 7,711,372 | 7,704,804 | -0.1% |
+| baseline-h2c | 1,024 | 7,619,872 | 7,664,298 | +0.6% |
+| baseline-h2c | 4,096 | 7,128,423 | 6,991,413 | -1.9% |
+| json-h2c | 1,024 | 2,837,265 | 3,043,234 | +7.3% |
+| json-h2c | 4,096 | 2,619,022 | 2,749,932 | +5.0% |
+| baseline-h3 | 64 | 2,352,309 | 2,353,332 | 0.0% |
+| static-h3 | 64 | 436,498 | 440,406 | +0.9% |
+| unary-grpc | 256 | 3,808,660 | 3,801,846 | -0.2% |
+| unary-grpc | 1,024 | 3,723,048 | 3,701,627 | -0.6% |
+| unary-grpc-tls | 256 | 3,640,688 | 3,622,997 | -0.5% |
+| unary-grpc-tls | 1,024 | 3,523,813 | 3,543,222 | +0.6% |
+| echo-ws | 512 | 1,310,249 | 1,312,505 | +0.2% |
+| echo-ws | 4,096 | 1,259,826 | 1,269,276 | +0.8% |
+| echo-ws | 16,384 | 926,938 | 947,725 | +2.2% |
+| echo-ws-pipeline | 512 | 18,531,748 | 18,921,952 | +2.1% |
+| echo-ws-pipeline | 4,096 | 17,732,813 | 18,309,350 | +3.3% |
+| echo-ws-pipeline | 16,384 | 12,951,979 | 13,597,860 | +5.0% |
+| echo-ws-limited | 512 | 648,573 | 647,013 | -0.2% |
+| echo-ws-limited | 4,096 | 618,625 | 618,219 | -0.1% |
+
+Thirty-one settings: the median change is +0.5%. The one below -1% is
+baseline-h2c at 4,096, where one of the released entry's two passes read 4%
+under the other. The gains are where the library changed: the HPACK slots
+(json-h2c) and the one-pass frame decoder (pipelined echo). JSON over TLS,
+limited connections and short-lived WebSockets are level with main: their
+gains above were the four settings.
+
+Peak memory fell where WebSockets are held: echo at 4,096 connections 167
+to 125 MiB, connections of ten messages 108 to 64 MiB at 512 and 202 to
+140 MiB at 4,096 (means of the two passes). JSON over TLS, 192 to 182 MiB.
+
+Fixed rates, each pass: latency-1m 7.17 and 7.17 us of CPU a request on
+main with p99 9.1 and 9.7 ms, 7.15 and 7.15 us released with p99 10.1 and
+9.7 ms; 8gbit 47.7 and 46.4 us on main, 46.3 and 46.3 us released, p99 263
+and 277 us against 267 and 260; latency-10k 45.2 and 45.7 us against 46.2
+and 45.2. The wider p99 at a million requests a second that the section
+above left open does not show as a difference between the two here: on
+these eight CPUs both run at nine to ten milliseconds.
+
+The proxied profiles, both entries on the same twelve CPUs split in each
+one's own proportions (main: nginx 5, Redis 1, authsvc 2, server 4;
+released: 7, 1, 2, 2), load generators and PostgreSQL on the other four:
+
+| Profile | Connections | main | released | change |
+|---|---:|---:|---:|---:|
+| gateway-64 | 512 | 65,704 | 70,255 | +6.9% |
+| gateway-64 | 1,024 | 30,203 | 30,757 | +1.8% |
+| gateway-h3 | 64 | 123,614 | 124,438 | +0.7% |
+| gateway-h3 | 256 | 117,666 | 116,900 | -0.7% |
+| production-stack | 256 | 58,662 | 101,580 | +73.2% |
+| production-stack | 1,024 | 48,086 | 87,107 | +81.2% |
+
+No response was a 5xx in any run. The production stack's gain is its
+configuration on equal CPUs: the larger share for nginx, a request limit
+that no longer closes busy connections, upstream connections retired before
+the server's idle timeout, one pipelined Redis connection a worker. Its
+split for the 64-CPU machine (36, 2, 10, 16) is still an estimate: nothing
+here has 64 CPUs.
+
+Not in this comparison: `async` and `uneven-con` (more connections than this
+host's untuned port range) and `connections-1m` (its own tool).
+
+### The compliance suites
+
+HttpArena's opt-in protocol suites, run here with its `scripts/spec.sh`
+against the released entry (the `/spec` route they call is in the entry's
+server; its validator checks the route on 8080, 8443 and 8082: 161 checks
+pass with it, none fail):
+
+| Suite | Tool | Passed | What missed |
+|---|---|---:|---|
+| HTTP/1.1 | Http11Probe `d91311d` | 169 of 170 | A chunk size of more than fifteen hex digits is answered 413 and the connection closed; the probe wants 400. |
+| HTTP/2 | h2spec 2.6.0 | 145 of 146 | An invalid preface on the cleartext port, which also speaks HTTP/1.1, is answered as the HTTP/1.1 request it then is. On the TLS port the case passes. |
+| WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. |
+| HTTP/3 | h3spec v0.1.15 | 54 of 85 | The server refuses or ignores what it should, but does not close with the error the standard names: eight transport cases (reserved bits, a frame on a stream of the wrong kind, a packet with no frames) and twenty-three HTTP/3 and QPACK ones (malformed requests answered instead of reset, critical streams, push identifiers). |
+
+The entry subscribes to the first two. The other two are work to do, and
+each is one thing: close the TCP connection ourselves once a failed
+WebSocket's close frame is out, and give HTTP/3's and QUIC's refusals
+their error codes.
+
+### The resilience suite
+
+HttpArena's opt-in attacks (`scripts/resilience.sh`), each against a fresh
+container held to 4 GiB and two CPUs, here with 20,000 attacking
+connections where its own machine uses 32,768 (this host's port range is
+untuned). Thirty-two of the thirty-seven it could run were survived: the
+server kept answering its liveness probe, memory stayed bounded, nothing
+hung or crashed. Among them every HTTP/2 flood (CONTINUATION, HPACK bomb,
+rapid reset, settings, ping, empty frames), the header and chunk-extension
+floods, slow bodies and headers, the TLS handshake flood, the abort storm
+and descriptor exhaustion.
+
+Five ended with the container out of memory:
+
+| Attack | What it does |
+|---|---|
+| slow-read | asks for responses and does not read them |
+| pipelining-flood | sends requests one after another and does not read the answers |
+| window-stall | HTTP/2 streams whose flow-control window is never opened |
+| tiny-chunk-flood | request bodies in one-byte chunks on every connection |
+| ws-fragment-bomb | WebSocket messages in fragments that never finish |
+
+They are one gap seen five ways. What a connection may hold is bounded (a
+send queue, a body's limit, a message's limit), and the bounds are
+generous; nothing bounds what all of a worker's connections hold together,
+so twenty thousand connections each within its own limit pass 4 GiB. A
+budget for buffered bytes across a worker, with reading stopped or the
+slowest connections closed when it is spent, is the work to do. The entry
+does not opt into the suite until then. Six more attacks need a `/parse`
+route the entry does not have yet (decompression, hash collisions, JSON
+nesting and big numbers, multipart).

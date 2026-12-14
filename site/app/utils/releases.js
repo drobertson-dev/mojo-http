@@ -4,7 +4,7 @@ const highlights = {
   unreleased: {
     title: 'Unreleased changes',
     points: [],
-    guide: ['HTTP/3', '/docs/protocols#http3-rfc-9114-and-qpack-rfc-9204'],
+    guide: ['JSON dictionaries', '/docs/api#dictionaries'],
   },
   '0.0.7': {
     title: 'Lighter connections and faster templates',

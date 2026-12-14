@@ -90,6 +90,7 @@ from mojo_http.net.transport import (
 )
 from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
 from mojo_http.platform.fs import pread
+from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_setsockopt_int
 from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
@@ -496,6 +497,8 @@ struct ServerCtx(Movable):
     """Stops and frees this worker's application instance."""
     var response_hook: ResponseHook
     var head_hook: HeadHook
+    var delay_ack: Bool
+    """On Linux, start plain TCP in request/reply mode (MOJO_HTTP_DELAY_ACK)."""
     var head_hooks: Bool
     """The application's `on_head`, and whether this worker's instance asked
     for it (`App.head_hook`): then every request it is asked about has
@@ -558,6 +561,7 @@ struct ServerCtx(Movable):
         self.app_drop = _no_app_drop
         self.response_hook = _no_hook
         self.head_hook = _no_head_hook
+        self.delay_ack = False
         self.head_hooks = False
         self.client_cert = no_client_certificate
         self.stats = 0
@@ -602,9 +606,8 @@ comptime EXT_OTHER = 2
 """`Conn.ext_connect`: an extended CONNECT for another protocol."""
 
 comptime UPGRADE_READ = 4096
-"""The most a WebSocket reads at once: its connection's input buffer has room for
-this behind the handshake's head from the start (`_begin_task`), and is never
-grown, because the handler's views of that head must stay where they are."""
+"""Room to reserve for frames behind the handshake. Reads stay in this
+buffer so the handler can keep its views of the request head."""
 comptime _NEED_FLUSH = -(1 << 59)
 """`_recv` result: it would wait for input while responses are pending."""
 comptime _COALESCE_MAX = 64 * 1024
@@ -1025,6 +1028,14 @@ def conn_return_buffers(c: ConnPtr):
         pool.give(_buf(c[].body_buf)[])
 
 
+def _ack_partial(c: ConnPtr):
+    """A peer using Nagle may hold back the tail until we ACK the prefix.
+    Ask Linux to send that ACK now if there is one pending."""
+    comptime if CompilationTarget.is_linux():
+        if _ctx(c[].ctx)[].delay_ack:
+            _ = sys_setsockopt_int(Int32(src_at(c[].src)[].fd), IPPROTO_TCP, TCP_QUICKACK, 1)
+
+
 def _recv(c: ConnPtr, want: Int) -> Int:
     """Read into the input buffer: bytes read, 0 at EOF, IO_PENDING, or an
     error code. Waits (with the connection's deadline) when the transport
@@ -1047,6 +1058,10 @@ def _recv(c: ConnPtr, want: Int) -> Int:
         c[].inbuf.commit(n)
         return n
     if n == WANT_READ:
+        # A WebSocket keeps the head even between messages. Its decoder
+        # decides when a frame is incomplete.
+        if c[].ws == 0 and c[].inbuf.readable() > 0:
+            _ack_partial(c)
         if c[].out.readable() > 0:
             return _NEED_FLUSH
         return io_begin_wait[False](c[].src, c[].deadline)
@@ -1922,10 +1937,17 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         c[].inbuf.reserve(32 * 1024)
     elif c[].watch_off:
         # A WebSocket's handshake (`_head_arrived`): the same, for its frames.
-        # Its reads are UPGRADE_READ bytes at most, behind what isn't decoded
-        # yet, which is never more than a frame's header (websocket.mojo).
-        # With 32 KiB asked for, every WebSocket's buffer was 64.
-        c[].inbuf.reserve(UPGRADE_READ + 64)
+        # _take consumes the payload as it arrives, keeping at most a
+        # partial frame header behind the request before the next read.
+        # Match the size we give back at close. Growing a small head in
+        # place left a full pool of frame buffers that no upgrade took.
+        if c[].inbuf.writable() < UPGRADE_READ + 64:
+            ref pool = exec_at(_ctx(c[].ctx)[].executor)[].io.bufs
+            var frames = ByteBuf(0)
+            pool.take(frames, c[].inbuf.readable() + UPGRADE_READ + 64, reach=0)
+            frames.append(c[].inbuf.read_ptr(), c[].inbuf.readable())
+            swap(c[].inbuf, frames)
+            pool.give(frames)
     if c[].body_done:
         c[].req_end = end
     else:

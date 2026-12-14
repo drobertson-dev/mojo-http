@@ -56,6 +56,7 @@ from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.server import Response
 from std.math import floor, log10
 from std.os import abort
+from std.sys import size_of
 
 from .rules import (
     HIGH,
@@ -119,6 +120,8 @@ comptime K_WRITABLE = 16
 comptime K_FLATTEN = 17
 comptime K_TIME = 18
 comptime K_TIMEDELTA = 19
+comptime K_DICT = 20
+"""A `Dict[String, V]` itself: read and written as `Map[V]` is."""
 
 comptime MAX_DEPTH = 256
 """Nesting levels `decode` follows (Python's own JSON decoder stops near
@@ -135,6 +138,28 @@ with `...` after it."""
 comptime MAX_DETAIL = 256 * 1024
 """The bytes of a 422's body: the errors that fit, in order. Without it a
 body of small bad items was answered with forty times its size."""
+
+
+comptime _DictEntries[T: Iterable] = reflect[T.IteratorType[ImmutAnyOrigin]].field_types()[0]
+"""For a `Dict`, the iterator over its entries. The standard library gives
+generic code no name for a Dict's value type, so the codec finds it where the
+Dict keeps it: the iterator over its keys (what `Iterable` names) holds the
+iterator over its entries, and an entry's fields are its hash, its key and
+its value. Every use ends in a comparison of the Dict with
+`Dict[String, V]` for the type found (`_string_dict`, which `kind` asserts),
+so a standard library laid out otherwise fails to compile; it cannot read
+the wrong type."""
+
+
+def _string_dict[T: Iterable]() -> Bool:
+    """Whether `T` is `Dict[String, V]` with the default hasher, for a `V`
+    the codec can hold; evaluated at compile time."""
+    comptime EI = _DictEntries[T]
+    comptime if conforms_to(EI, Iterator):
+        comptime V = reflect[EI.Element].field_types()[2]
+        comptime if conforms_to(V, Copyable & Deinitable):
+            return T == Dict[String, V]
+    return False
 
 
 def kind[T: AnyType]() -> Int:
@@ -181,6 +206,9 @@ def kind[T: AnyType]() -> Int:
         # value type, but another StrMap could be laid out otherwise.
         comptime assert T == Map[T.Value], "mojo_http.api: Map is the one StrMap the JSON codec reads"
         return K_MAP
+    elif base == "Dict" and conforms_to(T, Iterable):
+        comptime assert _string_dict[T](), "mojo_http.api: a Dict the JSON codec reads is Dict[String, V] (string keys, the default hasher, V Copyable)"
+        return K_DICT
     elif reflect[T].is_struct() and not name.startswith("SIMD["):
         return K_MODEL
     return K_OTHER
@@ -251,6 +279,12 @@ def zero[T: AnyType](addr: Int):
         put(addr, T(0))
     elif K == K_MAP and conforms_to(T, StrMap):
         put(addr, T())
+    elif K == K_DICT and conforms_to(T, Iterable):
+        comptime EI = _DictEntries[T]
+        comptime if conforms_to(EI, Iterator):
+            comptime V = reflect[EI.Element].field_types()[2]
+            comptime if conforms_to(V, Copyable & Deinitable):
+                put(addr, Dict[String, V]())
     elif K == K_DATE:
         put(addr, Date(1970, 1, 1))
     elif K == K_DATETIME:
@@ -554,6 +588,21 @@ def _append_text[V: Writable](v: V, mut out: ByteBuf):
     out.append_str(String('"', v, '"'))
 
 
+def _encode_dict[V: Copyable & Deinitable](ref d: Dict[String, V], mut out: ByteBuf):
+    """A `Map`'s or a `Dict`'s entries as a JSON object, in the order they
+    were put in."""
+    out.append_byte(0x7B)  # {
+    var first = True
+    for entry in d.items():
+        if not first:
+            out.append_byte(0x2C)  # ,
+        first = False
+        write_string_bytes(entry.key, out)
+        out.append_byte(0x3A)  # :
+        encode_bytes(entry.value, out)
+    out.append_byte(0x7D)  # }
+
+
 @always_inline
 def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """Append `v` as JSON to `out`.
@@ -634,17 +683,13 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
         _append_text(Pointer[TimeDelta, ImmUntrackedOrigin](unsafe_from_address=a)[], out)
     elif K == K_MAP and conforms_to(T, StrMap):
         # T is Map[T.Value] (`kind` checks it).
-        ref m = Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[]
-        out.append_byte(0x7B)  # {
-        var first = True
-        for entry in m.items.items():
-            if not first:
-                out.append_byte(0x2C)  # ,
-            first = False
-            write_string_bytes(entry.key, out)
-            out.append_byte(0x3A)  # :
-            encode_bytes(entry.value, out)
-        out.append_byte(0x7D)  # }
+        _encode_dict(Pointer[Map[T.Value], ImmUntrackedOrigin](unsafe_from_address=a)[].items, out)
+    elif K == K_DICT and conforms_to(T, Iterable):
+        comptime EI = _DictEntries[T]
+        comptime if conforms_to(EI, Iterator):
+            comptime V = reflect[EI.Element].field_types()[2]
+            comptime if conforms_to(V, Copyable & Deinitable):
+                _encode_dict(Pointer[Dict[String, V], ImmUntrackedOrigin](unsafe_from_address=a)[], out)
     elif K == K_MODEL:
         out.append_byte(0x7B)  # {
         encode_fields_bytes(v, out)
@@ -2634,6 +2679,15 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
         _decode_int_choice[T](r, addr, start, c)
     elif K == K_MAP and conforms_to(T, StrMap):
         _decode_map[T](r, addr, start, c)
+    elif K == K_DICT and conforms_to(T, Iterable):
+        comptime EI = _DictEntries[T]
+        comptime if conforms_to(EI, Iterator):
+            comptime V = reflect[EI.Element].field_types()[2]
+            comptime if conforms_to(V, Copyable & Deinitable):
+                # A Map is its Dict and nothing else, so what `_decode_map`
+                # puts at the address is the Dict.
+                comptime assert size_of[Map[V]]() == size_of[Dict[String, V]](), "mojo_http.api: Map holds more than its Dict"
+                _decode_map[Map[V]](r, addr, start, c)
     elif K == K_CHOICE and conforms_to(T, Choice):
         _decode_choice[T](r, addr, start, c)
     elif K == K_FIELD and conforms_to(T, ModelField):

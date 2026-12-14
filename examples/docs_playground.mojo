@@ -11,7 +11,7 @@ from std.os import getenv
 from std.os.path import isfile
 from std.sys import argv
 
-from mojo_http.api import Map, to_json
+from mojo_http.api import to_json
 from mojo_http.http import Request, Response, Router, Static, serve
 from mojo_http.platform.clock import monotonic_ns
 
@@ -40,15 +40,15 @@ def hello(req: Request, res: Response):
 
 @fieldwise_init
 struct Board(Copyable):
-    var scores: Map[Int]
+    var scores: Dict[String, Int]
 
 
 def scores(req: Request, res: Response):
     var start = monotonic_ns()
-    var points: Dict[String, Int] = {"Ada": 42}
-    points["Lin"] = 17
+    var board = Board({"Ada": 42})
+    board.scores["Lin"] = 17
     res.header("Content-Type", "application/json")
-    res.text(to_json(Board(points^)))
+    res.text(to_json(board))
     timing(req, res, start)
 
 

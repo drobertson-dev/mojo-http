@@ -94,16 +94,17 @@ provides a reference for [compatibility checks](#compatibility-with-fastapi).
 
 ## Models
 
-A model is a struct whose fields have supported types:
-- `String`, `Int`, `Float64`, `Bool`;
-- `Date`, `DateTime`, `Time`, `TimeDelta`, `UUID` (below);
-- `List[T]`, `Optional[T]`;
-- `Enum`, `OneOf`, `IntEnum`, `IntOneOf` (below), `Map[T]` (a JSON
-  object of string keys), and `Field` (defaults and constraints);
-- other models.
+A model is a struct. Its fields can use any of these types.
 
-It needs no trait and no code: reflection reads its fields. A model has at
-most 64 fields; any other field type is a compile-time error.
+- `String`, `Int`, `Float64` and `Bool`
+- `Date`, `DateTime`, `Time`, `TimeDelta` and `UUID`
+- `List[T]`, `Optional[T]` and [`Dict[String, T]`](#dictionaries)
+- `Enum`, `OneOf`, `IntEnum` and `IntOneOf` for choices
+- `Field` for defaults and constraints
+- Other models
+
+Mojo HTTP reads up to 64 fields at compile time. Unsupported field types
+produce a compiler error.
 
 **Required and optional fields.** An `Optional` field may be absent, and is
 then `None`; any other field is required. Pydantic needs `= None` for this,
@@ -136,43 +137,49 @@ struct Shirt(Copyable):
 
 ### Dictionaries
 
-Use a Mojo `Dict` for ordinary lookups and updates. A dictionary literal
-works here just as it does in Python.
+Use `Dict[String, T]` for a JSON object, just as you would use
+`dict[str, T]` in FastAPI. The keys must be strings. The value type
+determines how Mojo HTTP validates each entry.
+
+**Available on `main`.** This support is newer than v0.0.7. On v0.0.7
+use `Map[T]` from `mojo_http.api` for JSON fields.
 
 ```mojo
 from std.collections import Dict
-from mojo_http.api import Map, from_json, to_json
+from mojo_http.api import from_json, to_json
 
 
 @fieldwise_init
 struct Board(Copyable):
-    var scores: Map[Int]
+    var scores: Dict[String, Int]
 
 
 def main() raises:
-    var scores: Dict[String, Int] = {"mojo": 41}
-    scores["mojo"] += 1
-    var board = Board(scores^)
-    print(to_json(board))
-    var back = from_json[Board]('{"scores":{"mojo":42}}')
-    print(back.scores["mojo"])
+    var board = Board({"Ada": 41})
+    board.scores["Ada"] += 1
+    board.scores["Lin"] = 17
+    var text = to_json(board)
+    print(text)
+    var back = from_json[Board](text)
+    print(back.scores["Ada"])
 ```
 
-The first line of output is `{"scores":{"mojo":42}}`. Reading the JSON
-back gives you the integer `42`.
+```text
+{"scores":{"Ada":42,"Lin":17}}
+42
+```
 
-For a **typed JSON field**, use `Map[Int]` for the equivalent of
-`dict[str, int]`. The current JSON codec and OpenAPI generator use
-`Map[T]` to identify the value type. Passing `scores^` to `Board` moves
-the dictionary into that field. You can still use indexing, assignment,
-`in` and `len`, or access the underlying `Dict[String, Int]` through
-`board.scores.items`.
+A dictionary can also be the entire request or response body, an
+optional field or an element of a list. For example, use
+`Dict[String, List[String]]` to group tags by name.
 
-- Use `Map[List[String]]` for an object whose values are lists of strings.
-- Repeated keys keep the last value. Keys keep their insertion order.
-- If the input is not an object, validation reports `dict_type`. A bad
-  value identifies its key, for example `["body", "scores", "mojo"]`.
-- OpenAPI describes the value type under `additionalProperties`.
+- Keys keep their insertion order. A repeated key keeps the last value.
+- A non-object input produces `dict_type`. An invalid score for Ada
+  points to `["body", "scores", "Ada"]`.
+- OpenAPI describes `scores` as an object with
+  `"additionalProperties": {"type": "integer"}`.
+
+Existing `Map[T]` fields continue to work and have the same JSON schema.
 
 ### Dates, times and UUIDs
 
@@ -998,7 +1005,7 @@ and message, and the input:
 - **Size.** Each error repeats what the client sent, so a 422 is bounded
   whatever the body's size: an input longer than 4 KiB is left out of its
   error (the error has no `input`, as Pydantic's has none without
-  `include_input`); a `Map`'s key in a location is cut at 256 bytes, with
+  `include_input`); a dictionary key in a location is cut at 256 bytes, with
   `...` after it; and the body holds the errors that fit in 256 KiB, in
   order, the rest left out. FastAPI bounds none of these.
 - **What is held while a body is decoded** is bounded the same way: the
@@ -1006,7 +1013,7 @@ and message, and the input:
   items past that are still read (malformed JSON is malformed wherever
   it is) but neither their errors nor their values are kept, since the
   request has failed. The answer is the one every error held would
-  give, byte for byte, with one exception: a `Map` whose errors have
+  give, byte for byte, with one exception: a dictionary whose errors have
   passed 256 KiB is not looked at again, so a key of it that comes a
   second time after that point keeps the errors of its earlier value
   where Pydantic would report its last value's. JSON written by a
@@ -1255,7 +1262,7 @@ with [uv](https://docs.astral.sh/uv/). See the
 | `"0__3"` as an integer | 3: Pydantic drops a run of underscores with the leading zeros (it refuses `"1__3"`) | `int_parsing` |
 | `NaN`, `Infinity` in a JSON body, or a body whose first two bytes hold a NUL | read: Python's json takes them, and the NUL for UTF-16 or UTF-32 | malformed JSON: JSON is UTF-8, and has no such tokens |
 | a response or 422 holding infinity, NaN or a lone surrogate (`"\ud800"`) | 500: FastAPI can't write it | the 422, or the response, with U+FFFD for the surrogate |
-| a lone surrogate in the key of a `Map` (`{"\ud800a": 1}`) | written back as three bytes that aren't UTF-8 | U+FFFD for the surrogate, as everywhere else |
+| a lone surrogate in a dictionary key (`{"\ud800a": 1}`) | written back as three bytes that aren't UTF-8 | U+FFFD for the surrogate, as everywhere else |
 | a text part where a file is expected | `"Value error, Expected UploadFile, received: <class 'str'>"`, and `ctx` `{"error":{}}` | the same error without the Python class or the empty `ctx` (`received text`) |
 | HEAD on a GET route | 405 | 200 (RFC 9110 asks for HEAD wherever GET works) |
 | a 204 | `Content-Type: application/json` on the empty body | no Content-Type |

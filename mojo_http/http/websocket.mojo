@@ -129,6 +129,8 @@ payload bytes sent (compressed, if they were), and `complete` if the
 handler returned 0 and the connection (the stream) didn't fail.
 """
 
+from std.ffi import external_call
+from std.sys import get_defined_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
@@ -155,7 +157,7 @@ from .server import (
     Request,
     S_CLOSE,
     S_WS_CLOSE,
-    UPGRADE_READ,
+    _ack_partial,
     _begin_response,
     _conn,
     _ctl,
@@ -192,7 +194,9 @@ comptime _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+
 #
 # SHA-1 here only derives the accept value from the client's key (RFC 6455,
 # 4.2.2); it protects nothing, so it is written here rather than linking
-# AWS-LC into servers that don't use TLS.
+# AWS-LC into servers that don't use TLS. Builds already linked with
+# AWS-LC can select its hardware-accelerated digest for the handshake
+# with -D MOJO_HTTP_AWSLC_SHA1=1. Both paths hash the key and the GUID.
 
 
 @always_inline
@@ -290,11 +294,19 @@ def base64(p: Int, n: Int) -> String:
 def accept_value(key: StringSpan) -> String:
     """Sec-WebSocket-Accept for a client's Sec-WebSocket-Key."""
     var s = String(key, _GUID)
-    var d = sha1(Int(s.unsafe_ptr()), s.byte_length())
-    _ = s
-    var b = base64(Int(d.unsafe_ptr()), len(d))
-    _ = d^
-    return b^
+    comptime if get_defined_int["MOJO_HTTP_AWSLC_SHA1", 0]() != 0:
+        var digest = Array[UInt8, 20](fill=0)
+        _ = external_call["SHA1", Int](Int(s.unsafe_ptr()), s.byte_length(), Int(digest.unsafe_ptr()))
+        _ = s
+        var value = base64(Int(digest.unsafe_ptr()), 20)
+        _ = digest
+        return value^
+    else:
+        var d = sha1(Int(s.unsafe_ptr()), s.byte_length())
+        _ = s
+        var b = base64(Int(d.unsafe_ptr()), len(d))
+        _ = d^
+        return b^
 
 
 def _b64_char(b: Int) -> Bool:
@@ -397,15 +409,6 @@ def _same_bytes(a: Int, an: Int, b: Int, bn: Int) -> Bool:
     return True
 
 
-def _field_count(req: Request, name: StringSpan) -> Int:
-    var n = 0
-    for i in range(req.header_count()):
-        var nm = req.header_name(i)
-        if eq_ignore_case(Int(nm.unsafe_ptr()), nm.byte_length(), name):
-            n += 1
-    return n
-
-
 def _protocols(req: Request, found: Int, fn_len: Int, mut offered: List[Int]) -> Bool:
     """Collect the offered subprotocols (address, length) into `offered`.
     False for an invalid offer: an element that isn't a token, a repeated
@@ -454,7 +457,7 @@ def _tunnel(c: ConnPtr) -> Bool:
     return c[].h2_slot >= 0 or c[].h3 != 0
 
 
-def _check(c: ConnPtr, req: Request) -> Int:
+def _check(c: ConnPtr, req: Request, mut key: Int) -> Int:
     """0 if the request is a valid opening handshake, else the status to
     answer: 426 for another protocol version, 400 otherwise (also for a
     repeated key or version field, or an invalid subprotocol offer). Over
@@ -474,16 +477,33 @@ def _check(c: ConnPtr, req: Request) -> Int:
             return 400
     elif not is_upgrade(req) or not c[].body_done:
         return 400
-    if _field_count(req, "sec-websocket-version") != 1:
-        return 400 if _field_count(req, "sec-websocket-version") > 1 else 426
-    var v = req.header("sec-websocket-version")
+    # Find the mandatory singleton fields together. Remember the key's
+    # index for the response. Parse offers only when one is present.
+    var version = -1
+    var protocols = False
+    for i in range(req.header_count()):
+        var name = req.header_name(i)
+        var p = Int(name.unsafe_ptr())
+        var n = name.byte_length()
+        if eq_ignore_case(p, n, "sec-websocket-version"):
+            if version >= 0:
+                return 400
+            version = i
+        elif not tunnel and eq_ignore_case(p, n, "sec-websocket-key"):
+            key = i if key == -1 else -2
+        elif eq_ignore_case(p, n, "sec-websocket-protocol"):
+            protocols = True
+    if version < 0:
+        return 426
+    var v = req.header_value(version)
     if not eq_ignore_case(Int(v.unsafe_ptr()), v.byte_length(), "13"):
         return 426
-    if not tunnel and (_field_count(req, "sec-websocket-key") != 1 or not _key_ok(req.header("sec-websocket-key"))):
+    if not tunnel and (key < 0 or not _key_ok(req.header_value(key))):
         return 400
-    var offered = List[Int]()
-    if not _protocols(req, 0, 0, offered):
-        return 400
+    if protocols:
+        var offered = List[Int]()
+        if not _protocols(req, 0, 0, offered):
+            return 400
     return 0
 
 
@@ -1022,27 +1042,9 @@ def _control(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
     return ERR_CLOSED
 
 
-comptime _REFILL_MIN = 512
 comptime _KEEP_MAX = 16 * 1024
 """A message buffer larger than this is freed once its message is done with,
 not kept for the next."""
-
-
-@always_inline
-def _refill(c: ConnPtr) -> Int:
-    """How much a read for more frames asks for: UPGRADE_READ at most, and never
-    more than the input buffer has room for. That buffer keeps the handshake's
-    head for the whole session, with views of it in the handler's hands, so it
-    is given its room once (`_begin_task`) and a read must not grow it. With
-    every frame so far decoded, the read asks for what the transport has in
-    hand, when it can say (io_uring)."""
-    var room = min(UPGRADE_READ, c[].inbuf.writable())
-    if c[].raw_pos < c[].inbuf.end:
-        return room
-    var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
-    if queued < 0:
-        return room
-    return min(room, max(queued, _REFILL_MIN))
 
 
 def _compact(c: ConnPtr):
@@ -1084,6 +1086,34 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
             var op = b0 & 0x0F
             var fin = (b0 & 0x80) != 0
             var n7 = b1 & 0x7F
+            # A whole short message is already here. The first byte checks
+            # FIN, RSV and opcode together. Copy into the message buffer
+            # while unmasking, without setting up a partial frame.
+            if (
+                not discard
+                and (b0 == 0x81 or b0 == 0x82)
+                and b1 >= 128
+                and n7 <= 125
+                and avail >= 6 + n7
+                and w[].opcode == 0
+                and n7 <= w[].max_message
+                and not w[].deflate
+            ):
+                var key_at = base + pos + 2
+                var src = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=key_at + 4)
+                var key = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=key_at)
+                w[].msg.clear()
+                w[].msg.reserve(n7)
+                var dst = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=w[].msg.write_ptr())
+                for j in range(n7):
+                    dst[unsafe_offset=j] = src[unsafe_offset=j] ^ key[unsafe_offset=j & 3]
+                w[].msg.commit(n7)
+                pos += 6 + n7
+                if op == WS_TEXT and not utf8_valid(w[].msg.read_ptr(), n7):
+                    r = _fail(c, w, 1007)
+                else:
+                    r = op
+                break
             var rsv = b0 & 0x70
             # RSV1 marks a compressed message, on its first frame only
             # (RFC 7692, 6): never on a continuation or a control frame.
@@ -1184,7 +1214,11 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
         r = kind
         break
     c[].raw_pos = pos
-    _compact(c)
+    # A burst of messages can share a read. Leave the tail where the
+    # next receive will find it instead of moving it after every message.
+    # Make room before refilling. Tunnels can get DATA between receives.
+    if r <= 0 or _tunnel(c) or pos == end:
+        _compact(c)
     return r
 
 
@@ -1261,7 +1295,8 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
             return 0  # already accepted
         if c[].head_out or c[].send_busy:
             return ERR_BUSY  # the response was already committed
-        var bad = _check(c, Request(h, g))
+        var key = -1
+        var bad = _check(c, Request(h, g), key)
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED
@@ -1298,16 +1333,19 @@ def _accept_step(h: Int, g: Int, proto: Int, pn: Int, resumed: Bool) -> Int:
         c[].keep_alive = False
         c[].head_hook = False  # (a handshake is not a response for `on_head`)
         c[].head_out = True
+        # The 101 becomes stream_out for the life of this socket. Start
+        # small for the usual handshake and grow for extra fields or frames.
+        if c[].out.cap == 0:
+            exec_at(cx[].executor)[].io.bufs.take(c[].out, 256, reach=0)
         _begin_response(c, 101)
         c[].out.append_str("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-        c[].out.append_str(accept_value(Request(h, g).header("sec-websocket-key")))
+        c[].out.append_str(accept_value(Request(h, g).header_value(key)))
         c[].out.append_str("\r\n")
         _answer_fields(Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin](), proto, pn, w, offer)
         c[].out.append(c[].resp_headers.read_ptr(), c[].resp_headers.readable())
         c[].out.append_str("\r\n")
         c[].stream_out.clear()
-        c[].stream_out.append(c[].out.read_ptr(), c[].out.readable())
-        c[].out.clear()
+        swap(c[].stream_out, c[].out)
         w[].send_deadline = deadline_after(_now_ns(c), cx[].write_ns)
     c[].deadline = _ws(c)[].send_deadline
     var r = _send_buf(c, Pointer(to=c[].stream_out).unsafe_origin_cast[MutUntrackedOrigin]())
@@ -1389,7 +1427,14 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
             if not c[].send_busy:
                 _try_flush(c, w)
             return ERR_CLOSED
-        var r = _take(c, w, False)
+        var r = 0
+        if c[].raw_pos < c[].inbuf.end:
+            r = _take(c, w, False)
+        else:
+            # Nothing to decode, but the read below still needs the room `_take`
+            # leaves: a handshake that came with a body its handler read in pieces
+            # can reach here with the buffer full to its end.
+            _compact(c)
         if c[].stream_out.readable() > 0 and not c[].send_busy:
             if r == 0 or _tunnel(c):
                 _try_flush(c, w)  # before reading again: replies, pongs, our close
@@ -1413,7 +1458,11 @@ def _receive(c: ConnPtr, w: _WsPtr, h: Int, g: Int) -> Int:
         elif c[].h3 != 0:
             got = h3_ws_input(Int(c), w[].msg_deadline)
         else:
-            got = _recv(c, _refill(c))
+            # _compact left space behind the handshake. _recv uses the
+            # whole free tail, so the bytes queued need no separate probe.
+            got = _recv(c, c[].inbuf.writable())
+            if got == IO_PENDING and w[].msg_deadline > 0:
+                _ack_partial(c)
             if got == IO_PENDING and c[].stream_out.readable() > 0 and not c[].send_busy:
                 _wake_for_room(c)  # what the socket didn't take goes once it can
         if got == IO_PENDING:
@@ -1542,7 +1591,7 @@ def ws_closing_step(c: ConnPtr) -> Int:
             # connection and lose our close frame.
             c[].inbuf.end = c[].head.head_len
             c[].raw_pos = c[].head.head_len
-        var got = _recv(c, _refill(c))
+        var got = _recv(c, c[].inbuf.writable())
         if got == IO_PENDING:
             return got
         if got <= 0:
@@ -1634,7 +1683,8 @@ struct WebSocket(TrivialRegisterPassable):
         if a == 0:
             return ERR_CLOSED
         var c = _conn(a)
-        var bad = _check(c, Request(self._h, self._g))
+        var key = -1
+        var bad = _check(c, Request(self._h, self._g), key)
         if bad != 0:
             _refuse(c, bad)
             return ERR_MALFORMED

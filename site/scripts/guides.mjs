@@ -356,7 +356,7 @@ function releaseNotes(search) {
     const path = '/changelog/' + version
     const body = text.slice(match.index + match[0].length, headings[i + 1]?.index)
     const tokens = md.parse(
-      body.replaceAll('__async def', 'async def').replace(/__await\b/g, 'await'),
+      body.replaceAll('__async def', 'async def').replaceAll('__await ', 'await '),
       {},
     )
     for (const token of tokens) if (token.children) linkTokens(token.children, 'CHANGELOG.md')

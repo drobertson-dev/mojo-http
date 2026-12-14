@@ -808,6 +808,24 @@ far. A build without the option is the same program placed as it falls, so
 the patch can be dropped at any port; it is carried while this project's
 shipped builds use it (64) and Modular's compiler has no equivalent.
 
+Patch 78 is not a repair either: it removes a warning. Mojo 1.2 reads
+`async` and `await` as the keywords `__async` and `__await` (the lexer gives
+both spellings one token) and warns on each use of the plain ones that the
+feature is experimental, with a fix-it to the prefixed form. This project's
+documentation writes `async def` and `await`, so a reader's first handler
+drew that warning on every line that had one. The parser no longer gives it
+(`ParserBase::warnIfUnprefixedAsyncSpelling` and its three calls are gone),
+and the two messages that named the prefixed spellings name the plain ones:
+an unawaited coroutine's "use 'await' to get its result", with its fix-it,
+and "remove 'async'" for a defaulted trait method. Nothing a program
+compiles to changes: the same tokens reach the same parser. Upstream's
+`mojo-parser/decls/decls_errors.mojo` expected the warning in three places
+and now holds the three plain uses with no diagnostic, which its `-verify`
+run checks; `default_trait_method_errors.mojo` has the new wording. What
+this toolchain changes about coroutines themselves is in the patches before
+this one, each with its reproduction. The warning speaks of Modular's
+release as it shipped; this patch says nothing about that release.
+
 Patch 62 keeps a suspension's body whole but does not follow a jump that
 leaves the body; a closure given to `_suspend_async` cannot raise, so Mojo
 source has no such jump.

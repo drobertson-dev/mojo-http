@@ -60,8 +60,9 @@ trait Transport:
 
     @staticmethod
     def queued(src: Int, gen: Int, state: Int) -> Int:
-        """How many bytes `recv` would give now, if the transport has them in hand
-        (io_uring's receives land before they're read); -1 if it can't say."""
+        """A size hint for the next read, or -1 if unknown. A transport
+        may count queued bytes that include framing. Always use `recv`
+        to determine readiness, the actual count and end of input."""
         ...
 
     @staticmethod

@@ -114,13 +114,16 @@ __async def goodbye(req: Request, res: Response) -> Int:
 
 
 __async def count(req: Request, res: Response) -> Int:
-    """Five messages, then returns 0: the core closes with 1000."""
+    """Five messages or a burst, then return so the core closes with 1000."""
     var ws = res.websocket()
     if __await ws.accept() != 0:
         return 0
+    var burst = req.query_int("burst", 0) == 1
+    var prefix = String("x") * 120 if burst else String("n")
+    var total = 5000 if burst else 5
     var i = 0
-    while i < 5:
-        if __await ws.send_text(String("n", i)) != 0:
+    while i < total:
+        if __await ws.send_text(String(prefix, i)) != 0:
             return 0
         i += 1
     return 0
@@ -141,11 +144,15 @@ def info_text(req: Request) -> String:
 
 __async def info(req: Request, res: Response) -> Int:
     """A cookie in the 101; the request's views still valid after it."""
+    var probe = req.header("x-probe")
     res.header("Set-Cookie", "ws=1")
     var ws = res.websocket()
     if __await ws.accept() != 0:
         return 0
     _ = __await ws.send_text(info_text(req))
+    if req.query_int("read", 0) == 1:
+        if __await ws.receive() > 0:
+            _ = __await ws.send_text(probe)
     return 0
 
 

@@ -1,18 +1,18 @@
 #!/bin/sh
-# Stage mojo-http's three entries into an HttpArena checkout:
+# Stage mojo-http's two entries into an HttpArena checkout:
 #   frameworks/mojo-http        this directory's server, launcher, template,
 #                               meta.json and the entry's README (ENTRY.md);
 #   frameworks/mojo-http_nginx  nginx/: the gateway profiles and production-stack,
-#                               nginx at the edge;
-#   frameworks/mojo-http_caddy  caddy/: the gateway profiles, Caddy at the edge.
-# The two stacks build their server from ../mojo-http, so all three are staged.
+#                               nginx at the edge.
+# The stack builds its server from ../mojo-http, so both are staged. An
+# earlier form had a third, frameworks/mojo-http_caddy: a staging removes it.
 #
 #   sh bench/httparena/prepare.sh /path/to/HttpArena [COMMIT]
 #       To measure COMMIT (default HEAD), published or not. The image's
 #       source is a `git archive` of it and its compiler comes from the
 #       archives of the toolchain it pins (those in build/toolchain/dist:
 #       `pixi run toolchain-install` leaves this platform's), both put in the
-#       build context; its Dockerfile is Dockerfile.staged. caddy's
+#       build context; its Dockerfile is Dockerfile.staged. nginx's
 #       compose.gateway-mojo.yml is staged too: this project's comparison,
 #       no profile's file.
 #
@@ -73,16 +73,13 @@ else
     [ "$STAGED" -gt 0 ] || { echo "no archive of the toolchain $COMMIT pins is in build/toolchain/dist: pixi run toolchain-install" >&2; exit 1; }
 fi
 
-mkdir -p "$FW/mojo-http_caddy/proxy" "$FW/mojo-http_nginx/proxy" "$FW/mojo-http_nginx/proxy-h3" \
-    "$FW/mojo-http_nginx/proxy-production"
-cp "$HERE/caddy/meta.json" "$HERE/caddy/README.md" "$HERE/caddy/compose.gateway.yml" \
-    "$HERE/caddy/compose.gateway-h3.yml" "$FW/mojo-http_caddy/"
+rm -rf "$FW/mojo-http_caddy"
+mkdir -p "$FW/mojo-http_nginx/proxy" "$FW/mojo-http_nginx/proxy-h3" "$FW/mojo-http_nginx/proxy-production"
 if $UPSTREAM; then
-    rm -f "$FW/mojo-http_caddy/compose.gateway-mojo.yml"
+    rm -f "$FW/mojo-http_nginx/compose.gateway-mojo.yml"
 else
-    cp "$HERE/caddy/compose.gateway-mojo.yml" "$FW/mojo-http_caddy/"
+    cp "$HERE/nginx/compose.gateway-mojo.yml" "$FW/mojo-http_nginx/"
 fi
-cp "$HERE/caddy/proxy/Dockerfile" "$HERE/caddy/proxy/Caddyfile" "$FW/mojo-http_caddy/proxy/"
 cp "$HERE/nginx/meta.json" "$HERE/nginx/README.md" "$HERE/nginx/compose.gateway.yml" \
     "$HERE/nginx/compose.gateway-h3.yml" "$HERE/nginx/compose.production-stack.yml" "$FW/mojo-http_nginx/"
 cp "$HERE/nginx/proxy/Dockerfile" "$HERE/nginx/proxy/nginx.conf" "$FW/mojo-http_nginx/proxy/"
@@ -90,7 +87,7 @@ cp "$HERE/nginx/proxy-h3/Dockerfile" "$HERE/nginx/proxy-h3/nginx.conf" "$FW/mojo
 cp "$HERE/nginx/proxy-production/Dockerfile" "$HERE/nginx/proxy-production/nginx.conf" \
     "$FW/mojo-http_nginx/proxy-production/"
 if $UPSTREAM; then
-    echo "staged for a pull request in $DEST, mojo-http_caddy and mojo-http_nginx: mojo-http at $(git -C "$ROOT" rev-parse --short "$PIN")"
+    echo "staged for a pull request in $DEST and mojo-http_nginx: mojo-http at $(git -C "$ROOT" rev-parse --short "$PIN")"
 else
-    echo "staged $(git -C "$ROOT" rev-parse --short "$COMMIT") in $DEST, mojo-http_caddy and mojo-http_nginx"
+    echo "staged $(git -C "$ROOT" rev-parse --short "$COMMIT") in $DEST and mojo-http_nginx"
 fi

@@ -26,6 +26,7 @@ driver. This entry is an application on its `Router`.
 | `/baseline11` | POST | Sums the query's integers and the body's (Content-Length or chunked) |
 | `/baseline2` | GET | The same sum, for the HTTP/2 and HTTP/3 profiles |
 | `/delay/{ms}` | GET | Waits that long without holding a worker, then answers |
+| `/json?k=N` | POST | Parse the document, reverse each array and rotate it right by N, then encode the result as JSON |
 | `/json/{count}?m=N` | GET | `count` items of the dataset as JSON, written by the framework's JSON writer; gzip-coded by its `Compress` middleware for a client that takes it |
 | `/echo` | POST | The request body, back as it came |
 | `/async-db?min=&max=&limit=` | GET | A range query on PostgreSQL through the framework's driver: prepared once a connection, pipelined over each worker's pool |
@@ -33,6 +34,8 @@ driver. This entry is an application on its `Router`.
 | `/static/*` | GET | `/data/static` through the framework's `Static`: cached by each worker, a `.br` or `.gz` twin for a client that takes it |
 | `/benchmark.BenchmarkService/GetSum` | POST | gRPC's unary call, through the framework's gRPC layer |
 | `/ws` | GET | WebSocket echo |
+| `/spec` | GET, HEAD, POST, OPTIONS | For the compliance suites: a fixed body, the request body back, the route's methods |
+| `/spec/headers` | GET, POST | The request's fields, a line each |
 | `/public/*`, `/api/items/{id}`, `/api/me` | GET, POST | What `production-stack` calls, for the entry that puts this image behind nginx |
 
 ## Notes
@@ -56,4 +59,4 @@ driver. This entry is an application on its `Router`.
 - The framework's defaults throughout: the listeners differ only in the
   protocols they speak, and no setting is changed for a profile.
 - The gateway profiles and `production-stack` run this image behind a
-  proxy: `mojo-http_nginx` and `mojo-http_caddy`.
+  proxy: `mojo-http_nginx`.

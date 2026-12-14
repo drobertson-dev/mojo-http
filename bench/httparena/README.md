@@ -2,9 +2,9 @@
 
 [HttpArena](https://github.com/http-arena/HttpArena) is an HTTP benchmark with
 standard workloads ("profiles"), a validation suite, and entries for a few
-hundred servers and frameworks. This directory holds mojo-http's three
-entries: `mojo-http` here, and two that put its image behind a proxy for
-the profiles that want one (`caddy/` and `nginx/`). `prepare.sh` stages
+hundred servers and frameworks. This directory holds mojo-http's two
+entries: `mojo-http` here, and one that puts its image behind a proxy for
+the profiles that want one (`nginx/`). `prepare.sh` stages
 them into an HttpArena checkout in either of two forms: as they go into a
 pull request to HttpArena, or built from any commit of this checkout, to
 measure it on our own machines beside HttpArena's other entries.
@@ -15,6 +15,13 @@ measure it on our own machines beside HttpArena's other entries.
   - `GET /pipeline` answers `ok`;
   - `GET /delay/{ms}` waits asynchronously;
   - `POST /echo` sends the body back;
+  - `/spec` and `/spec/headers` are what HttpArena's compliance suites
+    call (Http11Probe on 8080, h2spec on 8443 and 8082): a fixed body
+    for GET and HEAD, the request body back for POST, `Allow` for OPTIONS,
+    and the request's fields a line each;
+  - `POST /json?k=N` parses a `JsonDocument`, reverses and rotates each
+    array right by N places, then writes the document with `send_json`;
+  - `GET /json/{count}?m=N` returns that many dataset records with totals;
   - `/ws` echoes WebSocket messages;
   - `GET /async-db?min=&max=&limit=` queries PostgreSQL
     ($DATABASE_URL) through `mojo_http.pg`: a prepared statement per
@@ -53,23 +60,23 @@ measure it on our own machines beside HttpArena's other entries.
 - `Dockerfile.staged` is the same with the source and the compiler taken
   from the build context, for a commit that need not be published.
 - `meta.json` subscribes to the profiles that pass validation.
-- `ENTRY.md` is the entry's README in HttpArena (`nginx/README.md` and
-  `caddy/README.md` are the two stacks').
+- `ENTRY.md` is the entry's README in HttpArena (`nginx/README.md` is the
+  stack's).
 - `nginx/` is a second entry, `mojo-http_nginx`, for the gateway profiles and
   production-stack: stock nginx at the edge (`proxy/`, `proxy-h3/`: TLS with
   h2, and h3 through its http_v3_module, on 8443, the static files with
   their `.gz` twins) and this entry's image, unchanged, behind it on 8080
   over pooled HTTP/1.1 (`compose.gateway.yml`, `compose.gateway-h3.yml`).
   The standard tier wants a production proxy at the edge.
-- `caddy/` is a third, `mojo-http_caddy`: the gateway profiles with Caddy at
-  the edge instead, a quarter of nginx's rate on gateway-64 on the 32-core
-  box (39k against 142k). `compose.gateway-mojo.yml` (not a profile's file)
-  puts mojo-http there instead (`arena-server gateway`, through
-  `mojo_http.http.upstream`), to compare.
-- `prepare.sh` stages the three into an HttpArena checkout as
-  `frameworks/mojo-http`, `frameworks/mojo-http_caddy` and
-  `frameworks/mojo-http_nginx`. The two stacks build their server from
-  `../mojo-http`.
+  `nginx/compose.gateway-mojo.yml` (not a profile's file) puts mojo-http
+  at the edge instead (`arena-server gateway`, through
+  `mojo_http.http.upstream`), to compare. An entry with Caddy at the edge,
+  `mojo-http_caddy`, ran the two gateway profiles at first, at about a
+  quarter of nginx's rate (HttpArena's run of 0.0.5: 92k against 328k
+  requests a second on gateway-64): it covered nothing nginx's doesn't.
+- `prepare.sh` stages the two into an HttpArena checkout as
+  `frameworks/mojo-http` and `frameworks/mojo-http_nginx`. The stack builds
+  its server from `../mojo-http`.
   - `prepare.sh --upstream ARENA`: the entries as a pull request holds
     them, text files only. It refuses unless the commit the Dockerfile pins
     is on a branch of the remote and the library here is that commit's.
@@ -79,7 +86,7 @@ measure it on our own machines beside HttpArena's other entries.
 - `tools/zrk.Dockerfile` builds the `zrk:local` image the fixed-rate
   profiles need, on x86-64 or ARM64 (below).
 
-**Why three entries.** `validate.sh` runs everything an entry subscribes
+**Why two entries.** `validate.sh` runs everything an entry subscribes
 to in one process, and for an entry with both kinds it keeps the entry's
 own container on the host's 8080 and 8443 while each stack comes up. The
 stack's edge and server then can't bind, and the checks reach the entry's
@@ -98,8 +105,7 @@ sh bench/httparena/prepare.sh --upstream ~/httparena     # or: as a pull request
 cd ~/httparena
 ./scripts/validate.sh mojo-http
 ./scripts/validate.sh mojo-http_nginx                    # needs Docker Compose
-./scripts/validate.sh mojo-http_caddy
-./scripts/benchmark-lite.sh mojo-http baseline,pipelined
+./scripts/benchmark-lite.sh mojo-http baseline,limited-conn
 ```
 
 It needs Docker. `benchmark-lite.sh` is HttpArena's driver for small
@@ -116,27 +122,21 @@ compare with each other, not with HttpArena's leaderboard.
 
 ## Profiles
 
-The profiles the three entries subscribe to: all of HttpArena's but
-`connections-5m` (five million held connections: unscored, and run only for
-the entries on HttpArena's allowlist).
+The entries list the profiles they support in their respective `meta.json` files.
 
 `mojo-http`:
-- `baseline`, `pipelined` and `limited-conn` (HTTP/1.1), and `async`
+- `baseline` and `limited-conn` (HTTP/1.1), and `async`
   (`GET /delay/{ms}` over held connections);
 - `latency-1m` and `latency-10k`: baseline's GET at a fixed offered rate,
   ranked on the CPU it cost the server (zrk, below);
-- `connections-1m` and `connections-1m-tls`: the same GET over keep-alive
-  connections held open, a request on each every four seconds, the fleet
-  grown 100,000 a step to a million (plaintext on 8080, TLS 1.3 on 8081).
-  Scored on how many are held and what holding them costs: CPU a request,
-  memory a connection, median and p99 latency. Nothing in the entry is set
-  for them: the listeners are on every address, there is no connection
-  limit, and the server's default idle timeout is the five seconds the
-  profile asks for at least. Run on a 24 GB machine, in a network namespace
-  of their own: the whole million in plaintext, 400,000 over TLS (the
-  generator's and the kernel's share of a million TLS sessions doesn't fit
-  there);
-- `json-comp` (gzip from `Compress`) and `json-tls`;
+- `connections-1m` grows the number of held HTTP/1.1 connections on port
+  8080 by 100,000 per step up to a million. Each sends one GET every four
+  seconds. The default idle timeout is five seconds;
+- `uneven-con` first exercises 64,000 connections and then keeps 1,024
+  busy on just two server CPUs. The same baseline GET runs in both windows;
+- `json` uses the POST route above with documents up to 1 MiB and 32
+  levels deep. `json-comp` (gzip from `Compress`) and `json-tls` use the
+  dataset GET route;
 - `8gbit` (a 10 KB echo over TLS, also at a fixed rate) and `static-tls`
   (HTTP/1.1 over TLS);
 - `async-db` and `fortunes` (PostgreSQL; fortunes rendered by

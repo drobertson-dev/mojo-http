@@ -33,6 +33,7 @@ from mojo_http.api.json import (
     K_CHOICE,
     K_DATE,
     K_DATETIME,
+    K_DICT,
     K_FIELD,
     K_FLOAT,
     K_INT,
@@ -301,7 +302,7 @@ def _static_of(types: List[_TypeInfo], t: Int) -> _Static:
         return _Static(S_LIST, t) if types[t].inner >= 0 else _Static(S_BAD, t)
     if k == K_MODEL:
         return _Static(S_MODEL, t)
-    if k == K_MAP or k == K_DATE or k == K_DATETIME or k == K_UUID:
+    if k == K_MAP or k == K_DICT or k == K_DATE or k == K_DATETIME or k == K_UUID:
         return _Static(S_LEAF, t)
     return _Static(S_BAD, t)
 

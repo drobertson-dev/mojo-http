@@ -13,7 +13,7 @@ export const examples = {
     url: '/_demo/scores',
     sample: '{"scores":{"Ada":42,"Lin":17}}',
     description:
-      'Build a dictionary and move it into a typed response. Both keys appear in the JSON object.',
+      'Update a dictionary directly, then encode the model as JSON. This example uses the unreleased version on main.',
     docs: ['Dictionaries', '/docs/api#dictionaries'],
   },
   ticks: {

@@ -21,6 +21,75 @@
   are as they were. `bench/README.md` has the measurements and what the
   rest of the distance is.
 
+- **WebSockets: a short message is decoded in one step, and a connection
+  holds less.** A whole masked text or binary frame of up to 125 bytes
+  that has already arrived is checked and unmasked in one pass, where it
+  went through the general decoder's states. Messages that arrive
+  together are no longer moved down the buffer after each one, only
+  before the next read. The handshake's fields are found in one scan. The
+  101 response's buffer becomes the connection's send buffer (it starts at
+  256 bytes), and an upgrade takes its input buffer from the worker's pool
+  at the size it will give back. On the development machine, HttpArena's
+  pipelined echo: 2%, 3% and 5% more frames a second at 512, 4,096 and
+  16,384 connections; plain echo at the same rate with 25% less memory at
+  4,096 connections (167 to 125 MiB); connections of ten messages each at
+  the same rate with 41% and 30% less (108 to 64 MiB at 512, 202 to 140 at
+  4,096).
+- **HTTP/2: a connection remembers the coded headers of responses that
+  alternate.** It kept one coded header block, the last response's, and
+  used it again when the next response's fields were the same. Responses
+  that differ only in length missed every time. Eight more are kept, each
+  used only when the table, the date's second, the length and every field
+  byte are the ones it was coded from. HttpArena's JSON over cleartext
+  HTTP/2: 7% more requests a second at 1,024 connections, 5% at 4,096.
+- **TLS: the last record of a read is read where it was decrypted.** The
+  record's content was copied to a second buffer before the reader took
+  it. A record that ends what has arrived is now lent to the reader as it
+  lies, and the second buffer is taken only when records arrive together.
+  HttpArena's JSON over TLS holds 5% less memory at the same rate; echo
+  over TLS at a fixed rate costs about 2% less CPU a request.
+- **`JsonDocument`: a document whose shape the program doesn't know.**
+  `mojo_http.api.JsonDocument(text)` reads any JSON value into a tree it
+  owns: objects keep their members' order (and repeated names), integers
+  stay 64-bit integers, other numbers are doubles, to 64 levels of nesting
+  (`max_depth` lowers that). `reverse_array(i)` and `rotate_array(i, by)`
+  reorder its arrays, numbered as their closing brackets were read
+  (`array_count()`), and `send_json` and `to_json` write it. A document it
+  refuses raises, and leaves nothing behind.
+- **A model's field can be a `Dict[String, T]`.** `to_json`, `from_json`
+  and the OpenAPI schema took a JSON object of string keys only as a
+  `Map[T]`; a `Dict` was written out as its own internals, and refused
+  when read. It is now read, written and described exactly as a `Map[T]`
+  is: the same text, the same errors in the same places, the same schema.
+- **`MOJO_HTTP_DELAY_ACK=1`**, on Linux, for servers whose connections are
+  short: an accepted plain-TCP connection lets its first response carry
+  the acknowledgement of the request, one packet fewer a connection. A
+  request or WebSocket message that arrives in pieces asks for the
+  acknowledgement at once, so a client that waits for it before sending
+  the rest is not held up. Off unless set
+  ([deploying](docs/DEPLOYING.md)). A build that links AWS-LC can also
+  take its SHA-1 for the WebSocket handshake
+  (`-D MOJO_HTTP_AWSLC_SHA1=1`); the library's own stays the default.
+- **The HttpArena entries follow its profiles of this month.** A
+  `POST /json` route for the new JSON round trip (any document read into
+  a `JsonDocument`, its arrays reordered, written back), the new
+  uneven-connections profile on the existing handler, the retired
+  profiles' names gone, and a `/spec` route for its protocol-compliance
+  suites, of which the entry takes HTTP/1.1's and HTTP/2's (169 of 170
+  and 145 of 146 here). The production stack gives nginx more of its
+  CPUs, no longer closes busy connections at ten thousand requests,
+  retires idle upstream connections before the server's own timeout does,
+  and pipelines its Redis commands on one connection a worker: 73% and
+  81% more requests a second here on the same CPUs. The entry with Caddy
+  at the edge is removed; nginx's runs the same profiles at three to four
+  times its rate. `bench/README.md` has every profile measured against
+  the last release's entry.
+- **The toolchain: `async` and `await` compile without a warning.** Mojo
+  1.2 reads them as `__async` and `__await` and warned on every use of the
+  plain spellings. They are what the documentation writes, and the
+  compiler this project ships no longer warns for them (patch 0078,
+  [toolchain](toolchain/README.md)). No program compiles differently.
+
 ## 0.0.7 (2026-12-08)
 
 A TLS fix, and a round of measured work on what a request and a held

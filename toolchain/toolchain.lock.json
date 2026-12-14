@@ -320,6 +320,10 @@
       {
         "path": "toolchain/patches/mojo-1.2/0077-align-functions-starts-every-function-at-a-multiple.patch",
         "sha256": "52ebbec3dfbac36ba5e3d90989529ec9fc0b2d1a9c52ff12e6ce5dd13e6724f2"
+      },
+      {
+        "path": "toolchain/patches/mojo-1.2/0078-async-and-await-are-ordinary-spellings.patch",
+        "sha256": "596d2fc581bd944a654264f85435073cab823b857a297ed912dd4f74a1d60650"
       }
     ],
     "linux-aarch64": [
@@ -497,7 +501,14 @@
       "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
       "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
       "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
-      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca",
+      "Mojo/lib/MojoParser/DeclResolution.cpp": "182e1a43c7c16c235ccf3e0e2583098b0d42bac050cb29bbdb6671d2c7fff49f",
+      "Mojo/lib/MojoParser/ParserBase.cpp": "ce3580b654d1f2d268641c34c7f68d4d6a39ecc59a2f3d29d6d02572ee843dee",
+      "Mojo/lib/MojoParser/ParserBase.h": "adfc00c7cabc6fc1b04c326b1c7aef067641c6344f38053de59bdc7fc7afee35",
+      "Mojo/lib/MojoParser/ParserExprs.cpp": "d4164fc9e56e215a4ee9b484fdd27bdd4921792a550f939078f39a8a7f1b206f",
+      "Mojo/lib/MojoParser/ParserStmts.cpp": "a00c30eb2d1d29bfeb9c439bb29fa9d90e910f0b9c27315cb0890558706a29a3",
+      "Mojo/test/mojo-parser/decls/decls_errors.mojo": "52fc8f1f2c91b18f4f8965a2f944257a6765c3a167b04e8b20744ed1ff28c7fd",
+      "Mojo/test/mojo-parser/default_trait_method_errors.mojo": "efb65a79b1d006b4b910078757dc915ab167246fedd165190837b07afe940e71"
     },
     "linux-aarch64": {
       "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
@@ -645,7 +656,14 @@
       "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
       "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
       "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
-      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca",
+      "Mojo/lib/MojoParser/DeclResolution.cpp": "182e1a43c7c16c235ccf3e0e2583098b0d42bac050cb29bbdb6671d2c7fff49f",
+      "Mojo/lib/MojoParser/ParserBase.cpp": "ce3580b654d1f2d268641c34c7f68d4d6a39ecc59a2f3d29d6d02572ee843dee",
+      "Mojo/lib/MojoParser/ParserBase.h": "adfc00c7cabc6fc1b04c326b1c7aef067641c6344f38053de59bdc7fc7afee35",
+      "Mojo/lib/MojoParser/ParserExprs.cpp": "d4164fc9e56e215a4ee9b484fdd27bdd4921792a550f939078f39a8a7f1b206f",
+      "Mojo/lib/MojoParser/ParserStmts.cpp": "a00c30eb2d1d29bfeb9c439bb29fa9d90e910f0b9c27315cb0890558706a29a3",
+      "Mojo/test/mojo-parser/decls/decls_errors.mojo": "52fc8f1f2c91b18f4f8965a2f944257a6765c3a167b04e8b20744ed1ff28c7fd",
+      "Mojo/test/mojo-parser/default_trait_method_errors.mojo": "efb65a79b1d006b4b910078757dc915ab167246fedd165190837b07afe940e71"
     },
     "linux-64": {
       "Mojo/include/Mojo/CODialect/COOps.td": "7ce738413118a7ca82bcd8f0b01e283384c5fbf2e8c849504df2a8a976296a5d",
@@ -793,7 +811,14 @@
       "Mojo/tools/mojo/Common/Compilation.cpp": "2b559b4e8bf4ae649e7370ce09dd5a32ec13bd85c890aff342158c6d9f598995",
       "Mojo/tools/mojo/Common/Compilation.h": "b1b40c7eb62ba2b2f78c3af28e69ebc2b6221014517fde6b43e56ef8599becbb",
       "Mojo/tools/mojo/Common/TargetOptions.td": "e2eae1602bfc3e650a0bf4fcd31b3a8d2473c86154faaff584bd4d79bf9780b5",
-      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca"
+      "Mojo/tools/mojo/Run/mojo-run.cpp": "85dfe16ca24f3e3714e2506b3383d9e842dc45afdc3e512951979108e50781ca",
+      "Mojo/lib/MojoParser/DeclResolution.cpp": "182e1a43c7c16c235ccf3e0e2583098b0d42bac050cb29bbdb6671d2c7fff49f",
+      "Mojo/lib/MojoParser/ParserBase.cpp": "ce3580b654d1f2d268641c34c7f68d4d6a39ecc59a2f3d29d6d02572ee843dee",
+      "Mojo/lib/MojoParser/ParserBase.h": "adfc00c7cabc6fc1b04c326b1c7aef067641c6344f38053de59bdc7fc7afee35",
+      "Mojo/lib/MojoParser/ParserExprs.cpp": "d4164fc9e56e215a4ee9b484fdd27bdd4921792a550f939078f39a8a7f1b206f",
+      "Mojo/lib/MojoParser/ParserStmts.cpp": "a00c30eb2d1d29bfeb9c439bb29fa9d90e910f0b9c27315cb0890558706a29a3",
+      "Mojo/test/mojo-parser/decls/decls_errors.mojo": "52fc8f1f2c91b18f4f8965a2f944257a6765c3a167b04e8b20744ed1ff28c7fd",
+      "Mojo/test/mojo-parser/default_trait_method_errors.mojo": "efb65a79b1d006b4b910078757dc915ab167246fedd165190837b07afe940e71"
     }
   },
   "bootstrap_mojo": "1.2.0",

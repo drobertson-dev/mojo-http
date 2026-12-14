@@ -10,6 +10,7 @@ from .json import (
     K_CHOICE,
     K_DATE,
     K_DATETIME,
+    K_DICT,
     K_FIELD,
     K_INT_CHOICE,
     K_MAP,
@@ -23,6 +24,7 @@ from .json import (
     K_TIME,
     K_TIMEDELTA,
     K_UUID,
+    _DictEntries,
     kind,
     parse_bool,
     parse_float,
@@ -295,6 +297,14 @@ def schema[T: AnyType](mut s: Schemas) -> String:
             return String('{"$ref":"#/components/schemas/', name, '"}')
     elif K == K_MAP and conforms_to(T, StrMap):
         return String('{"additionalProperties":', schema[T.Value](s), ',"type":"object"}')
+    elif K == K_DICT and conforms_to(T, Iterable):
+        # (How a Dict's value type is found: `_DictEntries`, in json.mojo.)
+        comptime EI = _DictEntries[T]
+        comptime if conforms_to(EI, Iterator):
+            comptime V = reflect[EI.Element].field_types()[2]
+            comptime if conforms_to(V, Copyable & Deinitable):
+                return String('{"additionalProperties":', schema[V](s), ',"type":"object"}')
+        return String('{"type":"object"}')
     elif K == K_FIELD and conforms_to(T, ModelField):
         # The value's schema, with the field's constraints and default.
         var sch = inject(schema[T.Value](s), constraint_keys[T, T.Value]())

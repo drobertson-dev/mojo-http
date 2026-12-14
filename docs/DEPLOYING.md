@@ -217,6 +217,13 @@ written out when the workers stop.
   refuses it: run with `--security-opt seccomp=unconfined` (or a profile
   allowing `io_uring_setup`, `io_uring_enter` and `io_uring_register`) to
   have it. `MOJO_HTTP_IO_URING=0` turns it off.
+- **Short TCP connections on Linux** can use `MOJO_HTTP_DELAY_ACK=1`.
+  This asks Linux to let the first response acknowledge the request on
+  plaintext sockets. The server requests an immediate ACK when it needs
+  more input for an HTTP/1 request or a WebSocket message. The kernel
+  controls subsequent ACK timing. The option defaults to off. Measure
+  your clients before enabling it, especially if they use Nagle or the
+  first response can take a long time.
 - **Copying binaries:** a binary built here loads the Mojo runtime
   libraries from the toolchain's directory in the checkout
   (`build/toolchain/installed/`), and AWS-LC, for TLS, from the Pixi

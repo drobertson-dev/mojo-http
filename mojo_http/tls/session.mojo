@@ -1424,7 +1424,14 @@ def _process_record(t: TlsPtr) -> Int:
             return -ALERT_UNEXPECTED_MESSAGE
         if content_len > 0:
             t[].idle = 0
-        t[].plain.append(content, content_len)
+            if avail == HEADER_LEN + length and t[].plain.readable() == 0:
+                # The last record owns the remaining input. The record was
+                # opened in place, so the reader can take its content here.
+                swap(t[].plain, t[].rx)
+                t[].plain.start += HEADER_LEN
+                t[].plain.end = t[].plain.start + content_len
+                return 1
+            t[].plain.append(content, content_len)
     elif content_type == CT_ALERT:
         if content_len == 0:
             return -ALERT_UNEXPECTED_MESSAGE
@@ -1550,7 +1557,15 @@ struct TlsTransport(Transport):
 
     @staticmethod
     def queued(src: Int, gen: Int, state: Int) -> Int:
-        return -1  # what the records hold isn't known until they're opened
+        var t = _tls(state)
+        if t[].plain.readable() > 0:
+            return t[].plain.readable()
+        # With no buffered record, the bytes already received bound
+        # the plaintext they can yield. They may include framing or
+        # only part of a record. The caller still reads in either case.
+        if t[].rx.readable() == 0:
+            return TcpTransport.queued(src, gen, 0)
+        return -1
 
     @staticmethod
     def recv(src: Int, gen: Int, state: Int, dst: Int, room: Int) -> Int:
@@ -1565,6 +1580,9 @@ struct TlsTransport(Transport):
                 var n = min(room, t[].plain.readable())
                 copy_bytes(dst, t[].plain.read_ptr(), n)
                 t[].plain.consume(n)
+                # Return the emptied record buffer for the next receive.
+                if t[].plain.readable() == 0 and t[].rx.cap == 0:
+                    swap(t[].rx, t[].plain)
                 return n
             if t[].state == _PEER_CLOSED:
                 return 0
@@ -1585,7 +1603,6 @@ struct TlsTransport(Transport):
                     return r
             ref pool = exec_at(src_at(src)[].executor)[].io.bufs
             pool.take(t[].rx, HEADER_LEN + MAX_CIPHERTEXT)
-            pool.take(t[].plain, 4096)
             if t[].state != _OPEN:
                 # The handshake's flight is written to `tx`, which goes to the pool
                 # when the connection first waits: taken from it too, or every
