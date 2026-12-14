@@ -4417,15 +4417,25 @@ pass with it, none fail):
 
 | Suite | Tool | Passed | What missed |
 |---|---|---:|---|
-| HTTP/1.1 | Http11Probe `d91311d` | 169 of 170 | A chunk size of more than fifteen hex digits is answered 413 and the connection closed; the probe wants 400. |
+| HTTP/1.1 | Http11Probe `d91311d` | 169 of 170 | A chunk size of more than fifteen hex digits is answered 413 and the connection closed; the probe wants 400. *Since `3167585`: 400, and 170 of 170.* |
 | HTTP/2 | h2spec 2.6.0 | 145 of 146 | An invalid preface on the cleartext port, which also speaks HTTP/1.1, is answered as the HTTP/1.1 request it then is. On the TLS port the case passes. |
-| WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. |
+| WebSocket | Autobahn 25.10.1 | 127 of 244 | One behaviour, 117 times: after a protocol failure the server sends its close frame and leaves the TCP connection for the client to close (Autobahn waits a second, closes it, and scores the close "failed by client"). The frames' handling is right in every case. *Since `94fb084` the server ends its side once the close frame is out: 244 of 244.* |
 | HTTP/3 | h3spec v0.1.15 | 54 of 85 | The server refuses or ignores what it should, but does not close with the error the standard names: eight transport cases (reserved bits, a frame on a stream of the wrong kind, a packet with no frames) and twenty-three HTTP/3 and QPACK ones (malformed requests answered instead of reset, critical streams, push identifiers). |
 
-The entry subscribes to the first two. The other two are work to do, and
-each is one thing: close the TCP connection ourselves once a failed
-WebSocket's close frame is out, and give HTTP/3's and QUIC's refusals
-their error codes.
+The entry subscribed to the first two when this was measured, and takes
+the WebSocket suite too since its close was put right. HTTP/3 is the work
+left: give its and QUIC's refusals their error codes.
+
+Http11Probe's 170 passes hold fifteen it marks as warnings: answers the
+standard allows and the probe would rather were stricter or kinder. The
+ones worth a change: a chunk extension that is a bare semicolon, has a
+character no token has, or is white space with no semicolon is read as an
+extension where a refusal is safer (three cases); one empty line before
+the request line is refused where the standard says to skip it;
+`OPTIONS *` is answered 404; an unknown method 405 where 501 says it
+better; an empty `Host` beside an absolute-form target is refused though
+the target carries the authority; a `Transfer-Encoding` that begins with
+a comma is 501 where it is 400's.
 
 ### The resilience suite
 

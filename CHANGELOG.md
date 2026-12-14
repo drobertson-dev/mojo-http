@@ -43,6 +43,10 @@
   (RFC 6455 7.1.1: the server closes first) and drops what still arrives
   until the client closes. The Autobahn testsuite judged those closes
   "failed by client" in 117 cases; it judges every one OK.
+- **A chunk size of sixteen hex digits or more is answered 400.** The
+  chunked decoder reads fifteen digits of size; more were answered 413.
+  No chunk is an exabyte: the line is malformed. A size that fits and
+  passes the body's limit is still 413.
 - **HTTP/2: a connection remembers the coded headers of responses that
   alternate.** It kept one coded header block, the last response's, and
   used it again when the next response's fields were the same. Responses
@@ -83,8 +87,8 @@
   a `JsonDocument`, its arrays reordered, written back), the new
   uneven-connections profile on the existing handler, the retired
   profiles' names gone, and a `/spec` route for its protocol-compliance
-  suites, of which the entry takes HTTP/1.1's and HTTP/2's (169 of 170
-  and 145 of 146 here). The production stack gives nginx more of its
+  suites, of which the entry takes HTTP/1.1's, HTTP/2's and WebSocket's
+  (170 of 170, 145 of 146 and 244 of 244 here). The production stack gives nginx more of its
   CPUs, no longer closes busy connections at ten thousand requests,
   retires idle upstream connections before the server's own timeout does,
   and pipelines its Redis commands on one connection a worker: 73% and
