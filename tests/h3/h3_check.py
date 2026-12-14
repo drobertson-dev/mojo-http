@@ -176,16 +176,22 @@ class Client(QuicConnectionProtocol):
                         waiter.set_result(self.responses.pop(ev.stream_id))
 
     async def request(self, method, path, body=b"", gzip_ok=False, extra=()):
-        sid = self._quic.get_next_available_stream_id()
         headers = [(b":method", method), (b":scheme", b"https"), (b":authority", b"localhost"), (b":path", path)]
         if gzip_ok:
             headers.append((b"accept-encoding", b"gzip"))
         headers.extend(extra)
         if body:
             headers.append((b"content-length", str(len(body)).encode()))
-        self.http.send_headers(sid, headers, end_stream=not body)
+        return await self.request_fields(headers, body)
+
+
+    async def request_fields(self, headers, body=b"", trailers=None):
+        sid = self._quic.get_next_available_stream_id()
+        self.http.send_headers(sid, headers, end_stream=not body and trailers is None)
         if body:
-            self.http.send_data(sid, body, end_stream=True)
+            self.http.send_data(sid, body, end_stream=trailers is None)
+        if trailers is not None:
+            self.http.send_headers(sid, trailers, end_stream=True)
         waiter = asyncio.get_running_loop().create_future()
         self.waiters[sid] = waiter
         self.transmit()
@@ -534,23 +540,28 @@ class Watch(QuicConnectionProtocol):
             self.closed.set_result(ev.error_code)
 
 
-async def bad_qpack(port):
-    """A request whose field section doesn't decode (a dynamic table
-    reference, the table being empty), with its FIN in the same packet:
-    the connection closes with QPACK_DECOMPRESSION_FAILED, and the server
-    goes on. (h3_fuzz.py found it running the handler, with no request to
-    run it for, in the turn after the close.)"""
-    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
-    config.verify_mode = ssl.CERT_NONE
-    async with connect("127.0.0.1", port, configuration=config, create_protocol=Watch) as c:
-        q = c._quic
-        ctl = q.get_next_available_stream_id(is_unidirectional=True)
-        q.send_stream_data(ctl, b"\x00\x04\x00")
-        block = b"\x00\x00\x80"  # an indexed field line, dynamic index 0
-        q.send_stream_data(q.get_next_available_stream_id(), bytes([1, len(block)]) + block, end_stream=True)
-        c.transmit()
-        code = await asyncio.wait_for(c.closed, 5)
-    check(code == 0x200, f"a field section that doesn't decode, with FIN: QPACK_DECOMPRESSION_FAILED ({code:#x})")
+async def request_errors(port):
+    """A bad frame with FIN closes the connection. In particular a field
+    section that fails to decode must never run a handler (h3_fuzz.py)."""
+    # GET / over HTTPS, authority "a", followed by an empty trailer section.
+    trailers = b"\x01\x08\x00\x00\xd1\xc1\xd7\x50\x01a\x01\x02\x00\x00"
+    for frames, expected, reason in (
+        (b"\x01\x03\x00\x00\x80", 0x200, "dynamic index 0 in an empty table"),
+        (b"\x01\x00", 0x200, "missing field section prefix"),
+        (b"\x01\x40", 0x106, "FIN in a frame length"),
+        (trailers + b"\x00\x00", 0x105, "DATA after trailers"),
+        (trailers + b"\x01\x02\x00\x00", 0x105, "HEADERS after trailers"),
+    ):
+        config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+        config.verify_mode = ssl.CERT_NONE
+        async with connect("127.0.0.1", port, configuration=config, create_protocol=Watch) as c:
+            q = c._quic
+            ctl = q.get_next_available_stream_id(is_unidirectional=True)
+            q.send_stream_data(ctl, b"\x00\x04\x00")
+            q.send_stream_data(q.get_next_available_stream_id(), frames, end_stream=True)
+            c.transmit()
+            code = await asyncio.wait_for(c.closed, 5)
+        check(code == expected, f"{reason}: expected {expected:#x}, got {code:#x}")
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
     async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as c:
@@ -582,6 +593,18 @@ async def method_and_host(port):
                             (b"te", b"gzip"), (b"content-length", b"bad"), (b"content-length", b"1")):
             r = await c.request(b"GET", b"/hello", extra=[(name, value)])
             check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid {name!r} {value!r} resets only the request")
+        target = [(b":method", b"GET"), (b":path", b"/hello")]
+        for scheme in (b"http", b"https", b"HTTPS", b"", b"1https"):
+            r = await c.request_fields(target + [(b":scheme", scheme)])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid origin with scheme {scheme!r} resets the stream")
+        host = target + [(b":scheme", b"https"), (b"host", b"localhost")]
+        r = await c.request_fields(host)
+        check(r["headers"][":status"] == "200", "Host alone supplies the authority")
+        for name in (b":path", b"connection", b"Bad"):
+            r = await c.request_fields(host, trailers=[(name, b"invalid")])
+            check(r.get("reset") == H3_MESSAGE_ERROR, f"invalid trailer {name!r} resets the stream")
+        r = await c.request_fields(host, trailers=[(b"x-checksum", b"abc123")])
+        check(r["headers"][":status"] == "200", "a request can end with trailers")
         r = await c.request(b"GET", b"/hello", extra=[(b"host", b"LocalHost")])
         check(r["headers"].get(":status") == "200" and r["body"] == b"hello over http/3\n", "a Host that is :authority in another case: answered")
         r = await c.request(b"GET", b"/hello")
@@ -885,7 +908,7 @@ async def main(port):
         results = await asyncio.gather(*[c.request(b"GET", b"/baseline2?a=%d&b=1" % i) for i in range(20)])
         check([x["body"] for x in results] == [str(i + 1).encode() for i in range(20)], "20 requests at once")
     await asyncio.wait_for(method_and_host(port), 30)
-    await asyncio.wait_for(bad_qpack(port), 30)
+    await asyncio.wait_for(request_errors(port), 30)
     await asyncio.wait_for(views_outlive_a_cancel(port), 30)
     await asyncio.wait_for(rapid_resets(port), 60)
     await asyncio.wait_for(many_connections(port), 60)

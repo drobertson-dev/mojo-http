@@ -45,7 +45,7 @@ tunnels, the QPACK dynamic table.
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.h2.server import build_request_head
+from mojo_http.h2.server import _valid_field, build_request_head
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
@@ -188,6 +188,7 @@ struct H3Stream(Movable):
     var ctx: Int
     """The request's context, or 0 (none yet, or the request is over)."""
     var headers_done: Bool
+    var trailers_done: Bool
     var fin: Bool
     """The client's side ended."""
     var task: Bool
@@ -215,6 +216,7 @@ struct H3Stream(Movable):
         self.frame_left = 0
         self.ctx = 0
         self.headers_done = False
+        self.trailers_done = False
         self.fin = False
         self.task = False
         self.producing = False
@@ -239,6 +241,7 @@ struct H3Stream(Movable):
         self.block.clear()
         self.ctx = 0
         self.headers_done = False
+        self.trailers_done = False
         self.fin = False
         self.task = False
         self.producing = False
@@ -760,6 +763,36 @@ def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     _join(h, sc[].stream_task)
 
 
+def _valid_origin(sc: ConnPtr, fields: List[Int]) -> Bool:
+    """HTTP and HTTPS require a nonempty authority or Host (RFC 9114
+    4.3.1). `build_request_head` has already validated both values and
+    supplied Host from :authority when necessary."""
+    var base = sc[].inbuf.ptr()
+    for k in range(0, len(fields), 4):
+        var name = base + fields[k]
+        if _b(name) != 0x3A:
+            break  # past the pseudo-headers
+        if fields[k + 1] != 7 or not eq_ignore_case(name, 7, ":scheme"):
+            continue
+        var scheme = base + fields[k + 2]
+        var n = fields[k + 3]
+        if eq_ignore_case(scheme, n, "https") or eq_ignore_case(scheme, n, "http"):
+            ref headers = sc[].head.headers
+            for j in range(0, len(headers), 4):
+                if eq_ignore_case(base + headers[j], headers[j + 1], "host"):
+                    return True
+            return False
+        # Another URI scheme can omit the authority (RFC 3986 3.1).
+        for j in range(n):
+            var c = _b(scheme + j)
+            if 65 <= c <= 90 or 97 <= c <= 122:
+                continue
+            if j == 0 or not (48 <= c <= 57 or c == 43 or c == 45 or c == 46):
+                return False
+        return n > 0
+    return True  # a CONNECT without :scheme
+
+
 def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     """The request's HEADERS are in: 0, or a connection error."""
     var env = EnvPtr(unsafe_from_address=h[].env)
@@ -784,7 +817,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         _simple(h, q, hs, 431)
         return 0
     var expect = -1
-    if not build_request_head(sc, h[].fields, expect):
+    if not build_request_head(sc, h[].fields, expect) or not _valid_origin(sc, h[].fields):
         _resolve_none(hs)
         return _broken(h, q, hs)
     if sc[].ext_connect == EXT_OTHER:
@@ -825,6 +858,37 @@ def _broken(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     _abandon(h, q, hs, H3_MESSAGE_ERROR)
     if not _spend_reset(h):
         return H3_EXCESSIVE_LOAD
+    return 0
+
+
+def _on_trailers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
+    """Check the final field section without changing any request or
+    body bytes a handler might still be reading (RFC 9114 4.1 and 4.2)."""
+    var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
+    var decoded = ByteBuf(0)
+    h[].fields.clear()
+    var code = qpack_decode(_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), decoded, h[].fields, cx[].config.max_head)
+    hs[].block.clear()
+    hs[].trailers_done = True
+    if code == QPACK_DECOMPRESSION_FAILED:
+        return code
+    if code == QPACK_TOO_LARGE:
+        return H3_EXCESSIVE_LOAD
+    var base = decoded.ptr()
+    for k in range(0, len(h[].fields), 4):
+        var no = h[].fields[k]
+        var nl = h[].fields[k + 1]
+        var vo = h[].fields[k + 2]
+        var vl = h[].fields[k + 3]
+        # A regular field name cannot contain a colon, so this also
+        # rejects pseudo-headers in trailers.
+        if (
+            not _valid_field(base, no, nl, vo, vl)
+            or _connection_specific(base + no, nl)
+            or (eq_ignore_case(base + no, nl, "te") and not eq_ignore_case(base + vo, vl, "trailers"))
+        ):
+            return _broken(h, q, hs)
+    _ = decoded^
     return 0
 
 
@@ -884,13 +948,18 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             var n = 0
             var k = frame_header(p, avail, t, n)
             if k == 0:
+                ref s = q[].streams[i]
+                if not s.reset and s.recv.read_offset + avail == s.recv.final_size:
+                    return H3_FRAME_ERROR  # FIN partway through the frame header
                 break  # the header isn't all here yet
             q[].stream_consume(i, k)
             if is_http2_frame(t) or t == H3_SETTINGS or t == H3_GOAWAY or t == H3_PUSH_PROMISE or t == H3_CANCEL_PUSH or t == H3_MAX_PUSH_ID:
                 return H3_FRAME_UNEXPECTED
-            if t == H3_DATA and not hs[].headers_done:
+            if t == H3_DATA and (not hs[].headers_done or hs[].trailers_done):
                 return H3_FRAME_UNEXPECTED
-            if t == H3_HEADERS and not hs[].headers_done:
+            if t == H3_HEADERS:
+                if hs[].trailers_done:
+                    return H3_FRAME_UNEXPECTED
                 var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
                 if n > cx[].config.max_head:
                     return H3_EXCESSIVE_LOAD  # too large to read and answer 431
@@ -909,7 +978,7 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             if sc[].ws != 0 and q[].stream_unsent(i) >= _STREAM_HIGH:
                 break  # a WebSocket's output waits: its pongs can't pile up
             take = min(take, room)  # within the room reserved: the head's views stay put
-        if hs[].frame_type == H3_HEADERS and not hs[].headers_done:
+        if hs[].frame_type == H3_HEADERS:
             hs[].block.append(p, take)
         elif hs[].frame_type == H3_DATA:
             var code = _on_body(h, q, hs, p, take)
@@ -920,8 +989,8 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
         if hs[].frame_left == 0:
             var t = hs[].frame_type
             hs[].frame_type = -1
-            if t == H3_HEADERS and not hs[].headers_done:
-                var code = _on_headers(h, q, hs)
+            if t == H3_HEADERS:
+                var code = _on_trailers(h, q, hs) if hs[].headers_done else _on_headers(h, q, hs)
                 if code != 0:
                     return code
     if q[].streams[i].reset and not hs[].fin:
