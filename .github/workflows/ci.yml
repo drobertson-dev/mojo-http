@@ -17,10 +17,15 @@ name: CI
 #     last weekly run; by hand           AddressSanitizer
 #
 # (A job is billed by the whole minute, so a push starts one job, not two.)
+#
+# Nothing here runs for a change inside site/ alone: the documentation site
+# has its own workflow (site.yml), which needs no toolchain.
 on:
   push:
     branches: [main]
+    paths-ignore: ["site/**"]
   pull_request:
+    paths-ignore: ["site/**"]
   schedule:
     - cron: "17 8 * * 0"
   workflow_dispatch:

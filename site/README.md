@@ -24,6 +24,26 @@ local pages, anchors, search results and release links. The deployable directory
 [static site guide](../docs/STATIC-SITES.md). The optional server binds
 to loopback by default and takes a directory and a port.
 
+## Publish
+
+[The site workflow](../.github/workflows/site.yml) builds and checks the
+site on every push to `main` and on every pull request. It can also upload
+the checked build to a Cloudflare Pages project. Publishing stays off until
+the repository has these three settings.
+
+| Setting | Kind | Value |
+|---|---|---|
+| `CLOUDFLARE_PAGES_PROJECT` | Variable | The name of the Pages project |
+| `CLOUDFLARE_API_TOKEN` | Secret | An API token that can edit Cloudflare Pages |
+| `CLOUDFLARE_ACCOUNT_ID` | Secret | The account that owns the project |
+
+Create the project for direct uploads, with `main` as its production
+branch. Each push to `main` then publishes `site/.output/public`. Pull
+requests are built and checked, never published.
+
+The workflow builds the static playground. A static host cannot serve the
+`/_demo/` routes, so `MOJO_HTTP_PLAYGROUND` stays unset there.
+
 ## Playground
 
 The default build includes a static playground with labelled sample
