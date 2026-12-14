@@ -873,7 +873,7 @@ def _on_trailers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     if code == QPACK_DECOMPRESSION_FAILED:
         return code
     if code == QPACK_TOO_LARGE:
-        return H3_EXCESSIVE_LOAD
+        return _broken(h, q, hs)  # the request's loss, as a head that large is (a 431 there)
     var base = decoded.ptr()
     for k in range(0, len(h[].fields), 4):
         var no = h[].fields[k]
@@ -958,8 +958,8 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             if t == H3_DATA and (not hs[].headers_done or hs[].trailers_done):
                 return H3_FRAME_UNEXPECTED
             if t == H3_HEADERS:
-                if hs[].trailers_done:
-                    return H3_FRAME_UNEXPECTED
+                if hs[].trailers_done or (hs[].headers_done and hs[].ctx != 0 and _conn(hs[].ctx)[].ws != 0):
+                    return H3_FRAME_UNEXPECTED  # (an accepted CONNECT's stream carries DATA alone: RFC 9114 4.4)
                 var cx = _ctx(EnvPtr(unsafe_from_address=h[].env)[].cx)
                 if n > cx[].config.max_head:
                     return H3_EXCESSIVE_LOAD  # too large to read and answer 431
@@ -970,7 +970,9 @@ def _read_request(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
             if n > 0:
                 continue
         var take = min(avail, hs[].frame_left)
-        if hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
+        if take > 0 and hs[].frame_type == H3_DATA and hs[].task and hs[].ctx != 0:
+            # (A DATA frame of no bytes needs no room: left waiting for
+            # some, it read as a frame the stream's end cut off.)
             var sc = _conn(hs[].ctx)
             var room = _BODY_HIGH - (sc[].inbuf.end - sc[].head.head_len)
             if room <= 0:

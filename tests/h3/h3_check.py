@@ -37,7 +37,7 @@ from aioquic.h3.connection import H3_ALPN, H3Connection, Setting
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic import tls
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ConnectionTerminated, StreamReset
+from aioquic.quic.events import ConnectionTerminated, StreamDataReceived, StreamReset
 
 H3_NO_ERROR = 0x100
 H3_REQUEST_REJECTED = 0x10B
@@ -128,6 +128,26 @@ class Ws:
         return "fin" if self.ended else ("reset", self.reset)
 
 
+def control_frames(data):
+    """The types of the frames on a control stream's bytes, after its stream type."""
+
+    def varint(i):
+        n = 1 << (data[i] >> 6)
+        return int.from_bytes(data[i : i + n], "big") & ((1 << (8 * n - 2)) - 1), i + n
+
+    types = []
+    i = 1
+    while i < len(data):
+        try:
+            t, i = varint(i)
+            n, i = varint(i)
+        except IndexError:
+            break
+        types.append(t)
+        i += n
+    return types
+
+
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -137,8 +157,12 @@ class Client(QuicConnectionProtocol):
         self.sockets = {}
         self.terminated = None
         """The connection's ConnectionTerminated, once it comes."""
+        self.control = b""
+        """The server's control stream, as it came (`control_frames`)."""
 
     def quic_event_received(self, event):
+        if isinstance(event, StreamDataReceived) and event.stream_id == 3:
+            self.control += event.data
         ws = self.sockets.get(getattr(event, "stream_id", None))
         if ws is not None and isinstance(event, StreamReset):
             ws.reset = event.error_code
@@ -415,6 +439,8 @@ async def drain(port):
         ws.send(8, struct.pack("!H", 1001))
         ws.finish()
         await asyncio.sleep(0.15)  # the GOAWAY arrives
+        # (On the control stream, whose SETTINGS were acknowledged long before.)
+        check(control_frames(c.control) == [0x04, 0x07], f"drain: the server sends GOAWAY: {control_frames(c.control)}")
         late = await c.request(b"GET", b"/hello")
         check(late.get("reset") == H3_REQUEST_REJECTED, f"drain: a request after GOAWAY is refused (H3_REQUEST_REJECTED): {late}")
         r = await slow

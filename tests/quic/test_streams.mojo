@@ -2,8 +2,9 @@
 # their IDs kept in step as streams come and go; retired in one pass that keeps the rest
 # in order; the MAX_STREAM_DATA and RESET_STREAM frames they owe sent only while some
 # are owed; a RESET_STREAM's final size counted against the stream's and the
-# connection's flow control; and a timeout's probe carrying a response still
-# unacknowledged.
+# connection's flow control, and what the stream had left to read returned to the
+# connection's window; a one-way stream of ours kept until we end it; and a timeout's
+# probe carrying a response still unacknowledged.
 
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
@@ -158,10 +159,12 @@ def test_a_reset_final_size_is_held_to_the_stream_limit() raises:
     # As far as the stream's window goes: counted, as the bytes would have been.
     assert_equal(c._on_reset(_reset(0, STREAM_WINDOW)), 0)
     assert_equal(c.recv_data, STREAM_WINDOW)
+    assert_equal(c.consumed_data, STREAM_WINDOW)  # and returned: none of it will be read
     assert_true(c.streams[c.find_stream(0)].reset)
     # The same again changes nothing; another final size is an error of its own.
     assert_equal(c._on_reset(_reset(0, STREAM_WINDOW)), 0)
     assert_equal(c.recv_data, STREAM_WINDOW)
+    assert_equal(c.consumed_data, STREAM_WINDOW)
     assert_equal(c._on_reset(_reset(0, STREAM_WINDOW - 1)), FINAL_SIZE_ERROR)
     # One byte past the window, and the largest there is (three of those wrapped the
     # connection's count, and its limit was gone): refused, and not counted.
@@ -172,24 +175,82 @@ def test_a_reset_final_size_is_held_to_the_stream_limit() raises:
     _ = config^
 
 
+def _data(id: Int, offset: Int, n: Int) -> Frame:
+    var f = Frame.empty()
+    f.type = STREAM
+    f.a = id
+    f.b = offset
+    f.data_len = n
+    return f
+
+
 def test_reset_final_sizes_are_held_to_the_connection_limit() raises:
     var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
     var id = List[UInt8](length=8, fill=1)
     var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
-    # Each within its stream's window, together the connection's whole window.
+    # Streams whose bytes wait unread, each within its own window, together the
+    # connection's whole window.
+    var bytes = List[UInt8](length=STREAM_WINDOW, fill=65)
     var streams = CONN_WINDOW // STREAM_WINDOW
     for k in range(streams):
-        assert_equal(c._on_reset(_reset(4 * k, STREAM_WINDOW)), 0)
+        assert_equal(c._on_stream(Int(bytes.unsafe_ptr()), _data(4 * k, 0, STREAM_WINDOW)), 0)
     assert_equal(c.recv_data, c.max_data_local)
     # One byte more, by a reset or in a STREAM frame.
     assert_equal(c._on_reset(_reset(4 * streams, 1)), FLOW_CONTROL_ERROR)
-    var byte = List[UInt8](length=1, fill=65)
-    var f = Frame.empty()
-    f.type = STREAM
-    f.a = 4 * (streams + 1)
-    f.data_len = 1
-    assert_equal(c._on_stream(Int(byte.unsafe_ptr()), f), FLOW_CONTROL_ERROR)
-    _ = byte^
+    assert_equal(c._on_stream(Int(bytes.unsafe_ptr()), _data(4 * (streams + 1), 0, 1)), FLOW_CONTROL_ERROR)
+    _ = bytes^
+    _ = config^
+
+
+def test_a_reset_returns_what_was_left_to_read() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var bytes = List[UInt8](length=100, fill=65)
+    # 100 bytes of a stream arrive and 40 are read; the client then resets it at 300.
+    assert_equal(c._on_stream(Int(bytes.unsafe_ptr()), _data(0, 0, 100)), 0)
+    c.stream_consume(c.find_stream(0), 40)
+    assert_equal(c.consumed_data, 40)
+    assert_equal(c._on_reset(_reset(0, 300)), 0)
+    assert_equal(c.recv_data, 300)
+    assert_equal(c.consumed_data, 300)  # the 60 unread and the 200 that never came
+    # Reading on (what was buffered is still there) is not counted a second time.
+    assert_equal(c.stream_readable(c.find_stream(0)), 60)
+    c.stream_consume(c.find_stream(0), 60)
+    assert_equal(c.consumed_data, 300)
+    # So streams reset unread, a whole window's worth and more, leave the connection's
+    # window open: the client is told of the room, and goes on.
+    c.max_data_pending = False
+    var streams = 2 * CONN_WINDOW // STREAM_WINDOW
+    for k in range(1, streams + 1):
+        assert_equal(c._on_reset(_reset(4 * k, STREAM_WINDOW)), 0)
+    assert_true(c.max_data_pending)
+    assert_true(c.max_data_local - c.recv_data >= CONN_WINDOW // 2)
+    _ = bytes^
+    _ = config^
+
+
+def test_a_one_way_stream_of_ours_stays_until_we_end_it() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    c.have_peer_params = True
+    c.peer_params.initial_max_streams_uni = 1
+    var ours = c.open_uni_stream()
+    # Nothing of it unacknowledged (nothing written, here), and no end to it yet: it is
+    # HTTP/3's control stream, with a GOAWAY still to carry one day.
+    assert_true(c.streams[ours].send.all_acked())
+    c.retire_done_streams()
+    assert_equal(c.find_stream(3), 0)
+    # A client's stream that is over both ways goes, as before.
+    _ = _open(c, 0)
+    c.streams[c.find_stream(0)].reset = True
+    c.retire_done_streams()
+    assert_equal(c.find_stream(0), -1)
+    assert_equal(c.find_stream(3), 0)
+    # The client refusing to read it is told to the application before it goes.
+    assert_equal(_incoming(c, STOP_SENDING, 3), 0)
+    assert_true(c.streams[c.find_stream(3)].stopped)
     _ = config^
 
 

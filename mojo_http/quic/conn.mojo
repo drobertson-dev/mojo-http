@@ -457,7 +457,13 @@ struct QStream(Movable):
         if self.reset_code >= 0:
             send_done = self.reset_acked or theirs_uni
         else:
-            send_done = self.send.all_acked() or self.stopped or theirs_uni
+            # A one-way stream of ours is over when we end it, not when what
+            # we have written so far is acknowledged: HTTP/3's control stream
+            # carries a GOAWAY long after its SETTINGS. (Retired at their
+            # acknowledgement, it left the GOAWAY nowhere to go, and a
+            # STOP_SENDING for it no stream to be an error on.)
+            var written = self.send.all_acked() and (self.send.fin or not ours_uni)
+            send_done = written or self.stopped or theirs_uni
         return recv_done and send_done
 
 
@@ -1402,9 +1408,18 @@ struct QuicConn(Movable):
         self.recv_data += f.c - self.streams[i].recv.highest
         self.streams[i].recv.highest = f.c
         self.streams[i].recv.final_size = f.c
+        var first = not self.streams[i].reset
         self.streams[i].reset = True
         if self.recv_data > self.max_data_local:
             return FLOW_CONTROL_ERROR
+        if first:
+            # What the stream had left to read goes back to the connection's
+            # window here, all of it, the bytes that never came with the
+            # rest: the application may never read on, and what it does
+            # read after this is not counted again (`stream_consume`). Left
+            # out, every stream a client reset mid-upload took its unread
+            # tail out of the connection's window for good.
+            self._return_credit(f.c - self.streams[i].recv.read_offset)
         return 0
 
     # ------------------------------------------------------------ the application
@@ -1418,12 +1433,19 @@ struct QuicConn(Movable):
     def stream_consume(mut self, i: Int, n: Int):
         """The application took `n` bytes: the windows move on."""
         self.streams[i].recv.consume(n)
-        self.consumed_data += n
         var s = Pointer(to=self.streams[i])
+        if s[].reset:
+            return  # its whole length went back at the reset (`_on_reset`)
         if s[].recv.final_size < 0 and s[].recv_limit - s[].recv.read_offset < STREAM_WINDOW // 2:
             s[].recv_limit = s[].recv.read_offset + STREAM_WINDOW
             s[].recv_limit_sent = False
             self.stream_frames_due = True
+        self._return_credit(n)
+
+    @always_inline
+    def _return_credit(mut self, n: Int):
+        """`n` more of the connection's window is the client's to use again."""
+        self.consumed_data += n
         if self.max_data_local - self.consumed_data < CONN_WINDOW // 2:
             self.max_data_local = self.consumed_data + CONN_WINDOW
             self.max_data_pending = True
