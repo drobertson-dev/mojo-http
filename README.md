@@ -1,6 +1,6 @@
 # mojo-http
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/drobertson-dev/mojo-http)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-0969da)](https://deepwiki.com/drobertson-dev/mojo-http)
 
 Mojo HTTP is a native HTTP server, runtime and application framework for
 Mojo. Each worker owns its connections. When one handler waits for I/O,
