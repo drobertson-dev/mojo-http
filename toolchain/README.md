@@ -59,6 +59,11 @@ one build to the next; this project's shipped builds pass 64
 program, so the patch holds nothing to this toolchain: it is carried while
 Modular's compiler has no equivalent, and dropped with the rest.
 
+**Nor is another.** `async` and `await` compile without the warning Mojo
+1.2 gives those spellings (patch 0078). They are the same keywords as
+`__async` and `__await`, which never warned, and they are what this
+project's documentation writes. The patch changes no generated code.
+
 **A fault in the compiler** is fixed here, as a patch with a reproduction
 (`probes/`, and an IR test where one fits), and reported upstream
 ([docs/upstream-reports/](../docs/upstream-reports/README.md)); it is not
