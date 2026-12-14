@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.8 (2026-12-14)
 
 ### Memory budgets, native dictionaries and HTTP/2-only listeners
 
