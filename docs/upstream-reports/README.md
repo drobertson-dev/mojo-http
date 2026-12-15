@@ -11,13 +11,14 @@ patches.
 2026-11-22, the fault it repairs, its reproduction here and whether a report
 below covers it: about 44 distinct faults, 25 of them written up in reports
 01 to 12 and the comments, 19 not yet. Reports 13 to 17 were added on
-2026-11-30 and 2026-12-01, and reports 18 to 28 on 2026-12-14: they write
-up the faults that until then had a patch and a test program and no report.
+2026-11-30 and 2026-12-01, and reports 18 to 29 on 2026-12-14 and
+2026-12-15: they write up the faults that until then had a patch and a test
+program and no report.
 
 **Which are fixed upstream.** Every reproduction was run on 2026-12-14 with
 Modular's nightly 1.4.0.dev2026121417, Linux x86-64 (the column below).
 Fixed there: 01, 04, 05, 06, 10, 11 and 13, and most of 12. Still there: the
-rest. Reports 18 to 28 were written that day and hold only faults that
+rest. Reports 18 to 29 were written then and hold only faults that
 nightly still shows.
 
 That nightly no longer has `_asyncrt._run`, which the reproductions of
@@ -68,6 +69,7 @@ pixi run mojo run docs/upstream-reports/repros/loop_values.mojo
 | [26](26-child-coroutine-with-a-try-or-match-crashes-the-compiler.md) | (async) a child coroutine with a `try` or a `match` around its awaits crashes the compiler | [child_try_or_match.mojo](repros/child_try_or_match.mojo) | segmentation fault | still: segmentation fault | builds, `2` and `12101 12101 12125` (patches 0050 and 0060) |
 | [27](27-child-whose-first-await-is-under-an-if-never-finishes.md) | (async) a child coroutine whose first suspension is under an `if` never finishes | [first_await_under_an_if.mojo](repros/first_await_under_an_if.mojo) | segmentation fault; one of the two alone builds at `-O3` and never finishes | still: builds, and neither ever returns (`-1 -1`) | `1026 971089` (patch 0050) |
 | [28](28-suspension-that-branches-in-a-coroutine-awaited-and-called.md) | (async) an awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler | [suspension_body_branches.mojo](repros/suspension_body_branches.mojo) | segmentation fault, or a build that never finishes | still: the same | builds, `16 12011 102` (patch 0062) |
+| [29](29-memcmp-of-four-byte-elements-orders-by-the-last-differing-byte.md) | (standard library) `unsafe_memcmp` of elements whose size is a multiple of four orders by the last differing byte of a word, not the first (the case of upstream issue #6859 is fixed; this one is not) | [memcmp_word_order.mojo](repros/memcmp_word_order.mojo) | `-1 1` for the same bytes compared as `UInt32` and as bytes | still: the same | `1 1` (patch 0033) |
 
 [Comments for existing issues](comments-on-existing-issues.md) (#7368 and
 #7257 have been closed upstream since): #7368 (same
