@@ -1,7 +1,9 @@
 # Index: the patches, the faults they repair, and what is written up
 
 As of 2026-11-22. No program was built or run to make this index: every cell is taken from the
-documents and files named below.
+documents and files named below. Patches 0047 and later, and reports 13 to 28, came after it:
+[the README](README.md) has every report and what the latest nightly shows, and
+[the toolchain's notes](../../toolchain/NOTES.md) every patch.
 
 ## Summary
 
