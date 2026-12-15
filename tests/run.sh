@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build and run every tests/**/test_*.mojo (optionally filtered by substring;
 # `--reached`: only those a change in the working tree can reach, as
-# tests/buildkey.py reads the imports).
+# tests/buildkey.py reads the imports; with REACHED_SINCE=REF, the commits
+# since REF too).
 # Each test file is a plain program using std.testing.TestSuite.
 # A program is built again only when what it is built from has changed
 # since the build it still has in OUT (its sources, the compiler, the flags:
@@ -56,7 +57,15 @@ CPUS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 JOBS=${TEST_JOBS:-$((CPUS / 2))}
 [ "$JOBS" -ge 1 ] || JOBS=1
 if [ "$FILTER" = --reached ]; then
-    FILES=$(python3 "$ROOT/tests/buildkey.py" reached) || exit 1
+    # REACHED_SINCE=REF: the commits since REF as well as the working tree.
+    CHANGED=
+    if [ -n "${REACHED_SINCE:-}" ]; then
+        CHANGED=$( (git -C "$ROOT" diff --name-only "$REACHED_SINCE...HEAD" &&
+            git -C "$ROOT" status --porcelain --untracked-files=all | cut -c4- | sed 's/.* -> //') | sort -u) || exit 1
+        [ -n "$CHANGED" ] || CHANGED=README.md  # nothing changed: reach nothing
+    fi
+    # shellcheck disable=SC2086
+    FILES=$(python3 "$ROOT/tests/buildkey.py" reached $CHANGED) || exit 1
     echo "== reached by what has changed: $(printf '%s\n' $FILES | grep -c .) test program(s)"
 else
     FILES=$(find tests -name 'test_*.mojo' | sort | grep -F -- "$FILTER")

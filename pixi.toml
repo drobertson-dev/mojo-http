@@ -38,6 +38,8 @@ hpack-tables = { cmd = "python3 scripts/gen-hpack-tables.py --check", descriptio
 qpack-table = { cmd = "python3 scripts/gen-qpack-table.py --check", description = "Check mojo_http/h3/tables.mojo against RFC 9204's text" }
 check = { depends-on = ["toolchain-check", "lint", "hpack-tables", "qpack-table", "test"], description = "The pinned toolchain's files, lint, generated tables, tests" }
 sanitize = { cmd = "sh scripts/sanitize.sh", description = "All tests under AddressSanitizer; see scripts/sanitize.sh" }
+lanes = { cmd = "python3 scripts/lanes.py run", description = "The check lanes a change reaches (scripts/lanes.py), or --all, or those named; --since REF counts commits since REF too" }
+lanes-affected = { cmd = "python3 scripts/lanes.py affected", description = "Which check lanes a change reaches, and why (scripts/lanes.py), without running them" }
 toolchain-setup = { cmd = "python3 toolchain/setup.py", description = "Build, validate and select the toolchain (Mojo 1.2 with this project's patches) from its recipe (toolchain/README.md): --prepare-only, --build-only, --validate-only, --source-checkout PATH, --jobs N, --memory-mib M" }
 toolchain-pack = { cmd = "python3 toolchain/dist.py pack", description = "Pack the selected toolchain as an archive that installs by unpacking (build/toolchain/dist/; --pin records it in toolchain/dist.lock.json; --keep-debug)" }
 toolchain-install = { cmd = "python3 toolchain/dist.py install", description = "Fetch the archive of the toolchain that toolchain/dist.lock.json pins, check it, unpack it under build/toolchain/installed and try it; `mojo` in this environment is then that compiler: [ARCHIVE] [--prefix DIR] [--sha256 HEX]" }

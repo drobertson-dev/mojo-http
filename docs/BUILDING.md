@@ -132,7 +132,9 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run check` | The installed toolchain's files against the pin, the lint, the generated HPACK and QPACK tables checks, and every test (`tests/`) |
 | `pixi run lint [PATH...]` | What the compiler accepts and the program then gets wrong, reported (`tools/lint.mojo`: an address taken where its value is last mentioned), over this repository or the paths given; with no path, the lint is then checked against its own cases (`tests/lint/`) |
 | `pixi run test [FILTER]` | Tests only, optionally filtered by path substring; `pixi run test --reached` runs those a change in the working tree can reach |
-| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer |
+| `pixi run sanitize [FILTER]` | Every test under AddressSanitizer; `--reached` as for `test` |
+| `pixi run lanes [--since REF] [--all] [NAME...]` | The check lanes a change reaches (`scripts/lanes.py`: below), one at a time, logs in `build/lanes/`; `--all` every lane, or the ones named |
+| `pixi run lanes-affected [--since REF] [PATH...]` | Which lanes a change reaches, and why, without running them |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
 | `pixi run probes` | The reproductions of what Modular's Mojo 1.2.0 gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS; gRPC with grpcio (pinned, in a virtualenv); trailers through curl |
@@ -189,6 +191,31 @@ compiler, is in `tests/buildkey.py`; three things to know:
 - `pixi run python3 tests/buildkey.py why tests/http/test_parser.mojo`
   lists what a program is built from, and `... reached [PATH...]` the
   test programs a change reaches.
+
+**Which checks to run.** The whole sweep, every lane after the tests and the
+sanitizer, takes about an hour, and most changes cannot reach most of it.
+`scripts/lanes.py` knows what each lane builds and which parts of the
+library its traffic goes through (`h3` for QUIC and HTTP/3, `h2`, `tls`,
+`ws`, `core` for the event loop and the HTTP core, and so on), so it can
+tell which lanes a change reaches: a change to `mojo_http/quic/` reaches the
+tests and the sanitizer runs that build it, `quic-check`,
+`h3-grpc-ws-check` and `net-fuzz`, not the PostgreSQL or gRPC lanes. A
+change to what everything is built with (the toolchain, the locks,
+`pixi.toml`, the two selectors) reaches every lane, and so does a file no
+lane names that is not documentation. Three steps:
+
+1. While working: `pixi run test --reached`, then `pixi run lanes` (what the
+   working tree reaches).
+2. Before a push to main: `TEST_CACHE=0 pixi run check` and
+   `pixi run lanes --since origin/main`.
+3. At a milestone, before a release, and after a change to the toolchain,
+   the event loop or the HTTP core: `pixi run lanes --all` and
+   `pixi run sanitize`.
+
+`LANES_LOCK=FILE` makes `lanes` hold FILE with `flock` while it runs (the
+lanes listen on fixed ports, so two runs on one machine would collide).
+`python3 scripts/lanes.py lint` checks that the table names every Mojo
+program the lanes' scripts mention.
 
 The conformance lanes, the soak and `sanitize` accept `ASAN=1` (or are ASAN
 lanes), building the server under test with AddressSanitizer. Generated
