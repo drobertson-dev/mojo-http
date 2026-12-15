@@ -777,7 +777,7 @@ def qpack_seeds() -> List[List[UInt8]]:
     return s^
 
 
-def t_qpack(data: List[UInt8], mut rng: Rng, t: QpackTables) raises -> Int:
+def t_qpack(data: List[UInt8], mut rng: Rng, mut t: QpackTables) raises -> Int:
     var p = exact_new(data)
     var out = ByteBuf(64)
     var fields = List[Int]()
