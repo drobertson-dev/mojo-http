@@ -1,5 +1,7 @@
 # [BUG] An `if` that leaves under a condition the optimizer knows makes it drop live code: wrong results from an `if`/`elif` in a loop, from `except` blocks, and from loops that make no pass
 
+**Status, 14 December 2026:** In part: `loop_makes_no_pass` still gives 1 for 0 in its cases B and C on 1.3.0rc1 and the nightly 1.4.0.dev2026121417. The rest is fixed in both.
+
 Suggested labels: `mojo`, `compiler`.
 
 **Status on upstream's main (checked 2026-11-21 against the nightly

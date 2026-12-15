@@ -1,5 +1,7 @@
 # [BUG] An awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`, `async`.
 
 ### Bug description
@@ -66,4 +68,4 @@ pixi run mojo build docs/upstream-reports/repros/suspension_body_branches.mojo
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.

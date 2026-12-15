@@ -1,5 +1,7 @@
 # [BUG] Some Float64 values are written with too few digits, and read back as another double
 
+**Status, 14 December 2026:** Fixed in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `stdlib`.
 
 Unlike reports 01-05, this one is in the standard library, not the

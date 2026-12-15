@@ -1,5 +1,7 @@
 # [BUG] A `continue` of a `comptime for`, written in the `else` clause of a run-time loop of its body, does nothing at `-O0` and is refused above
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`.
 
 ### Bug description
@@ -65,4 +67,4 @@ pixi run mojo build -O3 docs/upstream-reports/repros/comptime_for_continue_in_el
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.

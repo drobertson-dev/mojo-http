@@ -1,5 +1,7 @@
 # [BUG] Awaiting a non-inlined coroutine that suspends leaks its frame
 
+**Status, 14 December 2026:** Still present: 80 bytes per await on 1.3.0rc1, and 64 on the nightly 1.4.0.dev2026121417, measured there with a program that drives the coroutine itself (that nightly no longer has `_asyncrt._run`).
+
 Suggested labels: `mojo`, `async`.
 
 ### Bug description

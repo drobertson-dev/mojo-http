@@ -1,5 +1,7 @@
 # [BUG] A loop that can never end is removed at `-O1` and above, and the program goes on past it
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`.
 
 ### Bug description
@@ -51,4 +53,4 @@ timeout 5 ./loop_that_cannot_end; echo "exit $?"
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.

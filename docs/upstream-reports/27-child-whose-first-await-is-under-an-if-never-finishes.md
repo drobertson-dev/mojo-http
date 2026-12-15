@@ -1,5 +1,7 @@
 # [BUG] A child coroutine whose first suspension is under an `if` never finishes
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`, `async`.
 
 ### Bug description
@@ -65,4 +67,4 @@ pixi run mojo build docs/upstream-reports/repros/first_await_under_an_if.mojo
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.

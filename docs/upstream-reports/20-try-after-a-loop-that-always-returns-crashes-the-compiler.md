@@ -1,5 +1,7 @@
 # [BUG] A `try` after a loop that every pass leaves by returning crashes the compiler at `-O1` and above
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`.
 
 ### Bug description
@@ -50,4 +52,4 @@ pixi run mojo build -O3 docs/upstream-reports/repros/try_after_loop_that_returns
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.

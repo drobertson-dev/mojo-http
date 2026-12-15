@@ -1,5 +1,7 @@
 # [BUG] An `Optional` used before a coroutine's first `__await` crashes the compiler
 
+**Status, 14 December 2026:** Fixed in 1.3.0rc1 and in the nightlies since 2026-12-04.
+
 Suggested labels: `mojo`, `async`.
 
 ### Bug description

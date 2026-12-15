@@ -1,5 +1,7 @@
 # [BUG] `os.listdir` reads past the end of readdir's buffer
 
+**Status, 14 December 2026:** Still present on main as of 2026-12-14, by reading its source (each `dirent` is still copied whole). Not run on macOS since.
+
 Suggested labels: `mojo`, `stdlib`.
 
 Like report 06, this one is in the standard library.

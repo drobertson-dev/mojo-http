@@ -1,5 +1,7 @@
 # [BUG] A coroutine reads a stack temporary of an earlier resume (stack-use-after-return from List bounds checks)
 
+**Status, 14 December 2026:** Fixed in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `async`.
 
 ### Bug description

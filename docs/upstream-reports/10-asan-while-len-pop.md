@@ -1,5 +1,7 @@
 # [BUG] `while len(list) > 0:` around `list.pop(i)` does not build with `--sanitize address`
 
+**Status, 14 December 2026:** Fixed in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+
 Suggested labels: `mojo`, `compiler`.
 
 **Status on upstream's main (checked 2026-11-21 against the nightly

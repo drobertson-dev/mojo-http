@@ -1,5 +1,7 @@
 # [BUG] `_Global` named by joining a parameter allocates on every lookup
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417. About 124 MiB on Linux.
+
 Suggested labels: `mojo`, `stdlib`.
 
 Like reports 06, 07 and 08, this one involves the standard library; where the

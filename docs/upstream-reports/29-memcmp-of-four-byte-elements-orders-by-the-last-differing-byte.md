@@ -1,5 +1,7 @@
 # [BUG] `unsafe_memcmp` of elements whose size is a multiple of four orders by the last differing byte of a word, not the first
 
+**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417. The case of issue #6859 is fixed; this one is not.
+
 Suggested labels: `mojo`, `mojo-stdlib`.
 
 ### Bug description
@@ -51,4 +53,4 @@ pixi run mojo run docs/upstream-reports/repros/memcmp_word_order.mojo
 
 ### System information
 
-Mojo 1.2.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.
