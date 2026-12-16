@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### HTTP/3 requests cost a quarter less of the server's own time
+### HTTP/3 requests and JSON documents cost a quarter less
 
 - **A request's Huffman-coded header values are decoded once per worker,
   not on every request.** We offer QPACK no dynamic table, so a client sends
@@ -18,6 +18,22 @@
   and refused is unchanged. With the two changes above, on the HTTP/3
   baseline profile with eight connections, the server's own CPU a request
   fell by 24% and requests a second rose by about 6%.
+- **`JsonDocument` reads and writes a document for less.** A string with no escape in it is written back from the document's
+  copy of its text instead of being decoded and encoded again; escaped
+  strings decode into one arena; every array's elements and every object's
+  members share one list each; the parse is one loop, not a call for each
+  value. What it accepts, refuses and writes is unchanged. With the two
+  changes below, on the JSON profile (`POST /json`), the server's CPU a
+  request fell by 28% and requests a second rose by 30%.
+- **Floats are written straight into the response.** The digits are the standard
+  library's, which the toolchain's float-rounding patch already makes
+  right; they are laid out as Python's `repr` does, straight into the
+  response, not a character at a time. Floats with a fraction read by
+  `JsonDocument` take an exact fast path when their digits fit in 53 bits.
+  Two million random floats, ties and near-ties included, are written as
+  Python writes them.
+- **UTF-8 is checked eight bytes at a time throughout a text**, not only
+  up to its first character that isn't ASCII.
 - **`pixi run lanes` runs only the check lanes a change reaches**
   (`scripts/lanes.py`), and `pixi run lanes-affected` says which and why.
   See [Tasks](docs/BUILDING.md#tasks).

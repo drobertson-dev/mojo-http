@@ -2,10 +2,10 @@ import { releases, github } from '../generated/navigation.json'
 
 const highlights = {
   unreleased: {
-    title: 'Cheaper HTTP/3 requests',
+    title: 'Cheaper HTTP/3 requests and JSON documents',
     points: [
-      "Each worker decodes a request's repeated Huffman-coded header values once, not on every request.",
-      'Streams are found eight IDs at a time, and request fields are checked a word at a time.',
+      "HTTP/3 requests cost 24% less of the server's own CPU: repeated header values decoded once, streams found eight at a time.",
+      'JSON documents cost 28% less CPU a request: strings without escapes copied as they came, one parse loop, floats written in place.',
       'pixi run lanes runs only the check lanes a change reaches.',
     ],
   },
