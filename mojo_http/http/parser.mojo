@@ -44,9 +44,10 @@ def utf8_valid(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p` are well-formed UTF-8 (RFC 3629: no
     overlong forms, surrogates or code points past U+10FFFF)."""
     var i = 0
-    while i + 8 <= n and load8(p + i) & _HIGHS == 0:
-        i += 8  # ASCII, eight bytes at a time
     while i < n:
+        if i + 8 <= n and load8(p + i) & _HIGHS == 0:
+            i += 8  # ASCII, eight bytes at a time, after any other character too
+            continue
         var c = Int(_byte(p, i))
         if c < 0x80:
             i += 1
