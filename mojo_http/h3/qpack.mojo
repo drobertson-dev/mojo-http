@@ -1,10 +1,15 @@
-"""QPACK (RFC 9204), without a dynamic table.
+"""QPACK (RFC 9204): our decoder without a dynamic table, our encoder with
+one for Date alone.
 
 This server advertises SETTINGS_QPACK_MAX_TABLE_CAPACITY 0, so a client's
 field sections may refer only to the static table (tables.mojo) or carry
 literals. Its encoder can set the capacity to zero, and its decoder
 can cancel streams. A field section that names a dynamic entry, or a
 Required Insert Count other than 0, is QPACK_DECOMPRESSION_FAILED.
+
+Our responses' Date goes into the client's dynamic table once a second,
+when the client allows a table (`QpackEncoder`), and each response refers
+to it in one byte instead of 31.
 
 `qpack_decode` gives fields as HPACK's decoder does (h2/hpack.mojo): their
 bytes onto a buffer, four Ints per field (offsets of name and value, and
@@ -96,6 +101,166 @@ def qpack_instructions(p: Int, n: Int, encoder: Bool) -> Int:
                     return start
                 return -QPACK_DECODER_STREAM_ERROR
     return at
+
+
+comptime _DATE_LEN = 29
+"""An IMF-fixdate's length ("Sun, 06 Nov 1994 08:49:37 GMT")."""
+comptime _DATE_ENTRY = 32 + 4 + _DATE_LEN
+"""A Date entry's size in a dynamic table (RFC 9204 3.2.1)."""
+comptime _DATE_STATIC = 6
+"""Date's name in the static table."""
+comptime _DYN_CAPACITY = 4 * _DATE_ENTRY
+"""The table we set up: four seconds' Dates. The one dropped for the next
+is four seconds old, long acknowledged."""
+
+
+struct QpackEncoder(Movable):
+    """Our side of a connection's QPACK dynamic table (RFC 9204 2.1, 4.3,
+    4.4), for one field: Date. Each second's goes in once, on our encoder
+    stream (`date_insert`); a response refers to it only once the client
+    has acknowledged it (`date_ready`), so no field section waits for an
+    insertion (none is blocked) and a client that never acknowledges just
+    gets the literal. The oldest entry is dropped to make room only when it
+    is acknowledged and no unacknowledged field section refers to it; else
+    the literal goes on until one can be. The client's decoder stream
+    (`on_decoder`) acknowledges sections and insertions, and cancels
+    streams."""
+
+    var max_entries: Int
+    """The client's SETTINGS_QPACK_MAX_TABLE_CAPACITY / 32 (RFC 9204
+    4.5.1.1), or 0: no table."""
+    var capacity: Int
+    """The capacity we have set, 0 until we set it."""
+    var inserted: Int
+    """Insertions so far: the next entry's absolute index."""
+    var dropped: Int
+    """Entries evicted: the oldest one's absolute index."""
+    var known: Int
+    """The Known Received Count: entries the client has acknowledged."""
+    var date_index: Int
+    """The newest Date entry's absolute index, or -1."""
+    var date_second: Int
+    """The second whose Date it holds."""
+    var tried: Int
+    """The second of the last insertion tried: one try a second."""
+    var unacked: List[Int]
+    """Field sections that refer to an entry and are not acknowledged yet:
+    a stream ID and the entry's absolute index for each, oldest first."""
+
+    def __init__(out self):
+        self.max_entries = 0
+        self.capacity = 0
+        self.inserted = 0
+        self.dropped = 0
+        self.known = 0
+        self.date_index = -1
+        self.date_second = -1
+        self.tried = -1
+        self.unacked = List[Int]()
+
+    def start(mut self, peer_capacity: Int):
+        """The client's SETTINGS: a table if it allows one of two Dates or
+        more."""
+        if peer_capacity >= 2 * _DATE_ENTRY and self.max_entries == 0:
+            self.max_entries = peer_capacity // 32
+
+    def _held(self, index: Int) -> Bool:
+        """Whether an unacknowledged field section refers to entry `index`."""
+        for k in range(1, len(self.unacked), 2):
+            if self.unacked[k] == index:
+                return True
+        return False
+
+    def date_insert(mut self, mut out: ByteBuf, value: Int, value_len: Int, second: Int, peer_capacity: Int) -> Bool:
+        """Insert `second`'s Date, the encoder stream's instructions
+        appended to `out`. False if there is no table, or no room yet."""
+        if self.max_entries == 0 or value_len != _DATE_LEN or self.tried == second:
+            return False
+        self.tried = second
+        if self.capacity == 0:
+            self.capacity = min(peer_capacity, _DYN_CAPACITY)
+            _append_int(out, self.capacity, 5, 0x20)  # Set Dynamic Table Capacity
+        if self.inserted - self.dropped >= self.capacity // _DATE_ENTRY:
+            # Full: the oldest goes, if it may (RFC 9204 2.1.1).
+            if self.dropped >= self.known or self._held(self.dropped):
+                return False
+            self.dropped += 1
+        # Insert with Name Reference: the static table's "date", the value
+        # as it is (Huffman would save seven bytes once a second).
+        _append_int(out, _DATE_STATIC, 6, 0xC0)
+        _append_int(out, value_len, 7, 0)
+        out.append(value, value_len)
+        self.date_index = self.inserted
+        self.date_second = second
+        self.inserted += 1
+        return True
+
+    def date_ready(self, second: Int) -> Bool:
+        """Whether a response this second may refer to the Date entry."""
+        return self.date_index >= 0 and self.date_second == second and self.known > self.date_index
+
+    def begin_with_date(mut self, mut out: ByteBuf, stream_id: Int):
+        """A field section's prefix when it refers to the Date entry, which
+        is then the line `date_line` writes: Required Insert Count the
+        entry's index + 1, Base the same (RFC 9204 4.5.1)."""
+        var ric = self.date_index + 1
+        _append_int(out, ric % (2 * self.max_entries) + 1, 8, 0)
+        out.append_byte(0)  # Delta Base 0, sign 0: Base = Required Insert Count
+        self.unacked.append(stream_id)
+        self.unacked.append(self.date_index)
+
+    @staticmethod
+    def date_line(mut out: ByteBuf):
+        """The Date entry, indexed: dynamic, relative index 0 (Base - 1)."""
+        out.append_byte(0x80)
+
+    def on_decoder(mut self, p: Int, n: Int) -> Int:
+        """The client's decoder stream: bytes of complete instructions, or
+        a negated connection error (RFC 9204 4.4)."""
+        var at = 0
+        while at < n:
+            var start = at
+            var first = _b(p + at)
+            var v = 0
+            var ok: Bool
+            if (first & 0x80) != 0:
+                ok = _int(p, n, at, 7, v)
+            else:
+                ok = _int(p, n, at, 6, v)
+            if not ok:
+                # A 62-bit integer fits in the prefix plus nine more bytes.
+                # Leave a split instruction in the QUIC buffer.
+                if n - start < 10:
+                    return start
+                return -QPACK_DECODER_STREAM_ERROR
+            if (first & 0x80) != 0:
+                # Section Acknowledgment: the stream's oldest section that
+                # refers to the table. None is an error (4.4.1).
+                var found = -1
+                for k in range(0, len(self.unacked), 2):
+                    if self.unacked[k] == v:
+                        found = k
+                        break
+                if found < 0:
+                    return -QPACK_DECODER_STREAM_ERROR
+                self.known = max(self.known, self.unacked[found + 1] + 1)
+                _ = self.unacked.pop(found + 1)
+                _ = self.unacked.pop(found)
+            elif (first & 0x40) != 0:
+                # Stream Cancellation: its sections are no longer held.
+                var k = 0
+                while k < len(self.unacked):
+                    if self.unacked[k] == v:
+                        _ = self.unacked.pop(k + 1)
+                        _ = self.unacked.pop(k)
+                    else:
+                        k += 2
+            else:
+                # Insert Count Increment (4.4.3).
+                if v == 0 or self.known + v > self.inserted:
+                    return -QPACK_DECODER_STREAM_ERROR
+                self.known += v
+        return at
 
 
 def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):

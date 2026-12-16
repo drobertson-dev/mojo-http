@@ -5,6 +5,7 @@
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.h3.qpack import (
+    QpackEncoder,
     qpack_static_field,
     STATIC_ENTRIES,
     QPACK_DECODER_STREAM_ERROR,
@@ -288,6 +289,103 @@ def test_a_static_name_writes_as_a_found_one() raises:
             assert_equal(x, y, v)
         _ = name^
         _ = value^
+
+
+def _bytes(b: ByteBuf) -> List[Int]:
+    var out = List[Int]()
+    for k in range(b.readable()):
+        out.append(Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b.read_ptr() + k)[]))
+    return out^
+
+
+def _feed(mut e: QpackEncoder, var instr: List[UInt8]) -> Int:
+    var n = e.on_decoder(Int(instr.unsafe_ptr()), len(instr))
+    _ = instr^
+    return n
+
+
+def test_the_date_table() raises:
+    var date = String("Tue, 15 Dec 2026 23:59:01 GMT")
+    var d = Int(date.unsafe_ptr())
+    var e = QpackEncoder()
+    var out = ByteBuf(64)
+    # No table until the client allows one of two Dates or more.
+    e.start(64)
+    assert_equal(e.date_insert(out, d, 29, 1, 64), False)
+    e.start(4096)
+    assert_equal(e.max_entries, 128)
+    assert_true(e.date_insert(out, d, 29, 1, 4096))
+    # Set Dynamic Table Capacity 260 (001, 5-bit prefix), then an insertion
+    # with the static name "date" (6) and the 29 bytes as they are.
+    var got = _bytes(out)
+    assert_equal(got[0], 0x3F)  # 31 and more
+    assert_equal(got[1], 260 - 31 - 128 + 128)
+    assert_equal(got[2], 1)
+    assert_equal(got[3], 0xC6)
+    assert_equal(got[4], 29)
+    assert_equal(len(got), 5 + 29)
+    # Not acknowledged yet: not to be referred to; once a second only.
+    assert_equal(e.date_ready(1), False)
+    assert_equal(e.date_insert(out, d, 29, 1, 4096), False)
+    # Insert Count Increment 1: acknowledged.
+    assert_equal(_feed(e, [UInt8(0x01)]), 1)
+    assert_true(e.date_ready(1))
+    assert_equal(e.date_ready(2), False)
+    # A section that refers to it: Required Insert Count 1 encodes as 2,
+    # Base equal to it, the entry at relative index 0.
+    var sec = ByteBuf(16)
+    e.begin_with_date(sec, 4)
+    QpackEncoder.date_line(sec)
+    assert_equal(_bytes(sec), [2, 0, 0x80])
+    # Its Section Acknowledgment (stream 4); a second one is an error.
+    assert_equal(_feed(e, [UInt8(0x84)]), 1)
+    assert_true(_feed(e, [UInt8(0x84)]) < 0)
+    # More increments than insertions: an error.
+    assert_true(_feed(e, [UInt8(0x01)]) < 0)
+    _ = date^
+
+
+def test_the_oldest_date_goes_only_when_free() raises:
+    var date = String("Tue, 15 Dec 2026 23:59:01 GMT")
+    var d = Int(date.unsafe_ptr())
+    var e = QpackEncoder()
+    e.start(4096)
+    var out = ByteBuf(256)
+    for sec in range(4):
+        assert_true(e.date_insert(out, d, 29, sec, 4096))
+    # Four fill 260 bytes. A section on stream 8 refers to the fourth,
+    # Section Acknowledgment by stream, Known Received Count from it.
+    e.begin_with_date(out, 8)
+    assert_equal(e.known, 0)
+    # The fifth needs the first's room, which isn't acknowledged: refused.
+    assert_equal(e.date_insert(out, d, 29, 4, 4096), False)
+    assert_equal(_feed(e, [UInt8(0x88)]), 1)  # ack of stream 8: entries 0-3 received
+    assert_equal(e.known, 4)
+    assert_true(e.date_insert(out, d, 29, 5, 4096))
+    assert_equal(e.dropped, 1)
+    # A section still holding the oldest entry keeps it: a section on
+    # stream 12 refers to entry 4; four more seconds, and entry 1, 2, 3 go,
+    # then entry 4 is held.
+    _ = _feed(e, [UInt8(0x01)])  # entry 4 acknowledged
+    e.begin_with_date(out, 12)
+    for sec in range(6, 9):
+        _ = _feed(e, [UInt8(0x01)]) if e.known < e.inserted else 0
+        assert_true(e.date_insert(out, d, 29, sec, 4096), String(sec))
+    _ = _feed(e, [UInt8(0x01)])
+    assert_equal(e.dropped, 4)
+    assert_equal(e.date_insert(out, d, 29, 9, 4096), False)  # entry 4 is held by stream 12
+    # Stream Cancellation (01, stream 12) lets it go.
+    assert_equal(_feed(e, [UInt8(0x4C)]), 1)
+    assert_true(e.date_insert(out, d, 29, 10, 4096))
+    _ = date^
+
+
+def test_a_split_decoder_instruction_waits() raises:
+    var e = QpackEncoder()
+    e.start(4096)
+    # Section Acknowledgment of stream 200: 0xFF then 200 - 127 = 73, sent
+    # in two pieces: the first piece is left for later.
+    assert_equal(_feed(e, [UInt8(0xFF)]), 0)
 
 
 def main() raises:

@@ -131,6 +131,7 @@ from .qpack import (
     QPACK_DECOMPRESSION_FAILED,
     QPACK_OK,
     QPACK_TOO_LARGE,
+    QpackEncoder,
     QpackTables,
     qpack_begin,
     qpack_decode,
@@ -292,9 +293,15 @@ struct H3Conn(Movable):
     var reset_tokens: Int
     var reset_at: Int
     """The reset rate limit's bucket (in thousandths), and when it was last filled."""
+    var qpe: QpackEncoder
+    """Our side of the client's QPACK dynamic table (Date's entries)."""
+    var encoder: Int
+    """Our QPACK encoder stream's ID, -1 until a Date entry needs it."""
 
     def __init__(out self, quic: Int, env: Int):
         self.quic = quic
+        self.qpe = QpackEncoder()
+        self.encoder = -1
         self.env = env
         self.goaway_id = -1
         self.reset_tokens = _RESET_BURST * 1000
@@ -501,6 +508,25 @@ def _connection_specific(p: Int, n: Int) -> Bool:
     )
 
 
+def _insert_date(h: H3Ptr, q: QuicPtr, value: Int, value_len: Int, second: Int):
+    """This second's Date into the client's dynamic table, on our encoder
+    stream (opened the first time). Without a unidirectional stream to
+    open, the table is given up: Date goes as a literal."""
+    var b = ByteBuf(64)
+    if h[].encoder < 0:
+        var i = q[].open_uni_stream()
+        if i < 0:
+            h[].qpe.max_entries = 0
+            return
+        h[].encoder = q[].streams[i].id
+        b.append_byte(UInt8(STREAM_QPACK_ENCODER))
+    if h[].qpe.date_insert(b, value, value_len, second, h[].peer_settings.qpack_max_table_capacity) or b.readable() > 0:
+        var i = _qstream(q, h[].encoder)
+        if i >= 0:
+            q[].stream_write(i, b.read_ptr(), b.readable())
+    _ = b^
+
+
 def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, length: Int):
     """The response's HEADERS frame: :status, date, content-length (if
     known) and the handler's fields."""
@@ -511,11 +537,23 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
     var t = _tables(cx)
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     hb[].clear()
-    qpack_begin(hb[])
-    qpack_status(hb[], t[], code)
     cx[].date.update(exec_at(cx[].executor)[].now())
     var env = EnvPtr(unsafe_from_address=h[].env)
-    if cx[].date.enabled:
+    # Date from the client's dynamic table when it has this second's (one
+    # byte), else as a literal.
+    var dynamic = False
+    if cx[].date.enabled and h[].qpe.max_entries > 0:
+        if h[].qpe.date_second != cx[].date.second and h[].qpe.tried != cx[].date.second:
+            _insert_date(h, q, cx[].date.line.read_ptr() + 6, cx[].date.line.readable() - 8, cx[].date.second)
+        dynamic = h[].qpe.date_ready(cx[].date.second)
+    if dynamic:
+        h[].qpe.begin_with_date(hb[], hs[].id)
+    else:
+        qpack_begin(hb[])
+    qpack_status(hb[], t[], code)
+    if dynamic:
+        QpackEncoder.date_line(hb[])
+    elif cx[].date.enabled:
         if env[].date_second != cx[].date.second:
             # The cached line is "Date: <29 characters>\r\n". Its value goes as it
             # is, not Huffman-coded: the code would save seven bytes of it, and
@@ -1078,6 +1116,7 @@ def _read_control(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
                 if code != 0:
                     return code
                 h[].have_settings = True
+                h[].qpe.start(h[].peer_settings.qpack_max_table_capacity)
             elif has_id:
                 var code = _push_id(h, kind, hs[].block)
                 if code != 0:
@@ -1128,7 +1167,10 @@ def _read_uni(h: H3Ptr, q: QuicPtr, i: Int, hs: H3StreamPtr) -> Int:
     if hs[].kind == _KIND_ENCODER or hs[].kind == _KIND_DECODER:
         if q[].streams[i].recv.final_size >= 0:
             return H3_CLOSED_CRITICAL_STREAM
-        n = qpack_instructions(q[].stream_read_ptr(i), n, hs[].kind == _KIND_ENCODER)
+        if hs[].kind == _KIND_ENCODER:
+            n = qpack_instructions(q[].stream_read_ptr(i), n, True)
+        else:
+            n = h[].qpe.on_decoder(q[].stream_read_ptr(i), n)
         if n < 0:
             return -n
     if n > 0:
