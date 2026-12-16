@@ -2,11 +2,11 @@ import { releases, github } from '../generated/navigation.json'
 
 const highlights = {
   unreleased: {
-    title: 'Cheaper HTTP/3 requests and JSON documents',
+    title: 'Cheaper HTTP/3 and JSON, and forms read as Starlette reads them',
     points: [
       "HTTP/3 requests cost 24% less of the server's own CPU: repeated header values decoded once, streams found eight at a time.",
       'JSON documents cost 28% less CPU a request: strings without escapes copied as they came, one parse loop, floats written in place.',
-      'pixi run lanes runs only the check lanes a change reaches.',
+      'read_form reads a whole form in a plain handler, and urlencoded forms keep to Starlette\'s limits.',
     ],
   },
   '0.0.10': {

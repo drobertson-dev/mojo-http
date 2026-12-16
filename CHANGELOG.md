@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### HTTP/3 requests and JSON documents cost a quarter less
+### Cheaper HTTP/3 and JSON, and forms read as Starlette reads them
 
 - **A request's Huffman-coded header values are decoded once per worker,
   not on every request.** We offer QPACK no dynamic table, so a client sends
@@ -34,6 +34,17 @@
   Python writes them.
 - **UTF-8 is checked eight bytes at a time throughout a text**, not only
   up to its first character that isn't ASCII.
+- **`read_form(req)` reads a whole form in a plain handler**, as
+  Starlette's `await request.form()` does: an urlencoded or multipart body,
+  by the parser and limits of `Form` and `File` inputs, as a `FormData`
+  of text fields and `UploadFile`s. See [Inputs](docs/API.md#inputs).
+- **An urlencoded form past Starlette's limits is refused, as FastAPI
+  refuses it:** more than 1000 fields, or a field whose name and value
+  come to more than 1 MiB as sent, is a 400 with Starlette's words, where
+  any number of fields was taken before.
+- **The HttpArena entry answers `POST /parse`**, the resilience suite's
+  parser target: a gzip or deflate body decoded by `mojo_http.compress`
+  (1 MiB at most), JSON by `JsonDocument`, a form by `read_form`.
 - **`pixi run lanes` runs only the check lanes a change reaches**
   (`scripts/lanes.py`), and `pixi run lanes-affected` says which and why.
   See [Tasks](docs/BUILDING.md#tasks).

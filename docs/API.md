@@ -497,7 +497,27 @@ struct Upload(Route):
   [settings file](DEPLOYING.md#settings)); an Api that sets its own
   `api.max_upload` uses that instead. Within it, Starlette's limits, with
   its 400s: a text part up to 1 MiB, 1000 files, 1000 fields. An
-  urlencoded body is collected as any other, within `max_body`.
+  urlencoded body is collected as any other, within `max_body`, and
+  Starlette's limits hold for it too: at most 1000 fields, and a field's
+  name and value at most 1 MiB together as sent.
+- **A whole form in a plain handler:** `read_form(req)` is Starlette's
+  `await request.form()`. It reads an urlencoded or multipart body by the
+  same parser and limits as `Form` and `File` inputs, and gives a
+  `FormData`: the text fields in order (`keys`, `values`; `get(name)`
+  the last, `getlist(name)` every one) and the files (`file_keys`,
+  `files`, each an `UploadFile`). A multipart body's large files go to a
+  temporary file, removed with the last `UploadFile` that holds it. A
+  body of another type is an empty form; one Starlette refuses raises
+  `HTTPException(400, ...)` in its words.
+
+  ```mojo
+  def submit(req: Request, res: Response):
+      try:
+          var form = read_form(req)
+          res.text(form.get("name").or_else("anonymous"))
+      except:
+          res.status(400)
+  ```
 - **In memory:** at most `max_upload_memory` of one body's files (8 MiB,
   a setting too), and as much again of its other fields, which is how
   Go's `ParseMultipartForm` counts. A file that would take the files
