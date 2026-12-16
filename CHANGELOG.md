@@ -12,6 +12,12 @@
 - **A connection's streams are found eight IDs at a time, and once per
   turn.** The HTTP/3 layer asked for each stream by ID up to three times a
   turn, through a one-at-a-time scan.
+- **HTTP/3 responses carry Date in one byte.** When a client allows a
+  QPACK dynamic table, each second's Date goes into it once, on our
+  encoder stream, and every response refers to it, once the client has
+  acknowledged it (so no response waits): about 12 bytes on the wire for a
+  small response, where it was 41. A stream's place in its connection is
+  kept between lookups, and content-length is written by its static index.
 - **Request fields are checked a word at a time** (HTTP/2 and HTTP/3):
   values eight bytes at a time for control bytes, names compared with the
   pseudo-header and special field names a word at a time. What is accepted
