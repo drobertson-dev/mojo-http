@@ -41,6 +41,83 @@ def _length(data: Int) -> Int:
     return data & 0xFFFFFFFF
 
 
+def _append_utf8(mut out: List[UInt8], cp: Int):
+    if cp < 0x80:
+        out.append(UInt8(cp))
+    elif cp < 0x800:
+        out.append(UInt8(0xC0 | (cp >> 6)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+    elif cp < 0x10000:
+        out.append(UInt8(0xE0 | (cp >> 12)))
+        out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+    else:
+        out.append(UInt8(0xF0 | (cp >> 18)))
+        out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+        out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+
+
+comptime _POW10 = SIMD[DType.float64, 32](
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+)
+"""10^0 to 10^22: every one a double exactly."""
+
+
+def _json_float(s: StringSpan) -> Optional[Float64]:
+    """A JSON number with a fraction or an exponent (its grammar checked):
+    exactly, at once, when its digits make an integer below 2^53 and the
+    power of ten to apply is at most 22 either way (one product or quotient
+    of two exact doubles, rounded once: Clinger's fast path); else
+    `parse_float`."""
+    var p = Int(s.unsafe_ptr())
+    var n = s.byte_length()
+    var i = 0
+    var negative = _b(p, 0) == 0x2D
+    if negative:
+        i = 1
+    var w = 0
+    var digits = 0  # significant digits in w
+    var scale = 0  # the power of ten of w's last digit, before the exponent
+    var in_fraction = False
+    while i < n:
+        var c = _b(p, i)
+        if c == 0x2E:
+            in_fraction = True
+        elif c >= 0x30 and c <= 0x39:
+            if w != 0 or c != 0x30:
+                digits += 1
+                if digits > 16:
+                    return parse_float(s)
+                w = w * 10 + (c - 0x30)
+            if in_fraction:
+                scale -= 1
+        else:
+            break  # e or E
+        i += 1
+    if i < n:
+        i += 1
+        var minus = _b(p, i) == 0x2D
+        if minus or _b(p, i) == 0x2B:
+            i += 1
+        var e = 0
+        while i < n:
+            e = e * 10 + (_b(p, i) - 0x30)
+            if e > 1000:
+                return parse_float(s)
+            i += 1
+        scale += -e if minus else e
+    if w >= 1 << 53 or scale > 22 or scale < -22:
+        return parse_float(s)
+    var f = Float64(w)
+    if scale >= 0:
+        f *= _POW10[scale]
+    else:
+        f /= _POW10[-scale]
+    return -f if negative else f
+
+
 def _reverse(mut items: List[_Value], start: Int, end: Int):
     var i = start
     var j = end - 1
@@ -162,14 +239,37 @@ struct JsonDocument(Movable, JsonWritable):
             if c == 0x5C or c < 0x20:
                 break
             i += 1
-        # An escape, a control byte or no closing quote: the reader's way.
-        r.i = start
-        var decoded = r.string()
-        if r.fatal:
-            return _Value(_NULL, 0)  # the caller reports it, as before
+        # An escape, a control byte or no closing quote: decoded into the
+        # arena, the runs between escapes copied whole.
         var at = len(self._arena)
-        self._arena.extend(decoded.as_bytes())
-        return _Value(_DECODED, _span(at, decoded.byte_length()))
+        var run = start + 1
+        i = run
+        while i < n:
+            var c = _b(base, i)
+            if c == 0x22:
+                self._arena.extend(Span(self._text)[run:i])
+                r.i = i + 1
+                return _Value(_DECODED, _span(at, len(self._arena) - at))
+            if c == 0x5C:
+                self._arena.extend(Span(self._text)[run:i])
+                if i + 1 >= n:
+                    break  # a backslash last: unterminated, as Python says
+                r.i = i
+                var cp = r.escape()
+                if cp < 0:
+                    return _Value(_NULL, 0)  # failed: the caller reports it
+                _append_utf8(self._arena, cp)
+                i = r.i
+                run = i
+                continue
+            if c < 0x20:
+                r.i = i
+                r.fail("Invalid control character at")
+                return _Value(_NULL, 0)
+            i += 1
+        r.i = start
+        r.fail("Unterminated string starting at")
+        return _Value(_NULL, 0)
 
     def _scalar(mut self, mut r: JsonReader, c: Int) raises -> _Value:
         """A value that isn't a container, at `c`, the byte at the cursor."""
@@ -191,7 +291,7 @@ struct JsonDocument(Movable, JsonWritable):
             if v:
                 return _Value(_INT, v.value())
         elif form == 2:
-            var f = parse_float(r.raw(start))
+            var f = _json_float(r.raw(start))
             if f and f.value() - f.value() == 0:
                 self._floats.append(f.value())
                 return _Value(_FLOAT, len(self._floats) - 1)

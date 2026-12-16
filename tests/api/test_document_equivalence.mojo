@@ -5,6 +5,7 @@ for broken ones."""
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.api import JsonDocument, to_json
+from mojo_http.api.document import _json_float
 from mojo_http.api.json import JsonReader, JsonWritable, encode_bytes, parse_float, parse_int, write_string_bytes
 from mojo_http.http.buffer import ByteBuf
 
@@ -370,6 +371,44 @@ def test_broken_documents_fail_as_before() raises:
             new_err = String(e)
         assert_equal(new_err, old_err, String("trial ", trial))
         assert_equal(new_out, old_out, String("trial ", trial))
+
+
+def a_decimal(mut rng: Rng) -> String:
+    """A JSON number with a fraction or an exponent: up to 20 digits, with
+    leading and trailing zeros, exponents near and past the fast path's."""
+    var out = String("-") if rng.below(2) == 0 else String()
+    var whole = rng.below(6)
+    if whole == 0:
+        out += "0"
+    else:
+        out += chr(49 + rng.below(9))
+        for _ in range(whole - 1):
+            out += chr(48 + rng.below(10))
+    var has_fraction = rng.below(4) != 0
+    if has_fraction:
+        out += "."
+        for _ in range(1 + rng.below(18)):
+            out += chr(48 + (0 if rng.below(5) == 0 else rng.below(10)))
+    if not has_fraction or rng.below(3) == 0:
+        out += "e" if rng.below(2) == 0 else "E"
+        var r = rng.below(3)
+        if r == 0:
+            out += "-"
+        elif r == 1:
+            out += "+"
+        out += String(rng.below(40) if rng.below(4) != 0 else rng.below(400))
+    return out
+
+
+def test_fast_floats_are_the_parsers_doubles() raises:
+    var rng = Rng(2026)
+    for trial in range(200000):
+        var t = a_decimal(rng)
+        var want = parse_float(t)
+        var got = _json_float(t)
+        assert_equal(Bool(got), Bool(want), t)
+        if want:
+            assert_equal(got.value().to_bits(), want.value().to_bits(), String("trial ", trial, ": ", t))
 
 
 def main() raises:

@@ -1675,53 +1675,53 @@ struct JsonReader(Movable):
         self.i += 4
         return v
 
-    def _escape(mut self, mut out: String) -> Bool:
-        """At a backslash inside a string: append what it stands for."""
+    def escape(mut self) -> Int:
+        """At a backslash inside a string: the code point it stands for (an
+        unpaired surrogate as U+FFFD), past it; -1, failed, if malformed."""
         var at = self.i
         self.i += 1
         var c = self.peek()
         self.i += 1
-        if c == 0x22:
-            out += '"'
-        elif c == 0x5C:
-            out += "\\"
-        elif c == 0x2F:
-            out += "/"
-        elif c == 0x62:
-            out += "\x08"
-        elif c == 0x66:
-            out += "\x0c"
-        elif c == 0x6E:
-            out += "\n"
-        elif c == 0x72:
-            out += "\r"
-        elif c == 0x74:
-            out += "\t"
-        elif c == 0x75:
+        if c == 0x22 or c == 0x5C or c == 0x2F:
+            return c
+        if c == 0x62:
+            return 0x08
+        if c == 0x66:
+            return 0x0C
+        if c == 0x6E:
+            return 0x0A
+        if c == 0x72:
+            return 0x0D
+        if c == 0x74:
+            return 0x09
+        if c == 0x75:
             var cp = self._hex4()
             if cp < 0:
                 self.i = at + 1  # (Python's position: the "u")
                 self.fail("Invalid \\uXXXX escape")
-                return False
+                return -1
             if cp >= 0xD800 and cp <= 0xDBFF:
                 # A high surrogate: a low one should follow.
                 var back = self.i
                 if self.word("\\u"):
                     var lo = self._hex4()
                     if lo >= 0xDC00 and lo <= 0xDFFF:
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                    else:
-                        self.i = back
-                        cp = 0xFFFD
-                else:
-                    cp = 0xFFFD
-            elif cp >= 0xDC00 and cp <= 0xDFFF:
-                cp = 0xFFFD  # a lone low surrogate has no UTF-8 form
-            out += chr(cp)
-        else:
-            self.i = at
-            self.fail("Invalid \\escape")
+                        return 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    self.i = back
+                return 0xFFFD
+            if cp >= 0xDC00 and cp <= 0xDFFF:
+                return 0xFFFD  # a lone low surrogate has no UTF-8 form
+            return cp
+        self.i = at
+        self.fail("Invalid \\escape")
+        return -1
+
+    def _escape(mut self, mut out: String) -> Bool:
+        """At a backslash inside a string: append what it stands for."""
+        var cp = self.escape()
+        if cp < 0:
             return False
+        out += chr(cp)
         return True
 
     def string(mut self) -> String:
