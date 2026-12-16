@@ -42,6 +42,13 @@
   refuses it:** more than 1000 fields, or a field whose name and value
   come to more than 1 MiB as sent, is a 400 with Starlette's words, where
   any number of fields was taken before.
+- **Decompression copies repeated data in runs, not a byte at a time.**
+  A match whose source overlaps what it writes (a run of one byte, a
+  short repeating pattern) is copied in runs that double, and any other in
+  one copy. This is the decoder behind WebSocket compression, gRPC
+  messages and the HttpArena entry's `/parse`; under the resilience
+  suite's gzip bomb the entry decoded six times as many requests in the
+  same time, at under half the memory.
 - **The HttpArena entry answers `POST /parse`**, the resilience suite's
   parser target: a gzip or deflate body decoded by `mojo_http.compress`
   (1 MiB at most), JSON by `JsonDocument`, a form by `read_form`.
