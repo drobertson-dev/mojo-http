@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### HTTP/3 requests cost a quarter less of the server's own time
+
+- **A request's Huffman-coded header values are decoded once per worker,
+  not on every request.** We offer QPACK no dynamic table, so a client sends
+  every field of every request as a literal: the same authority and
+  user-agent, Huffman-coded the same way each time. Each worker now keeps
+  its last sixteen decoded literals and copies one it meets again.
+- **A connection's streams are found eight IDs at a time, and once per
+  turn.** The HTTP/3 layer asked for each stream by ID up to three times a
+  turn, through a one-at-a-time scan.
+- **Request fields are checked a word at a time** (HTTP/2 and HTTP/3):
+  values eight bytes at a time for control bytes, names compared with the
+  pseudo-header and special field names a word at a time. What is accepted
+  and refused is unchanged.
+
+On the HTTP/3 baseline profile, with eight connections, the server's own
+CPU a request fell by 24% and requests a second rose by about 6%.
+
+### Checks
+
+- **`pixi run lanes` runs only the check lanes a change reaches**
+  (`scripts/lanes.py`), and `pixi run lanes-affected` says which and why.
+  See [Which checks to run](docs/BUILDING.md#tasks).
+
 ## 0.0.10 (2026-12-14)
 
 ### A fixed memory budget recovers from what the application already holds
