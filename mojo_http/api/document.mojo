@@ -171,6 +171,8 @@ struct JsonDocument(Movable, JsonWritable):
     containers, moved to `_items` or `_names`/`_values` as each closes."""
 
     def __init__(out self, text: StringSpan, max_depth: Int = 64) raises:
+        if text.byte_length() >= 1 << 32:
+            raise Error("JSON document too large")  # (a string's place is held in 32 bits)
         self._root = _Value(_NULL, 0)
         self._text = List[UInt8](capacity=text.byte_length())
         self._text.extend(text.as_bytes())

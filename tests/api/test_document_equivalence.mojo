@@ -231,9 +231,9 @@ def ws(mut rng: Rng) -> String:
 
 def a_string(mut rng: Rng) -> String:
     var out = String('"')
-    var n = rng.below(24)
+    var n = rng.below(40)  # its first escape at every place in a word
     for _ in range(n):
-        var r = rng.below(40)
+        var r = rng.below(44)
         if r == 0:
             out += "\\n"
         elif r == 1:
@@ -252,6 +252,12 @@ def a_string(mut rng: Rng) -> String:
             out += "😀"
         elif r == 8:
             out += "\\/"
+        elif r == 40:
+            out += "\\u0000"
+        elif r == 41:
+            out += "\\ud800\\u0041"  # a high surrogate, then not a low one
+        elif r == 42:
+            out += "\\uDBFF\\uDFFF"
         else:
             out += chr(97 + rng.below(26))
     return out + '"'
@@ -314,14 +320,15 @@ def a_value(mut rng: Rng, depth: Int) -> String:
 def test_documents_write_back_as_before() raises:
     var rng = Rng(0xC0FFEE)
     for trial in range(4000):
-        var text = ws(rng) + a_value(rng, 6) + ws(rng)
+        var text = ws(rng) + a_value(rng, 3 + rng.below(8)) + ws(rng)
+        var depth = 64 if rng.below(3) != 0 else 1 + rng.below(10)
         var old_err = String()
         var new_err = String()
         var old_out = String()
         var new_out = String()
         var k = rng.below(21) - 10
         try:
-            var d = OldDocument(text)
+            var d = OldDocument(text, depth)
             for i in range(d.array_count()):
                 d.reverse_array(i)
                 d.rotate_array(i, k + i)
@@ -329,7 +336,7 @@ def test_documents_write_back_as_before() raises:
         except e:
             old_err = String(e)
         try:
-            var d = JsonDocument(text)
+            var d = JsonDocument(text, depth)
             for i in range(d.array_count()):
                 d.reverse_array(i)
                 d.rotate_array(i, k + i)
