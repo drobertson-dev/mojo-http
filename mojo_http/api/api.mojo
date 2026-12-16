@@ -2543,12 +2543,22 @@ def _urlencoded_problem(p: Int, n: Int) -> String:
     return String()
 
 
+def _media_type(content_type: StringSpan) -> String:
+    """A Content-Type's media type as python-multipart's
+    `parse_options_header` reads it for Starlette: before any `;`, in
+    lowercase, without white space around it. Starlette reads a form only
+    when it is exactly `application/x-www-form-urlencoded` or
+    `multipart/form-data`."""
+    var semi = content_type.find(";")
+    var head = content_type[byte=:semi] if semi >= 0 else content_type
+    return String(head.strip()).lower()
+
+
 def _form_bytes(content_type: String, p: Int, n: Int) -> _FormData:
     """The urlencoded form in the `n` body bytes at `p`, of that
     Content-Type; none otherwise."""
-    var ct = content_type.lower()
     var out = _FormData()
-    if ct.startswith("application/x-www-form-urlencoded"):
+    if _media_type(content_type) == "application/x-www-form-urlencoded":
         out.fields = _Query(span(p, n))
         for k in range(len(out.fields.keys)):
             out.parts.append(_Part(out.fields.keys[k].copy(), False, out.fields.values[k].copy(), String(), None, 0, 0))

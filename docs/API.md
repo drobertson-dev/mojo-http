@@ -505,10 +505,13 @@ struct Upload(Route):
   same parser and limits as `Form` and `File` inputs, and gives a
   `FormData`: the text fields in order (`keys`, `values`; `get(name)`
   the last, `getlist(name)` every one) and the files (`file_keys`,
-  `files`, each an `UploadFile`). A multipart body's large files go to a
+  `files`, each an `UploadFile`); its length is the number of names, as
+  Starlette's. A multipart body's large files go to a
   temporary file, removed with the last `UploadFile` that holds it. A
-  body of another type is an empty form; one Starlette refuses raises
-  `HTTPException(400, ...)` in its words.
+  body of another type (the media type is compared whole, as Starlette
+  compares it) is an empty form; one Starlette refuses raises
+  `HTTPException(400, ...)` in its words, and one past the upload limits
+  `HTTPException(413, ...)`.
 
   ```mojo
   def submit(req: Request, res: Response):

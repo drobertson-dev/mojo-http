@@ -54,13 +54,16 @@ def test_urlencoded() raises:
     var c = TestClient(router())
     var r = c.post("/form", "a=1&b=x%20y&&a=2+3&c", content_type="application/x-www-form-urlencoded")
     assert_equal(r.status, 200)
-    assert_equal(r.text(), "4|a=1;b=x y;a=2 3;c=;|a=2 3|2")
+    assert_equal(r.text(), "3|a=1;b=x y;a=2 3;c=;|a=2 3|2")  # three names, as Starlette counts
 
 
 def test_other_types_are_an_empty_form() raises:
     var c = TestClient(router())
     assert_equal(c.post("/form", '{"a":1}', content_type="application/json").text(), "0||a=none|0")
     assert_equal(c.post("/form", "a=1").text(), "0||a=none|0")
+    # The media type must be the form's exactly, as Starlette compares it.
+    assert_equal(c.post("/form", "a=1", content_type="application/x-www-form-urlencodedx").text(), "0||a=none|0")
+    assert_equal(c.post("/form", "a=1", content_type=" Application/X-WWW-Form-Urlencoded ; charset=utf-8").text(), "1|a=1;|a=1|1")
 
 
 def test_urlencoded_limits() raises:
@@ -97,7 +100,7 @@ def test_multipart() raises:
     )
     var r = c.post("/form", body, content_type="multipart/form-data; boundary=XyZ")
     assert_equal(r.status, 200)
-    assert_equal(r.text(), "3|a=one;a=two;up:n.txt:5:hello;|a=two|2")
+    assert_equal(r.text(), "2|a=one;a=two;up:n.txt:5:hello;|a=two|2")
 
 
 def test_multipart_refusals() raises:

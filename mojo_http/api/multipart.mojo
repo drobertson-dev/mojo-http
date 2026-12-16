@@ -31,6 +31,7 @@ past that goes to the temporary file at once, however small; fields past
 it are refused (413). So what one request can make the server hold before
 any dependency has seen it is that, and the rest is on disk."""
 
+from std.collections import Set
 from std.collections.string.string_span import get_static_string
 from std.ffi import _Global
 from std.memory import ArcPointer, dealloc, Layout, ThinAllocation
@@ -158,6 +159,7 @@ from .api import (
     _overrides_of,
     _route_rec,
     _text,
+    _media_type,
     _urlencoded_problem,
 )
 
@@ -340,7 +342,7 @@ def _form_code[R: AnyType](req: Request, code: Int, spool: Int) -> Int:
     multipart one is checked as it arrives, by its `_Spool`.)"""
     if code != 0 or spool != 0 or not _route_forms[R](req):
         return code
-    if not String(req.header("content-type")).lower().startswith("application/x-www-form-urlencoded"):
+    if _media_type(req.header("content-type")) != "application/x-www-form-urlencoded":
         return code
     var b = req.body_bytes()
     if _urlencoded_problem(Int(b.unsafe_ptr()), len(b)).byte_length() > 0:
@@ -355,8 +357,8 @@ def _open_spool[R: AnyType](req: Request) -> Int:
     forms of the effective graph."""
     if _route_forms[R](req):
         var ct = req.header_bytes("content-type")
-        var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
-        if not lower.startswith("multipart/form-data"):
+        var media = _media_type(StringSlice(unsafe_from_utf8=ct)) if _utf8(ct) else String()
+        if media != "multipart/form-data":
             return 0
         var boundary = _option(ct, "boundary")
         var config = req.server_config()
@@ -804,10 +806,11 @@ def _file_error(name: StringSpan, index: Int, part: _Part) -> String:
 
 
 struct FormData(Movable, Sized):
-    """A request's form, as Starlette's `await request.form()` gives it:
+    """A request's form, as Starlette's `await request.form()` reads it:
     the text fields in order (`keys`, `values`, a name repeated as often as
-    it was sent) and the files in order (`file_keys`, `files`). From
-    `read_form`."""
+    it was sent) and the files in order (`file_keys`, `files`). Its length
+    is the number of names, as Starlette's; `get` and `getlist` look at
+    the text fields. From `read_form`."""
 
     var keys: List[String]
     var values: List[String]
@@ -821,7 +824,12 @@ struct FormData(Movable, Sized):
         self.files = List[UploadFile]()
 
     def __len__(self) -> Int:
-        return len(self.keys) + len(self.files)
+        var names = Set[String]()
+        for k in self.keys:
+            names.add(k)
+        for k in self.file_keys:
+            names.add(k)
+        return len(names)
 
     def get(self, name: StringSpan) -> Optional[String]:
         """The last text field named `name`, as Starlette's `form.get`."""
@@ -849,14 +857,16 @@ def read_form(req: Request) raises -> FormData:
     body's files in memory up to `max_upload_memory`, then in a temporary
     file removed with the last `UploadFile` that holds it). A body of
     another type is an empty form. Raises `HTTPException(400, ...)` with
-    Starlette's words for a form FastAPI refuses."""
+    Starlette's words for a form FastAPI refuses, and
+    `HTTPException(413, ...)` for one past `max_upload`, or whose text
+    fields pass `max_upload_memory`."""
     var out = FormData()
     var ct = req.header_bytes("content-type")
-    var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
+    var media = _media_type(StringSlice(unsafe_from_utf8=ct)) if _utf8(ct) else String()
     var b = req.body_bytes()
     var p = Int(b.unsafe_ptr())
     var n = len(b)
-    if lower.startswith("application/x-www-form-urlencoded"):
+    if media == "application/x-www-form-urlencoded":
         var problem = _urlencoded_problem(p, n)
         if problem.byte_length() > 0:
             raise HTTPException(400, problem)
@@ -864,7 +874,7 @@ def read_form(req: Request) raises -> FormData:
         out.keys = q.keys.copy()
         out.values = q.values.copy()
         return out^
-    if not lower.startswith("multipart/form-data"):
+    if media != "multipart/form-data":
         return out^
     var boundary = _option(ct, "boundary")
     var config = req.server_config()
