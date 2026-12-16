@@ -2,8 +2,12 @@ import { releases, github } from '../generated/navigation.json'
 
 const highlights = {
   unreleased: {
-    title: 'Unreleased changes',
-    points: [],
+    title: 'Cheaper HTTP/3 requests',
+    points: [
+      "Each worker decodes a request's repeated Huffman-coded header values once, not on every request.",
+      'Streams are found eight IDs at a time, and request fields are checked a word at a time.',
+      'pixi run lanes runs only the check lanes a change reaches.',
+    ],
   },
   '0.0.10': {
     title: 'Fixed memory budgets for large applications',

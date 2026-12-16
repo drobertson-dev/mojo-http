@@ -15,16 +15,12 @@
 - **Request fields are checked a word at a time** (HTTP/2 and HTTP/3):
   values eight bytes at a time for control bytes, names compared with the
   pseudo-header and special field names a word at a time. What is accepted
-  and refused is unchanged.
-
-On the HTTP/3 baseline profile, with eight connections, the server's own
-CPU a request fell by 24% and requests a second rose by about 6%.
-
-### Checks
-
+  and refused is unchanged. With the two changes above, on the HTTP/3
+  baseline profile with eight connections, the server's own CPU a request
+  fell by 24% and requests a second rose by about 6%.
 - **`pixi run lanes` runs only the check lanes a change reaches**
   (`scripts/lanes.py`), and `pixi run lanes-affected` says which and why.
-  See [Which checks to run](docs/BUILDING.md#tasks).
+  See [Tasks](docs/BUILDING.md#tasks).
 
 ## 0.0.10 (2026-12-14)
 
