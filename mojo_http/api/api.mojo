@@ -195,6 +195,7 @@ from .multipart import (
     _close_spool,
     _content,
     _file_error,
+    _form_code,
     _open_spool,
     _receive,
     _spool_at,
@@ -879,6 +880,7 @@ __async def _serve_async[R: _RouteMetadata](req: Request, res: Response) -> Int:
     result as JSON. The frame holds Ints only."""
     var spool = _open_spool[R](req)
     var code = __await _receive(req, spool)
+    code = _form_code[R](req, code, spool)
     var ctx = _prepare_async(req, res, code, spool, _plan_embed[R](req), _plan_bodied[R](req))
     if ctx != 0:
         # Its app and router dependencies first, each awaited through the
@@ -2156,7 +2158,13 @@ def _prepare_async(req: Request, res: Response, code: Int, spool: Int, embed: Bo
     if code != 0:
         if code == ERR_FORM:
             res.status(400)
-            _send_json(res, String('{"detail":', quote(_spool_at(spool)[].problem), "}"))
+            var problem: String
+            if spool != 0:
+                problem = _spool_at(spool)[].problem.copy()
+            else:
+                var b = req.body_bytes()  # an urlencoded form (`_form_code`)
+                problem = _urlencoded_problem(Int(b.unsafe_ptr()), len(b))
+            _send_json(res, String('{"detail":', quote(problem), "}"))
         elif code != ERR_CANCELLED and code != ERR_CLOSED:
             res.status(413 if code == ERR_TOO_LARGE else (408 if code == ERR_TIMED_OUT else 400))
         return 0
@@ -2500,6 +2508,39 @@ def _form(req: Request, spool: Int = 0) -> _FormData:
         return out^
     var b = req.body_bytes()
     return _form_bytes(String(req.header("content-type")), Int(b.unsafe_ptr()), len(b))
+
+
+comptime _FORM_MAX_FIELDS = 1000
+comptime _FORM_MAX_FIELD_SIZE = 1024 * 1024
+
+
+def _urlencoded_problem(p: Int, n: Int) -> String:
+    """Why Starlette's form parser refuses the urlencoded body of `n` bytes
+    at `p` (FastAPI's 400), in its words; empty if it doesn't. It refuses a
+    field whose name and value come to more than 1 MiB as sent, and more
+    than 1000 fields, whichever it meets first (an empty field, between two
+    `&`, is none)."""
+    var b = span(p, n).as_bytes()
+    var fields = 0
+    var i = 0
+    while i < n:
+        var j = i
+        var eq = False
+        while j < n:
+            var c = b[j]
+            if c == 0x26:
+                break
+            if c == 0x3D:
+                eq = True
+            j += 1
+        if j > i:
+            if j - i - Int(eq) > _FORM_MAX_FIELD_SIZE:
+                return String("Field exceeded maximum size of ", _FORM_MAX_FIELD_SIZE // 1024, "KB.")
+            fields += 1
+            if fields > _FORM_MAX_FIELDS:
+                return String("Too many fields. Maximum number of fields is ", _FORM_MAX_FIELDS, ".")
+        i = j + 1
+    return String()
 
 
 def _form_bytes(content_type: String, p: Int, n: Int) -> _FormData:

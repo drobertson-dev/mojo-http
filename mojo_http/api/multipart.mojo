@@ -143,7 +143,9 @@ from .schema import (
 )
 
 from .api import (
+    HTTPException,
     UploadFile,
+    _Query,
     _SpoolFile,
     _ApiRoutePtr,
     _FormData,
@@ -156,6 +158,7 @@ from .api import (
     _overrides_of,
     _route_rec,
     _text,
+    _urlencoded_problem,
 )
 
 
@@ -316,11 +319,9 @@ def _find_in(b: List[UInt8], at: Int, needle: Span[UInt8, _], crlf: Bool) -> Int
 # ------------------------------------------- header parameters (Starlette's)
 
 @no_inline
-def _open_spool[R: AnyType](req: Request) -> Int:
-    """A `_Spool` for the request's body, if R has Form or File inputs and
-    the body is multipart; else 0 (the body is collected, as for any
-    route). Without a boundary, the spool refuses it. With overrides, the
-    forms of the effective graph."""
+def _route_forms[R: AnyType](req: Request) -> Bool:
+    """Whether R has Form or File inputs (with overrides, in the effective
+    graph)."""
     var forms = _has_form[R]()
     var rec = _route_rec(req)
     if rec != 0:
@@ -328,7 +329,31 @@ def _open_spool[R: AnyType](req: Request) -> Int:
     elif not forms:
         var reg = _overrides_of(req)
         forms = reg != 0 and _eff_has_form_tree[R](reg)
-    if forms:
+    return forms
+
+
+@no_inline
+def _form_code[R: AnyType](req: Request, code: Int, spool: Int) -> Int:
+    """The body's outcome `code`, or ERR_FORM for an urlencoded body of a
+    route with Form or File inputs that Starlette's form parser refuses
+    (`_urlencoded_problem`): FastAPI's 400, before any dependency. (A
+    multipart one is checked as it arrives, by its `_Spool`.)"""
+    if code != 0 or spool != 0 or not _route_forms[R](req):
+        return code
+    if not String(req.header("content-type")).lower().startswith("application/x-www-form-urlencoded"):
+        return code
+    var b = req.body_bytes()
+    if _urlencoded_problem(Int(b.unsafe_ptr()), len(b)).byte_length() > 0:
+        return ERR_FORM
+    return code
+
+
+def _open_spool[R: AnyType](req: Request) -> Int:
+    """A `_Spool` for the request's body, if R has Form or File inputs and
+    the body is multipart; else 0 (the body is collected, as for any
+    route). Without a boundary, the spool refuses it. With overrides, the
+    forms of the effective graph."""
+    if _route_forms[R](req):
         var ct = req.header_bytes("content-type")
         var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
         if not lower.startswith("multipart/form-data"):
@@ -776,3 +801,97 @@ def _file_error(name: StringSpan, index: Int, part: _Part) -> String:
     Python class ("received: <class 'str'>") and its ctx is an empty
     exception: neither means anything here, so they aren't copied."""
     return error_json("value_error", _loc("body", name, index), "Value error, Expected UploadFile, received text", quote(part.text))
+
+
+struct FormData(Movable, Sized):
+    """A request's form, as Starlette's `await request.form()` gives it:
+    the text fields in order (`keys`, `values`, a name repeated as often as
+    it was sent) and the files in order (`file_keys`, `files`). From
+    `read_form`."""
+
+    var keys: List[String]
+    var values: List[String]
+    var file_keys: List[String]
+    var files: List[UploadFile]
+
+    def __init__(out self):
+        self.keys = List[String]()
+        self.values = List[String]()
+        self.file_keys = List[String]()
+        self.files = List[UploadFile]()
+
+    def __len__(self) -> Int:
+        return len(self.keys) + len(self.files)
+
+    def get(self, name: StringSpan) -> Optional[String]:
+        """The last text field named `name`, as Starlette's `form.get`."""
+        var k = len(self.keys) - 1
+        while k >= 0:
+            if self.keys[k] == name:
+                return self.values[k].copy()
+            k -= 1
+        return None
+
+    def getlist(self, name: StringSpan) -> List[String]:
+        """Every text field named `name`, in order."""
+        var out = List[String]()
+        for k in range(len(self.keys)):
+            if self.keys[k] == name:
+                out.append(self.values[k].copy())
+        return out^
+
+
+def read_form(req: Request) raises -> FormData:
+    """The request's form, for a plain handler (a route's `Form` and `File`
+    inputs read it themselves): an urlencoded body, or a multipart one,
+    by the same parser and limits as those inputs, which are Starlette's
+    (at most 1000 fields and 1000 files, a text field 1 MiB; a multipart
+    body's files in memory up to `max_upload_memory`, then in a temporary
+    file removed with the last `UploadFile` that holds it). A body of
+    another type is an empty form. Raises `HTTPException(400, ...)` with
+    Starlette's words for a form FastAPI refuses."""
+    var out = FormData()
+    var ct = req.header_bytes("content-type")
+    var lower = String(StringSlice(unsafe_from_utf8=ct)).lower() if _utf8(ct) else String()
+    var b = req.body_bytes()
+    var p = Int(b.unsafe_ptr())
+    var n = len(b)
+    if lower.startswith("application/x-www-form-urlencoded"):
+        var problem = _urlencoded_problem(p, n)
+        if problem.byte_length() > 0:
+            raise HTTPException(400, problem)
+        var q = _Query(span(p, n))
+        out.keys = q.keys.copy()
+        out.values = q.values.copy()
+        return out^
+    if not lower.startswith("multipart/form-data"):
+        return out^
+    var boundary = _option(ct, "boundary")
+    var config = req.server_config()
+    var sp = _Spool(Span(boundary.value()) if boundary else Span[UInt8, ImmUntrackedOrigin](), config.max_upload, config.max_upload_memory)
+    if not boundary:
+        sp.fail("Missing boundary in multipart.")
+    if sp.error == 0:
+        sp.total = n
+        if n > sp.limit:
+            sp.too_large()
+        else:
+            try:
+                _feed(sp, b)
+            except e:
+                print("mojo_http.api: reading a form: ", e, sep="", file=stderr)
+                sp.fail("There was an error parsing the body")
+            _spool_end(sp)
+    if sp.error == ERR_FORM:
+        raise HTTPException(400, sp.problem)
+    if sp.error != 0:
+        raise HTTPException(413, "Request Entity Too Large")
+    for k in range(len(sp.parts)):
+        ref part = sp.parts[k]
+        if part.file:
+            out.file_keys.append(part.name.copy())
+            out.files.append(_upload_of(sp, part))
+        else:
+            out.keys.append(part.name.copy())
+            out.values.append(part.text.copy())
+    return out^

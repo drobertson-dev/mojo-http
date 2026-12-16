@@ -23,8 +23,10 @@ from std.memory.alloc import unsafe_alloc
 from std.os import abort, getenv, setenv
 from std.sys import argv
 
-from mojo_http.api import JsonDocument, from_json
-from mojo_http.api.json import Flatten, RawJson, parse_int, send_json, to_json
+from mojo_http.api import JsonDocument, from_json, read_form
+from mojo_http.api.json import Flatten, RawJson, parse_int, send_json, span, to_json
+from mojo_http.compress import INFLATE_OK, INFLATE_TOO_LARGE, Gunzip, Inflater
+from mojo_http.http.parser import utf8_valid
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.cache import MemoryCache
 from mojo_http.client.outcome import TaskOutcome
@@ -148,6 +150,81 @@ def json_arrays(req: Request, res: Response):
         send_json(res, doc)
     except:
         res.status(400)
+
+
+comptime _PARSE_LIMIT = 1024 * 1024
+"""POST /parse: the most a body may come to once decoded (a gzip or
+deflate one past it is refused, 413), as for POST /json."""
+
+
+def _lower(s: StringSpan) -> String:
+    return String(s).lower()
+
+
+def parse_body(req: Request, res: Response):
+    """POST /parse, the resilience suite's parser target: the body decoded
+    by the framework's own gzip or deflate decoder if it has a
+    Content-Encoding (at most `_PARSE_LIMIT` of it), then parsed by the
+    framework's own parsers: JSON by JsonDocument (64 levels at most), a
+    form by read_form (Starlette's limits). Any other type is only read.
+    200 "ok"; 400 for what a parser refuses, 413 past the limit, 415 for
+    another coding or a coded form."""
+    var body = req.body_bytes()
+    var p = Int(body.unsafe_ptr())
+    var n = len(body)
+    var decoded = ByteBuf(4096)
+    var ct = _lower(req.header("content-type"))
+    var form = ct.startswith("application/x-www-form-urlencoded") or ct.startswith("multipart/form-data")
+    if req.has_header("content-encoding"):
+        var coding = _lower(req.header("content-encoding"))
+        var err: Int
+        if form:
+            err = -1
+        elif coding == "gzip" or coding == "x-gzip":
+            var gz = Gunzip()
+            err = gz.decompress(p, n, decoded, _PARSE_LIMIT)
+        elif coding == "deflate":
+            # RFC 9110's deflate is zlib's format; a raw deflate stream is
+            # taken too, as browsers and most servers take it.
+            var used = 0
+            var zlib = n >= 2 and (Int(body[0]) & 15) == 8 and (Int(body[0]) * 256 + Int(body[1])) % 31 == 0
+            var inf = Inflater()
+            var skip = 2 if zlib else 0
+            err = inf.inflate(p + skip, n - skip, decoded, _PARSE_LIMIT, used)
+        elif coding == "identity":
+            err = INFLATE_OK
+        else:
+            err = -1
+        if err == -1:
+            res.status(415)
+            return
+        if err == INFLATE_TOO_LARGE:
+            res.status(413)
+            return
+        if err != INFLATE_OK:
+            res.status(400)
+            return
+        if coding != "identity":
+            p = decoded.read_ptr()
+            n = decoded.readable()
+    if ct.startswith("application/json"):
+        if not utf8_valid(p, n):
+            res.status(400)
+            return
+        try:
+            _ = JsonDocument(span(p, n))
+        except:
+            res.status(400)
+            return
+    elif form:
+        try:
+            _ = read_form(req)
+        except:
+            res.status(400)
+            return
+    _ = decoded^  # alive until parsed: `p` may be its address (rule 8)
+    res.header("Content-Type", "text/plain")
+    res.text("ok")
 
 
 def json_items(req: Request, res: Response):
@@ -919,6 +996,7 @@ def main() raises:
     router.get("/pipeline", pipeline)
     router.get("/json/:count", json_items)
     router.post("/json", json_arrays)
+    router.post("/parse", parse_body)
     router.post("/echo", echo_body)
     router.get("/spec", spec)
     router.post("/spec", echo_body)
