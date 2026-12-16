@@ -406,15 +406,23 @@ struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
 
 @always_inline
 def _clean(w: UInt64) -> Bool:
-    """None of the eight bytes of `w` is a control byte, " or \\ (the
-    zero-byte test for the two, the less-than test for the rest; bytes
-    from 0x80 have their top bit set and pass)."""
+    """None of the eight bytes of `w` is a control byte, " or \\."""
+    return _specials(w) == 0
+
+
+@always_inline
+def _specials(w: UInt64) -> UInt64:
+    """The top bit of each of the eight bytes of `w` that is a control byte,
+    " or \\ (the zero-byte test for the two, the less-than test for the
+    rest; bytes from 0x80 have their top bit set and pass). A byte above
+    one that is flagged may be flagged too, by the borrow; the lowest
+    flagged is the first such byte."""
     comptime ONES: UInt64 = 0x0101010101010101
     comptime HIGH: UInt64 = 0x8080808080808080
     var q = w ^ (ONES * 0x22)
     var b = w ^ (ONES * 0x5C)
     var hit = ((q - ONES) & ~q) | ((b - ONES) & ~b) | ((w - ONES * 0x20) & ~w)
-    return (hit & HIGH) == 0
+    return hit & HIGH
 
 
 @always_inline

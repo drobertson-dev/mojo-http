@@ -1,7 +1,9 @@
 """Owned JSON for documents whose shape isn't known at compile time."""
 
+from std.bit import count_trailing_zeros
+
 from mojo_http.http.buffer import ByteBuf
-from .json import JsonReader, JsonWritable, _b, _clean8, encode_bytes, parse_float, parse_int, span, write_string_bytes
+from .json import JsonReader, JsonWritable, _b, _load64, _specials, encode_bytes, parse_float, parse_int, span, write_string_bytes
 
 
 comptime _NULL = 0
@@ -222,14 +224,18 @@ struct JsonDocument(Movable, JsonWritable):
 
     def _string(mut self, mut r: JsonReader) -> _Value:
         """At a quote: the string, as a span of the input when it has no
-        escape (eight bytes at a time while none is a quote, a backslash or
-        a control byte), else decoded by the reader into the arena. Anything
+        escape (eight bytes at a time to the first quote, backslash or
+        control byte), else decoded by the reader into the arena. Anything
         malformed goes to the reader too, which fails."""
         var base = Int(self._text.unsafe_ptr())
         var n = len(self._text)
         var start = r.i
         var i = start + 1
-        while i + 8 <= n and _clean8(base + i):
+        while i + 8 <= n:
+            var hit = _specials(_load64(base + i))
+            if hit != 0:
+                i += Int(count_trailing_zeros(hit)) >> 3  # to the first
+                break
             i += 8
         while i < n:
             var c = _b(base, i)
