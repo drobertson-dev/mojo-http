@@ -171,63 +171,8 @@ struct JsonDocument(Movable, JsonWritable):
         self._arena.extend(decoded.as_bytes())
         return _Value(_DECODED, _span(at, decoded.byte_length()))
 
-    def _read(mut self, mut r: JsonReader, depth: Int) raises -> _Value:
-        r.ws()
-        var c = r.peek()
-        if c == ord("[") or c == ord("{"):
-            if depth <= 0:
-                raise Error("Too many levels in JSON")
-            r.i += 1
-            r.ws()
-            var base = len(self._stack)
-            if c == ord("["):
-                if r.peek() != ord("]"):
-                    while True:
-                        var v = self._read(r, depth - 1)
-                        self._stack.append(v)
-                        r.ws()
-                        if r.peek() != ord(","):
-                            break
-                        r.i += 1
-                    if r.peek() != ord("]"):
-                        raise Error("Expected ]")
-                r.i += 1
-                var count = len(self._stack) - base
-                self._arrays.append(len(self._items))
-                self._arrays.append(count)
-                for k in range(base, base + count):
-                    self._items.append(self._stack[k])
-                self._stack.resize(base, _Value(_NULL, 0))
-                return _Value(_ARRAY, len(self._arrays) // 2 - 1)
-            # An object's members go on the stack as name, value, name, value.
-            if r.peek() != ord("}"):
-                while True:
-                    if r.peek() != ord('"'):
-                        raise Error("Expected object key")
-                    var name = self._string(r)
-                    r.ws()
-                    if r.fatal or r.peek() != ord(":"):
-                        raise Error("Invalid object key or missing colon")
-                    r.i += 1
-                    self._stack.append(name)
-                    var v = self._read(r, depth - 1)
-                    self._stack.append(v)
-                    r.ws()
-                    if r.peek() != ord(","):
-                        break
-                    r.i += 1
-                    r.ws()
-                if r.peek() != ord("}"):
-                    raise Error("Expected }")
-            r.i += 1
-            var members = (len(self._stack) - base) // 2
-            self._objects.append(len(self._names))
-            self._objects.append(members)
-            for k in range(members):
-                self._names.append(self._stack[base + 2 * k])
-                self._values.append(self._stack[base + 2 * k + 1])
-            self._stack.resize(base, _Value(_NULL, 0))
-            return _Value(_OBJECT, len(self._objects) // 2 - 1)
+    def _scalar(mut self, mut r: JsonReader, c: Int) raises -> _Value:
+        """A value that isn't a container, at `c`, the byte at the cursor."""
         if c == ord('"'):
             var v = self._string(r)
             if r.fatal:
@@ -252,6 +197,96 @@ struct JsonDocument(Movable, JsonWritable):
                 return _Value(_FLOAT, len(self._floats) - 1)
         raise Error("Invalid JSON value or number out of range")
 
+    def _key(mut self, mut r: JsonReader) raises:
+        """An object's member name and its colon, onto the stack."""
+        if r.peek() != ord('"'):
+            raise Error("Expected object key")
+        var name = self._string(r)
+        r.ws()
+        if r.fatal or r.peek() != ord(":"):
+            raise Error("Invalid object key or missing colon")
+        r.i += 1
+        self._stack.append(name)
+
+    def _read(mut self, mut r: JsonReader, max_depth: Int) raises -> _Value:
+        """The value at the cursor. One loop, not a call a value: the open
+        containers are a list of where each one's elements (or names and
+        values) start on the stack, times two, plus one for an object."""
+        var open = List[Int]()
+        while True:
+            # A value starts here: a container opens, or a scalar is read.
+            r.ws()
+            var c = r.peek()
+            var v: _Value
+            if c == ord("[") or c == ord("{"):
+                if len(open) >= max_depth:
+                    raise Error("Too many levels in JSON")
+                r.i += 1
+                r.ws()
+                var base = len(self._stack)
+                if c == ord("["):
+                    if r.peek() != ord("]"):
+                        open.append(2 * base)
+                        continue  # to its first element
+                    r.i += 1
+                    v = self._close_array(base)
+                else:
+                    if r.peek() != ord("}"):
+                        open.append(2 * base + 1)
+                        self._key(r)
+                        continue  # to its first value
+                    r.i += 1
+                    v = self._close_object(base)
+            else:
+                v = self._scalar(r, c)
+            # A value is complete: it goes into the container it is in,
+            # and each container that ends with it closes in turn.
+            while True:
+                if len(open) == 0:
+                    return v
+                self._stack.append(v)
+                var top = open[len(open) - 1]
+                r.ws()
+                if top & 1 == 0:
+                    if r.peek() == ord(","):
+                        r.i += 1
+                        break  # to the next element
+                    if r.peek() != ord("]"):
+                        raise Error("Expected ]")
+                    r.i += 1
+                    v = self._close_array(top >> 1)
+                else:
+                    if r.peek() == ord(","):
+                        r.i += 1
+                        r.ws()
+                        self._key(r)
+                        break  # to the next value
+                    if r.peek() != ord("}"):
+                        raise Error("Expected }")
+                    r.i += 1
+                    v = self._close_object(top >> 1)
+                _ = open.pop()
+
+    def _close_array(mut self, base: Int) -> _Value:
+        """The elements on the stack from `base` become an array."""
+        var count = len(self._stack) - base
+        self._arrays.append(len(self._items))
+        self._arrays.append(count)
+        self._items.extend(Span(self._stack)[base:])
+        self._stack.shrink(base)
+        return _Value(_ARRAY, len(self._arrays) // 2 - 1)
+
+    def _close_object(mut self, base: Int) -> _Value:
+        """The names and values on the stack from `base` become an object."""
+        var members = (len(self._stack) - base) // 2
+        self._objects.append(len(self._names))
+        self._objects.append(members)
+        for k in range(members):
+            self._names.append(self._stack[base + 2 * k])
+            self._values.append(self._stack[base + 2 * k + 1])
+        self._stack.shrink(base)
+        return _Value(_OBJECT, len(self._objects) // 2 - 1)
+
     def write_json(self, mut out: ByteBuf):
         self._write(self._root, out)
 
@@ -267,7 +302,22 @@ struct JsonDocument(Movable, JsonWritable):
         else:
             write_string_bytes(span(Int(self._arena.unsafe_ptr()) + at, n), out)
 
+    @always_inline
+    def _write_scalar(self, v: _Value, mut out: ByteBuf):
+        var a = v.data
+        if v.kind == _TEXT or v.kind == _DECODED:
+            self._write_string(v, out)
+        elif v.kind == _INT:
+            out.append_int(a)
+        elif v.kind == _FLOAT:
+            encode_bytes(self._floats[a], out)
+        elif v.kind == _BOOL:
+            out.append_str("true" if a else "false")
+        else:
+            out.append_str("null")
+
     def _write(self, v: _Value, mut out: ByteBuf):
+        """A value; a call only for each container in it."""
         var a = v.data
         if v.kind == _ARRAY:
             var start = self._arrays[2 * a]
@@ -276,7 +326,11 @@ struct JsonDocument(Movable, JsonWritable):
             for i in range(n):
                 if i:
                     out.append_byte(UInt8(ord(",")))
-                self._write(self._items[start + i], out)
+                var x = self._items[start + i]
+                if x.kind >= _ARRAY:
+                    self._write(x, out)
+                else:
+                    self._write_scalar(x, out)
             out.append_byte(UInt8(ord("]")))
         elif v.kind == _OBJECT:
             var start = self._objects[2 * a]
@@ -287,15 +341,11 @@ struct JsonDocument(Movable, JsonWritable):
                     out.append_byte(UInt8(ord(",")))
                 self._write_string(self._names[start + i], out)
                 out.append_byte(UInt8(ord(":")))
-                self._write(self._values[start + i], out)
+                var x = self._values[start + i]
+                if x.kind >= _ARRAY:
+                    self._write(x, out)
+                else:
+                    self._write_scalar(x, out)
             out.append_byte(UInt8(ord("}")))
-        elif v.kind == _TEXT or v.kind == _DECODED:
-            self._write_string(v, out)
-        elif v.kind == _INT:
-            out.append_int(a)
-        elif v.kind == _FLOAT:
-            encode_bytes(self._floats[a], out)
-        elif v.kind == _BOOL:
-            out.append_str("true" if a else "false")
         else:
-            out.append_str("null")
+            self._write_scalar(v, out)
