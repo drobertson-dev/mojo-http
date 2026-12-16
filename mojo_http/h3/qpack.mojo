@@ -441,6 +441,28 @@ def qpack_status(mut out: ByteBuf, t: QpackTables, status: Int):
     out.append_byte(UInt8(48 + status % 10))
 
 
+def qpack_static_field(mut out: ByteBuf, t: QpackTables, index: Int, value: Int, value_len: Int):
+    """One field whose name is the static table's entry `index` (a name the
+    caller knows is there, such as content-length's 4): as `qpack_field`
+    writes it, without looking the name up."""
+    var sn = 0
+    var snl = 0
+    var sv = 0
+    var svl = 0
+    t.entry(index, sn, snl, sv, svl)
+    if svl == value_len:
+        var same = True
+        for k in range(value_len):
+            if _b(sv + k) != _b(value + k):
+                same = False
+                break
+        if same:
+            _append_int(out, index, 6, 0xC0)
+            return
+    _append_int(out, index, 4, 0x50)
+    _append_string(out, t, value, value_len, 7, 0, False, False)
+
+
 def qpack_field(
     mut out: ByteBuf, t: QpackTables, name: Int, name_len: Int, value: Int, value_len: Int, plain: Bool = False
 ):

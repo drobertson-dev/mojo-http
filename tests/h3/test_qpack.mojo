@@ -5,6 +5,7 @@
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.h3.qpack import (
+    qpack_static_field,
     STATIC_ENTRIES,
     QPACK_DECODER_STREAM_ERROR,
     QPACK_DECOMPRESSION_FAILED,
@@ -267,6 +268,26 @@ def test_literals_met_again_decode_the_same() raises:
     assert_true(decoded(t, bad).startswith("ERR"))
     assert_true(decoded(t, bad).startswith("ERR"))
     assert_equal(decoded(t, unhex("0000508cf1e3c2e5f23a6ba0ab90f4ff")), ":authority: www.example.com\n")
+
+
+def test_a_static_name_writes_as_a_found_one() raises:
+    # content-length (static 4, value "0") by its index, as qpack_field
+    # finds it by name: the exact entry for "0", a name reference otherwise.
+    var t = QpackTables()
+    for v in ["0", "1", "42", "123456789", "00"]:
+        var a = ByteBuf(64)
+        var b = ByteBuf(64)
+        var name = String("content-length")
+        var value = String(v)
+        qpack_field(a, t, Int(name.unsafe_ptr()), name.byte_length(), Int(value.unsafe_ptr()), value.byte_length())
+        qpack_static_field(b, t, 4, Int(value.unsafe_ptr()), value.byte_length())
+        assert_equal(a.readable(), b.readable(), v)
+        for k in range(a.readable()):
+            var x = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a.read_ptr() + k)[]
+            var y = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b.read_ptr() + k)[]
+            assert_equal(x, y, v)
+        _ = name^
+        _ = value^
 
 
 def main() raises:

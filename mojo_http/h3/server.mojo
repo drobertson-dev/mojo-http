@@ -136,8 +136,12 @@ from .qpack import (
     qpack_decode,
     qpack_field,
     qpack_instructions,
+    qpack_static_field,
     qpack_status,
 )
+
+comptime _QPACK_CONTENT_LENGTH = 4
+"""content-length's place in QPACK's static table (RFC 9204, Appendix A)."""
 
 comptime _STREAM_HIGH = 256 * 1024
 """A handler's send waits while more of its stream than this is unsent."""
@@ -201,6 +205,10 @@ struct H3Stream(Movable):
     """Answered before the body was all in (413, 431): the rest is dropped."""
     var expect: Int
     var body: Int
+    var qi: Int
+    """Where its QUIC stream was last found in the connection's list
+    (`_qstream_of`): a hint, checked before it is used, since the list
+    closes up when streams retire (after a turn)."""
     var waiter: WaitToken
     var tx_waiter: WaitToken
     """A sender waiting for room: a response's `send`, or a WebSocket's.
@@ -226,6 +234,7 @@ struct H3Stream(Movable):
         self.answered_early = False
         self.expect = -1
         self.body = 0
+        self.qi = -1
         self.waiter = WaitToken(0, 0, 0)
         self.tx_waiter = WaitToken(0, 0, 0)
         self.reuse(id, quic, h3)
@@ -251,6 +260,7 @@ struct H3Stream(Movable):
         self.answered_early = False
         self.expect = -1
         self.body = 0
+        self.qi = -1
         self.waiter = WaitToken(0, 0, 0)
         self.tx_waiter = WaitToken(0, 0, 0)
 
@@ -454,6 +464,19 @@ def _qstream(q: QuicPtr, id: Int) -> Int:
     return q[].find_stream(id)
 
 
+@always_inline
+def _qstream_of(q: QuicPtr, hs: H3StreamPtr) -> Int:
+    """The place of `hs`'s QUIC stream in the connection's list (-1 if it
+    has none any more): where it was last found, if it is still there (an
+    ID is never used twice), else found again."""
+    var i = hs[].qi
+    if i >= 0 and i < len(q[].streams) and q[].streams[i].id == hs[].id:
+        return i
+    i = q[].find_stream(hs[].id)
+    hs[].qi = i
+    return i
+
+
 def _write(q: QuicPtr, i: Int, b: ByteBuf):
     q[].stream_write(i, b.read_ptr(), b.readable())
 
@@ -507,7 +530,7 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
     if length >= 0:
         h[].num.clear()
         h[].num.append_int(length)
-        qpack_field(hb[], t[], Int("content-length".ptr()), 14, h[].num.read_ptr(), h[].num.readable())
+        qpack_static_field(hb[], t[], _QPACK_CONTENT_LENGTH, h[].num.read_ptr(), h[].num.readable())
     var fields = sc[].resp_headers.read_ptr()
     var fields_len = sc[].resp_headers.readable()
     if fields_len > 0 and fields_len <= _FIELDS_MEMO:
@@ -520,7 +543,7 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
         hb[].append(env[].fields_coded.read_ptr(), env[].fields_coded.readable())
     else:
         _encode_fields(hb, t, fields, fields_len)
-    var i = _qstream(q, hs[].id)
+    var i = _qstream_of(q, hs)
     if i >= 0:
         _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
     hs[].head_sent = True
@@ -580,7 +603,7 @@ def _finish(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     ends now (its bytes are with QUIC, which sends them reliably)."""
     if hs[].finished:
         return
-    var i = _qstream(q, hs[].id)
+    var i = _qstream_of(q, hs)
     if i >= 0:
         if hs[].ctx != 0:
             var sc = _conn(hs[].ctx)
@@ -599,7 +622,7 @@ def _abandon(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, code: Int):
     handler still running is cancelled (and collected later)."""
     if hs[].finished:
         return
-    var i = _qstream(q, hs[].id)
+    var i = _qstream_of(q, hs)
     if i >= 0:
         q[].stream_reset(i, code)
     hs[].finished = True
@@ -646,7 +669,7 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
             _join(h, sc[].stream_task)
         return
     if not bodyless and not sc[].is_head and sc[].resp_body.readable() > 0:
-        var i = _qstream(q, hs[].id)
+        var i = _qstream_of(q, hs)
         if i >= 0:
             _frame(h, q, i, H3_DATA, sc[].resp_body.read_ptr(), sc[].resp_body.readable())
     sc[].resp_body.clear()
@@ -753,7 +776,7 @@ def _start_task(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     # read loop that calls this): the room (512 KiB once doubled) kept the
     # context out of the pool (`_ctx_put`), so every such request built a
     # new one (bench/alloc_census.py).
-    var i = _qstream(q, hs[].id)
+    var i = _qstream_of(q, hs)
     if not (hs[].fin or (i >= 0 and q[].stream_finished(i))):
         sc[].inbuf.reserve(_BODY_HIGH + 1024)
     hs[].task = True
@@ -1176,7 +1199,7 @@ def _reap(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
     if sc[].zstream:
         var size = 0
         var end = stream_end(sc, size)
-        var i = _qstream(q, hs[].id)
+        var i = _qstream_of(q, hs)
         if i >= 0:
             _frame(h, q, i, H3_DATA, end, size)
         sc[].resp_bytes += size
@@ -1255,6 +1278,7 @@ def h3_turn(env_addr: Int, conn: Int):
             q[].streams[i].app = _new_stream(env, id, conn, Int(h))
             h[].streams.append(q[].streams[i].app)
         var hs = H3StreamPtr(unsafe_from_address=q[].streams[i].app)
+        hs[].qi = i
         var code: Int
         if hs[].kind == _KIND_REQUEST:
             code = _read_request(h, q, i, hs)
@@ -1271,7 +1295,7 @@ def h3_turn(env_addr: Int, conn: Int):
             _reap(h, q, hs)
         # The stream's place among QUIC's, found once: nothing below retires
         # a stream (that is after the turn, `retire_done_streams`).
-        var qi = _qstream(q, hs[].id) if hs[].ctx != 0 or (hs[].fin and hs[].finished and not hs[].producing) else -1
+        var qi = _qstream_of(q, hs) if hs[].ctx != 0 or (hs[].fin and hs[].finished and not hs[].producing) else -1
         if hs[].kind == _KIND_REQUEST and hs[].producing and hs[].ctx != 0 and not hs[].finished:
             var si = qi
             if si >= 0 and q[].streams[si].stopped:
@@ -1299,7 +1323,7 @@ def h3_turn(env_addr: Int, conn: Int):
                 elif i < 0 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
                     _wake_waiter(hs, executor)  # a handler waiting in Request.read
         if hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
-            var i = qi if qi >= 0 else _qstream(q, hs[].id)
+            var i = qi if qi >= 0 else _qstream_of(q, hs)
             if i >= 0:
                 q[].streams[i].app = RELEASED
             _free_stream(env, h[].streams[k])
@@ -1427,7 +1451,7 @@ def h3_free(env_addr: Int, conn: Int):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].ctx != 0:
             _ctx_give_up(h, env, hs)
-        var i = _qstream(q, hs[].id)
+        var i = _qstream_of(q, hs)
         if i >= 0:
             q[].streams[i].app = RELEASED
         _free_stream(env, h[].streams[k])
