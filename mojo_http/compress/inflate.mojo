@@ -15,7 +15,7 @@ decoder's own, so decoding allocates nothing but output.
 the last messages' output as a dictionary when the window is kept between
 messages."""
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 from .bytes import byte_at
 from .codes import CODELEN_CODES, DIST_CODES, END_BLOCK, LENGTH_CODES, LITLEN_CODES, DeflateCodes
@@ -173,13 +173,23 @@ def _codes(
                 return INFLATE_TOO_LARGE
             out.reserve(len)
             var dst = out.write_ptr()
-            # Byte by byte, and through mutable pointers both: the copy
-            # overlaps its source when len > dist.
             var q = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
             if dist <= have:
-                var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst - dist)
-                for k in range(len):
-                    q[unsafe_offset=k] = p[unsafe_offset=k]
+                var src = dst - dist
+                if dist >= len:
+                    copy_bytes(dst, src, len)  # apart: one copy
+                else:
+                    # The copy overlaps its source: from `src` on, the bytes
+                    # repeat every `dist`. So each run is copied from `src`
+                    # as long as all that is there already (a multiple of
+                    # `dist`, until the last run): dist, 2 dist, 4 dist...
+                    # bytes, nine copies for a 258-byte run of one byte,
+                    # where it was a byte at a time.
+                    var done = 0
+                    while done < len:
+                        var n = min(len - done, dst + done - src)
+                        copy_bytes(dst + done, src, n)
+                        done += n
             else:
                 # From the dictionary's end, then on from the output's start.
                 var back = dist - have

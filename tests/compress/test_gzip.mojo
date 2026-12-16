@@ -368,6 +368,34 @@ def test_runs_round_trip_at_every_level() raises:
         assert_true(same(contents(out), data), String("level ", level))
 
 
+def test_repeats_at_every_distance_round_trip() raises:
+    # A pattern of every period from 1 to 300 bytes, repeated for longer
+    # than a match: matches whose source overlaps what they write, at every
+    # distance, copied in runs that double; and a limit that stops one in
+    # its middle.
+    var data = List[UInt8]()
+    var x = 777
+    for period in range(1, 301):
+        var start = len(data)
+        for _ in range(period):
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+            data.append(UInt8((x >> 8) & 0xFF))
+        for k in range(period * 2 + 600):
+            data.append(data[start + k % period])
+    var inf = Inflater()
+    for level in [1, 6, 9]:
+        var d = Deflater(level)
+        var packed = ByteBuf(64)
+        d.compress(Int(data.unsafe_ptr()), len(data), packed)
+        var out = ByteBuf(64)
+        var used = 0
+        assert_equal(inf.inflate(packed.read_ptr(), packed.readable(), out, 1 << 30, used), INFLATE_OK, String("level ", level))
+        assert_true(same(contents(out), data), String("level ", level))
+        var cut = ByteBuf(64)
+        assert_equal(inf.inflate(packed.read_ptr(), packed.readable(), cut, 1000, used), INFLATE_TOO_LARGE, String("level ", level))
+        assert_true(cut.readable() <= 1000)
+
+
 def test_compression_ratio() raises:
     """Text compresses well at every level, and better with more effort."""
     var data = words(200_000, 5)
