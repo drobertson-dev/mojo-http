@@ -1269,8 +1269,11 @@ def h3_turn(env_addr: Int, conn: Int):
         var hs = H3StreamPtr(unsafe_from_address=h[].streams[k])
         if hs[].producing and hs[].ctx != 0 and raw_done(_conn(hs[].ctx)[].stream_task):
             _reap(h, q, hs)
+        # The stream's place among QUIC's, found once: nothing below retires
+        # a stream (that is after the turn, `retire_done_streams`).
+        var qi = _qstream(q, hs[].id) if hs[].ctx != 0 or (hs[].fin and hs[].finished and not hs[].producing) else -1
         if hs[].kind == _KIND_REQUEST and hs[].producing and hs[].ctx != 0 and not hs[].finished:
-            var si = _qstream(q, hs[].id)
+            var si = qi
             if si >= 0 and q[].streams[si].stopped:
                 # The client wants none of the response (STOP_SENDING: how a
                 # request already sent whole is cancelled, RFC 9114 4.1.1).
@@ -1281,7 +1284,7 @@ def h3_turn(env_addr: Int, conn: Int):
                     q[].close(H3_EXCESSIVE_LOAD, 0, True)
                     return
         if hs[].ctx != 0:
-            var i = _qstream(q, hs[].id)
+            var i = qi
             # A sender waiting for room: a response's, or a WebSocket's.
             if hs[].tx_waiter.rec != 0 and (i < 0 or q[].stream_unsent(i) < _STREAM_HIGH // 2):
                 _ = exec_at(executor)[].wake(hs[].tx_waiter, WAKE_NOTIFY)
@@ -1296,7 +1299,7 @@ def h3_turn(env_addr: Int, conn: Int):
                 elif i < 0 or _conn(hs[].ctx)[].inbuf.end > _conn(hs[].ctx)[].head.head_len:
                     _wake_waiter(hs, executor)  # a handler waiting in Request.read
         if hs[].fin and hs[].finished and hs[].ctx == 0 and not hs[].producing:
-            var i = _qstream(q, hs[].id)
+            var i = qi if qi >= 0 else _qstream(q, hs[].id)
             if i >= 0:
                 q[].streams[i].app = RELEASED
             _free_stream(env, h[].streams[k])

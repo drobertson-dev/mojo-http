@@ -147,6 +147,8 @@ from .packet import (
 from .packet import QUIC_V2
 from .params import TransportParams, read_params, write_params
 from std.sys import get_defined_int
+from std.bit import count_trailing_zeros
+from std.memory import pack_bits
 
 from .protection import INITIAL_SECRET_LEN, QUIC_V1, TAG_LEN, PacketKeys, initial_secrets, next_secret
 from .ranges import REASSEMBLY_FINAL_SIZE, REASSEMBLY_OK, REASSEMBLY_OVER, RangeSet, Reassembly
@@ -1328,10 +1330,23 @@ struct QuicConn(Movable):
         self.recovery.discard_space(_space(level))
 
     def find_stream(self, id: Int) -> Int:
-        var ids = self.stream_ids.unsafe_ptr()
-        for i in range(len(self.stream_ids)):
-            if ids[unsafe_offset=i] == id:
+        """The index of stream `id` in `streams`, or -1. Eight IDs a
+        compare: the application asks for its streams by ID every turn
+        (their indexes move as streams are retired), and a connection
+        holds a hundred or so while a client keeps 64 requests going."""
+        var n = len(self.stream_ids)
+        var ids = Pointer[Scalar[DType.int], ImmUntrackedOrigin](unsafe_from_address=Int(self.stream_ids.unsafe_ptr()))
+        var want = SIMD[DType.int, 8](id)
+        var i = 0
+        while i + 8 <= n:
+            var hit = Int(pack_bits(ids.unsafe_load[width=8](i).eq(want)))
+            if hit != 0:
+                return i + Int(count_trailing_zeros(hit))
+            i += 8
+        while i < n:
+            if Int(ids.unsafe_load(i)) == id:
                 return i
+            i += 1
         return -1
 
     def _send_stream(mut self, id: Int, mut index: Int) -> Int:
