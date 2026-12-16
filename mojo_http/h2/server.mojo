@@ -64,7 +64,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, un
 from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, target_valid, utf8_valid
+from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, load4, load8, target_valid, utf8_valid
 from mojo_http.http.response import reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -584,10 +584,21 @@ def _is_scheme(p: Int, n: Int) -> Bool:
 
 
 def _eq(addr: Int, n: Int, lit: StringSpan) -> Bool:
-    """Exact (case-sensitive) comparison with a literal."""
+    """Exact (case-sensitive) comparison with a literal: a word at a time,
+    the last word overlapping the one before when the length isn't a
+    multiple (no byte past either end is read)."""
     if n != lit.byte_length():
         return False
     var q = Int(lit.unsafe_ptr())
+    if n >= 8:
+        var i = 0
+        while i + 8 <= n:
+            if load8(addr + i) != load8(q + i):
+                return False
+            i += 8
+        return i == n or load8(addr + n - 8) == load8(q + n - 8)
+    if n >= 4:
+        return load4(addr) == load4(q) and load4(addr + n - 4) == load4(q + n - 4)
     for i in range(n):
         if _b(addr + i) != _b(q + i):
             return False
@@ -1037,6 +1048,12 @@ def _bad_name_byte(c: Int) -> Bool:
     return c <= 0x20 or (c >= 0x41 and c <= 0x5A) or c >= 0x7F or c == 0x3A
 
 
+comptime _ONES8 = UInt64(0x0101010101010101)
+comptime _TWENTIES = UInt64(0x2020202020202020)
+comptime _SEVENTY_SEVENS = UInt64(0x7F7F7F7F7F7F7F7F)
+comptime _HIGHS8 = UInt64(0x8080808080808080)
+
+
 def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
     """RFC 9113 8.2.1, for a regular (non-pseudo) field."""
     if nl == 0:
@@ -1044,10 +1061,21 @@ def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
     for k in range(nl):
         if _bad_name_byte(_b(base + no + k)):
             return False
-    for k in range(vl):
+    var k = 0
+    while k + 8 <= vl:
+        # Eight bytes at a time: none below 0x20 and none 0x7F, which is all
+        # of a value but for a rare tab (exact as a yes/no: a byte of 0x80 or
+        # more, obs-text, is never taken for one below 0x20).
+        var x = load8(base + vo + k)
+        var y = x ^ _SEVENTY_SEVENS
+        if ((x - _TWENTIES) & ~x & _HIGHS8) | ((y - _ONES8) & ~y & _HIGHS8) != 0:
+            break  # one to look at byte by byte, below
+        k += 8
+    while k < vl:
         var c = _b(base + vo + k)
         if (c < 32 and c != 9) or c == 127:
             return False  # NUL, CR and LF among them; obs-text is kept as bytes
+        k += 1
     if vl > 0:
         var first = _b(base + vo)
         var last = _b(base + vo + vl - 1)
