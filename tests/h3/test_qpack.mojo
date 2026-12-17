@@ -20,6 +20,7 @@ from mojo_http.h3.qpack import (
     qpack_instructions,
     qpack_status,
 )
+from mojo_http.h2.hpack import append_prefixed_int
 from mojo_http.http.buffer import ByteBuf
 
 
@@ -386,6 +387,86 @@ def test_a_split_decoder_instruction_waits() raises:
     # Section Acknowledgment of stream 200: 0xFF then 200 - 127 = 73, sent
     # in two pieces: the first piece is left for later.
     assert_equal(_feed(e, [UInt8(0xFF)]), 0)
+
+
+def _ack(stream: Int) -> List[UInt8]:
+    """Section Acknowledgment for `stream` (1, 7-bit prefix)."""
+    var out = ByteBuf(16)
+    append_prefixed_int(out, stream, 7, 0x80)
+    var got = _bytes_at(out.read_ptr(), out.readable())
+    _ = out^  # alive until read
+    return got^
+
+
+def _cancel(stream: Int) -> List[UInt8]:
+    """Stream Cancellation for `stream` (01, 6-bit prefix)."""
+    var out = ByteBuf(16)
+    append_prefixed_int(out, stream, 6, 0x40)
+    var got = _bytes_at(out.read_ptr(), out.readable())
+    _ = out^  # alive until read
+    return got^
+
+
+def test_sections_acknowledged_against_a_model() raises:
+    """Sections on many streams, acknowledged mostly in the order they went
+    and sometimes not, some streams cancelled: what the encoder holds is a
+    plain list's (the oldest section of a stream goes; an acknowledgment
+    of a stream with none is an error), past many compactions."""
+    var date = String("Tue, 15 Dec 2026 23:59:01 GMT")
+    var d = Int(date.unsafe_ptr())
+    var e = QpackEncoder()
+    e.start(4096)
+    var out = ByteBuf(256)
+    assert_true(e.date_insert(out, d, 29, 0, 4096))
+    _ = _feed(e, [UInt8(0x01)])
+    var model = List[Int]()  # stream IDs with a section not yet acknowledged, oldest first
+    var x: UInt64 = 99
+    var next_stream = 0
+    var moved = 0  # times the list was moved down (the head back to 0 with sections left)
+    for step in range(8000):
+        var head_before = e.unacked_head
+        x = x * 6364136223846793005 + 1442695040888963407
+        var r = Int((x >> 33) % 100)
+        if r < 45 or len(model) == 0:
+            # Now and then a second section on a stream that has one.
+            var id = next_stream if r % 9 != 0 or len(model) == 0 else model[len(model) - 1]
+            if id == next_stream:
+                next_stream += 4
+            e.begin_with_date(out, id)
+            out.clear()
+            model.append(id)
+        elif r < 90:
+            var k = 0 if r < 80 else Int((x >> 20) % UInt64(len(model)))
+            var id = model[k]
+            assert_equal(_feed(e, _ack(id)), len(_ack(id)), String("step ", step))
+            for j in range(len(model)):
+                if model[j] == id:
+                    _ = model.pop(j)
+                    break
+        elif r < 95:
+            var id = model[Int((x >> 20) % UInt64(len(model)))]
+            assert_equal(_feed(e, _cancel(id)), len(_cancel(id)))
+            var j = 0
+            while j < len(model):
+                if model[j] == id:
+                    _ = model.pop(j)
+                else:
+                    j += 1
+        else:
+            # An acknowledgment for a stream with no section left: an error.
+            assert_true(_feed(e, _ack(next_stream + 4)) < 0)
+        # The same sections, in the same order.
+        var live = List[Int]()
+        for k in range(e.unacked_head, len(e.unacked), 2):
+            if e.unacked[k] >= 0:
+                live.append(e.unacked[k])
+        assert_equal(len(live), len(model), String("step ", step))
+        if head_before >= 64 and e.unacked_head == 0 and len(model) > 0:
+            moved += 1
+        for k in range(len(model)):
+            assert_equal(live[k], model[k], String("step ", step, " at ", k))
+    assert_true(moved > 0)
+    _ = date^
 
 
 def main() raises:

@@ -123,7 +123,13 @@ struct QpackEncoder(Movable):
     """The second of the last insertion tried: one try a second."""
     var unacked: List[Int]
     """Field sections that refer to an entry and are not acknowledged yet:
-    a stream ID and the entry's absolute index for each, oldest first."""
+    a stream ID and the entry's absolute index for each, oldest first, from
+    `unacked_head` on; a stream ID of -1 is one acknowledged or cancelled
+    since (taken out when the head passes it: the client acknowledges
+    sections about as they were sent, so most go from the head)."""
+    var unacked_head: Int
+    var date_ric: Int
+    """The Date entry's Required Insert Count, encoded (RFC 9204 4.5.1.1)."""
 
     def __init__(out self):
         self.max_entries = 0
@@ -135,6 +141,8 @@ struct QpackEncoder(Movable):
         self.date_second = -1
         self.tried = -1
         self.unacked = List[Int]()
+        self.unacked_head = 0
+        self.date_ric = 0
 
     def start(mut self, peer_capacity: Int):
         """The client's SETTINGS: a table if it allows one of two Dates or
@@ -144,10 +152,26 @@ struct QpackEncoder(Movable):
 
     def _held(self, index: Int) -> Bool:
         """Whether an unacknowledged field section refers to entry `index`."""
-        for k in range(1, len(self.unacked), 2):
-            if self.unacked[k] == index:
+        for k in range(self.unacked_head, len(self.unacked), 2):
+            if self.unacked[k] >= 0 and self.unacked[k + 1] == index:
                 return True
         return False
+
+    def _settle(mut self):
+        """The head past the sections taken out; the list emptied or moved
+        down once that is most of it."""
+        var n = len(self.unacked)
+        while self.unacked_head < n and self.unacked[self.unacked_head] < 0:
+            self.unacked_head += 2
+        if self.unacked_head == n:
+            self.unacked.clear()
+            self.unacked_head = 0
+        elif self.unacked_head >= 64 and 2 * self.unacked_head >= n:
+            var live = n - self.unacked_head
+            for k in range(live):
+                self.unacked[k] = self.unacked[self.unacked_head + k]
+            self.unacked.resize(live, 0)
+            self.unacked_head = 0
 
     def date_insert(mut self, mut out: ByteBuf, value: Int, value_len: Int, second: Int, peer_capacity: Int) -> Bool:
         """Insert `second`'s Date, the encoder stream's instructions
@@ -169,6 +193,7 @@ struct QpackEncoder(Movable):
         append_prefixed_int(out, value_len, 7, 0)
         out.append(value, value_len)
         self.date_index = self.inserted
+        self.date_ric = (self.date_index + 1) % (2 * self.max_entries) + 1
         self.date_second = second
         self.inserted += 1
         return True
@@ -181,8 +206,7 @@ struct QpackEncoder(Movable):
         """A field section's prefix when it refers to the Date entry, which
         is then the line `date_line` writes: Required Insert Count the
         entry's index + 1, Base the same (RFC 9204 4.5.1)."""
-        var ric = self.date_index + 1
-        append_prefixed_int(out, ric % (2 * self.max_entries) + 1, 8, 0)
+        append_prefixed_int(out, self.date_ric, 8, 0)
         out.append_byte(0)  # Delta Base 0, sign 0: Base = Required Insert Count
         self.unacked.append(stream_id)
         self.unacked.append(self.date_index)
@@ -215,24 +239,21 @@ struct QpackEncoder(Movable):
                 # Section Acknowledgment: the stream's oldest section that
                 # refers to the table. None is an error (4.4.1).
                 var found = -1
-                for k in range(0, len(self.unacked), 2):
+                for k in range(self.unacked_head, len(self.unacked), 2):
                     if self.unacked[k] == v:
                         found = k
                         break
                 if found < 0:
                     return -QPACK_DECODER_STREAM_ERROR
                 self.known = max(self.known, self.unacked[found + 1] + 1)
-                _ = self.unacked.pop(found + 1)
-                _ = self.unacked.pop(found)
+                self.unacked[found] = -1
+                self._settle()
             elif (first & 0x40) != 0:
                 # Stream Cancellation: its sections are no longer held.
-                var k = 0
-                while k < len(self.unacked):
+                for k in range(self.unacked_head, len(self.unacked), 2):
                     if self.unacked[k] == v:
-                        _ = self.unacked.pop(k + 1)
-                        _ = self.unacked.pop(k)
-                    else:
-                        k += 2
+                        self.unacked[k] = -1
+                self._settle()
             else:
                 # Insert Count Increment (4.4.3).
                 if v == 0 or self.known + v > self.inserted:
