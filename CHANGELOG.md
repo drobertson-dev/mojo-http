@@ -24,6 +24,18 @@
   and refused is unchanged. With the two changes above, on the HTTP/3
   baseline profile with eight connections, the server's own CPU a request
   fell by 24% and requests a second rose by about 6%.
+- **An HTTP/3 response goes into its stream in one write.** Its HEADERS
+  and DATA frames are composed straight into the QUIC stream's send
+  buffer, where they took four writes. QUIC does less for each packet too:
+  data that arrives in order is appended whole (it was zeroed and copied a
+  byte at a time), acknowledgements that arrive in order let their bytes
+  go at once, and the range sets behind both add at their end and trim at
+  their start in place. QPACK keeps the sections the client has yet to
+  acknowledge as a queue, where each acknowledgement moved every later
+  entry. On the HTTP/3 baseline profile with 64 connections the server's
+  own CPU a request fell by 18% in this step, and by 40% against 0.0.10
+  with the changes above; requests a second barely move there, where the
+  load generator is the limit.
 - **`JsonDocument` reads and writes a document for less.** A string with no escape in it is written back from the document's
   copy of its text instead of being decoded and encoded again; escaped
   strings decode into one arena; every array's elements and every object's
@@ -58,6 +70,13 @@
 - **The HttpArena entry answers `POST /parse`**, the resilience suite's
   parser target: a gzip or deflate body decoded by `mojo_http.compress`
   (1 MiB at most), JSON by `JsonDocument`, a form by `read_form`.
+- **Unused code is gone, and HPACK and QPACK share their coders.**
+  Twenty-one functions that nothing called were removed, none of them
+  documented: among them `Request.body_ptr()`,
+  `mojo_http.http.static.resolve_file` and
+  `mojo_http.platform.thread.pin_thread`. QPACK reads and writes prefix
+  integers and string literals with HPACK's functions, and five
+  byte-by-byte comparisons became one, `bytes_equal`.
 - **`pixi run lanes` runs only the check lanes a change reaches**
   (`scripts/lanes.py`), and `pixi run lanes-affected` says which and why.
   See [Tasks](docs/BUILDING.md#tasks).

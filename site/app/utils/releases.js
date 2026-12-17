@@ -4,7 +4,7 @@ const highlights = {
   unreleased: {
     title: 'Cheaper HTTP/3 and JSON, and forms read as Starlette reads them',
     points: [
-      "HTTP/3 requests cost 24% less of the server's own CPU: repeated header values decoded once, streams found eight at a time.",
+      "HTTP/3 requests cost 40% less of the server's own CPU: header values decoded once, responses written in one piece, QUIC's in-order fast paths.",
       'JSON documents cost 28% less CPU a request: strings without escapes copied as they came, one parse loop, floats written in place.',
       'read_form reads a whole form in a plain handler, and urlencoded forms keep to Starlette\'s limits.',
     ],
