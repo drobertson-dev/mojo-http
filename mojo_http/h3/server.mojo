@@ -46,7 +46,7 @@ tunnels, the QPACK dynamic table.
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.h2.server import _valid_field, build_request_head
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_free, ws_unaccepted
@@ -527,9 +527,10 @@ def _insert_date(h: H3Ptr, q: QuicPtr, value: Int, value_len: Int, second: Int):
     _ = b^
 
 
-def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, length: Int):
+def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, length: Int, with_body: Bool = False):
     """The response's HEADERS frame: :status, date, content-length (if
-    known) and the handler's fields."""
+    known) and the handler's fields; `with_body`: then the buffered body,
+    as it is after the application's head hook, as its DATA frame."""
     if sc[].head_hook:
         app_head(sc)
     sc[].head_made = True
@@ -583,9 +584,28 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
         _encode_fields(hb, t, fields, fields_len)
     var i = _qstream_of(q, hs)
     if i >= 0:
-        _frame(h, q, i, H3_HEADERS, hb[].read_ptr(), hb[].readable())
+        var body_len = sc[].resp_body.readable() if with_body else 0
+        _head_frames(q, i, hb[].read_ptr(), hb[].readable(), sc[].resp_body.read_ptr(), body_len)
     hs[].head_sent = True
     sc[].head_out = True
+
+
+def _head_frames(q: QuicPtr, i: Int, block: Int, block_len: Int, body: Int, body_len: Int):
+    """A HEADERS frame holding the field section `block`, and a DATA frame
+    holding `body` if it has bytes, put into stream `i`'s send buffer
+    together: one copy of each, one piece of the buffer."""
+    var room = q[].stream_room(i, 18 + block_len + body_len)  # two types and two lengths: 9 bytes each at most
+    var at = room
+    at += put_varint(at, H3_HEADERS)
+    at += put_varint(at, block_len)
+    copy_bytes(at, block, block_len)
+    at += block_len
+    if body_len > 0:
+        at += put_varint(at, H3_DATA)
+        at += put_varint(at, body_len)
+        copy_bytes(at, body, body_len)
+        at += body_len
+    q[].stream_wrote(i, at - room)
 
 
 comptime _FIELDS_MEMO = 512
@@ -699,17 +719,14 @@ def _respond(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr):
         length = sc[].declared_len
     if not bodyless and not sc[].is_head:
         sc[].resp_bytes = sc[].resp_body.readable()
-    _send_head(h, q, hs, sc, code, length)
     if streaming:
+        _send_head(h, q, hs, sc, code, length)
         if not hs[].task:
             sc[].stream_task = start_producer(sc)
             hs[].producing = True
             _join(h, sc[].stream_task)
         return
-    if not bodyless and not sc[].is_head and sc[].resp_body.readable() > 0:
-        var i = _qstream_of(q, hs)
-        if i >= 0:
-            _frame(h, q, i, H3_DATA, sc[].resp_body.read_ptr(), sc[].resp_body.readable())
+    _send_head(h, q, hs, sc, code, length, with_body=not bodyless and not sc[].is_head)
     sc[].resp_body.clear()
     _finish(h, q, hs)
 
