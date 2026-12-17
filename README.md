@@ -1,6 +1,12 @@
 # mojo-http
 
 [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-0969da)](https://deepwiki.com/drobertson-dev/mojo-http)
+[![HTTP Arena H/1.1](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/h1.json)](https://http-arena.com/#type=experimental&tuned=0)
+[![HTTP Arena H/2](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/h2.json)](https://http-arena.com/board/http2/#type=experimental&tuned=0)
+[![HTTP Arena H/3](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/h3.json)](https://http-arena.com/board/http3/#type=experimental&tuned=0)
+[![HTTP Arena gRPC](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/grpc.json)](https://http-arena.com/board/grpc/#type=experimental&tuned=0)
+[![HTTP Arena WebSocket](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/ws.json)](https://http-arena.com/board/websocket/#type=experimental&tuned=0)
+[![HTTP Arena Database](https://img.shields.io/endpoint?url=https://http-arena.com/badge/mojo-http/db.json)](https://http-arena.com/board/database/#type=experimental&tuned=0)
 
 Mojo HTTP is a native HTTP server, runtime and application framework for
 Mojo. Each worker owns its connections. When one handler waits for I/O,
