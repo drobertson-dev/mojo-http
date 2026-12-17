@@ -29,6 +29,7 @@ route added to the original afterwards reaches no worker.
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from .app import App, AsyncHandler, Endpoint
+from .buffer import bytes_equal
 from .parser import byte, load8
 from .server import Handler, Request, Response
 
@@ -140,13 +141,9 @@ def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
     return True
 
 
+@always_inline
 def _same(a: Int, an: Int, b: Int, bn: Int) -> Bool:
-    if an != bn:
-        return False
-    for i in range(an):
-        if _byte(a, i) != _byte(b, i):
-            return False
-    return True
+    return an == bn and bytes_equal(a, b, an)
 
 
 struct _Tables(Movable):

@@ -12,7 +12,7 @@ still in cache, whichever connection is being served.
 """
 
 from std.bit import bit_width
-from std.ffi import external_call
+from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.os import abort
 
@@ -40,6 +40,22 @@ def copy_bytes(dest: Int, src: Int, n: Int):
             Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
             n,
         )
+
+
+@always_inline
+def bytes_equal(a: Int, b: Int, n: Int) -> Bool:
+    """Whether the `n` bytes at `a` and `b` are the same: up to 16 compared
+    in place, longer ones by the C library's `memcmp`. Not in constant time:
+    never for a secret (`same_bytes` in middleware/digest.mojo is)."""
+    if n > 16:
+        return external_call["memcmp", c_int](a, b, n) == 0
+    for k in range(n):
+        if (
+            Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a + k)[]
+            != Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b + k)[]
+        ):
+            return False
+    return True
 
 
 comptime _PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"

@@ -16,7 +16,7 @@ that is shorter.
 """
 
 
-from mojo_http.http.buffer import ByteBuf, copy_bytes
+from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
 
 from .tables import HUFFMAN_CODES, HUFFMAN_SYMBOLS, STATIC_ENTRIES, STATIC_TABLE
 
@@ -714,7 +714,7 @@ struct HpackEncoder(Movable):
                 var sl = id % self.slots
                 if self.hashes[sl] == h and r[unsafe_offset=3 * sl + 1] == name_len and r[unsafe_offset=3 * sl + 2] == value_len:
                     var at = base + r[unsafe_offset=3 * sl]
-                    if _same_lower(name, at, name_len) and _same(value, at + name_len, value_len):
+                    if _same_lower(name, at, name_len) and bytes_equal(value, at + name_len, value_len):
                         return self.inserted - id
             i = (i + 1) & mask
 
@@ -811,12 +811,5 @@ def _field_hash(name: Int, name_len: Int, value: Int, value_len: Int) -> UInt64:
 def _same_lower(a: Int, lowered: Int, n: Int) -> Bool:
     for k in range(n):
         if _lower(_b(a + k)) != _b(lowered + k):
-            return False
-    return True
-
-
-def _same(a: Int, b: Int, n: Int) -> Bool:
-    for k in range(n):
-        if _b(a + k) != _b(b + k):
             return False
     return True

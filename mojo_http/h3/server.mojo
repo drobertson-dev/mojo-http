@@ -46,7 +46,7 @@ tunnels, the QPACK dynamic table.
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.h2.server import _valid_field, build_request_head
-from mojo_http.http.buffer import ByteBuf, copy_bytes
+from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_free, ws_unaccepted
@@ -573,7 +573,7 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
     var fields = sc[].resp_headers.read_ptr()
     var fields_len = sc[].resp_headers.readable()
     if fields_len > 0 and fields_len <= _FIELDS_MEMO:
-        if not _same_bytes(fields, fields_len, env[].fields_plain.read_ptr(), env[].fields_plain.readable()):
+        if fields_len != env[].fields_plain.readable() or not bytes_equal(fields, env[].fields_plain.read_ptr(), fields_len):
             env[].fields_plain.clear()
             env[].fields_plain.append(fields, fields_len)
             env[].fields_coded.clear()
@@ -611,15 +611,6 @@ def _head_frames(q: QuicPtr, i: Int, block: Int, block_len: Int, body: Int, body
 comptime _FIELDS_MEMO = 512
 """The handler's fields are remembered with their coding up to this many bytes
 (`H3Env.fields_plain`)."""
-
-
-def _same_bytes(a: Int, a_len: Int, b: Int, b_len: Int) -> Bool:
-    if a_len != b_len:
-        return False
-    for i in range(a_len):
-        if _b(a + i) != _b(b + i):
-            return False
-    return True
 
 
 def _encode_fields(hb: Pointer[ByteBuf, MutUntrackedOrigin], t: Pointer[QpackTables, MutUntrackedOrigin], start: Int, n: Int):

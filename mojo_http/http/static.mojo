@@ -137,7 +137,7 @@ from mojo_http.platform.fs import (
 )
 
 from .app import App, Endpoint, ResponseInfo
-from .buffer import ByteBuf
+from .buffer import ByteBuf, bytes_equal
 from .compress import coding_q
 from .parser import byte
 from .response import append_http_date
@@ -479,7 +479,7 @@ struct _Cache(Movable):
         var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
         while n < name_len and p[unsafe_offset=n] != 0:
             n += 1
-        return n == want and _same(name, Int(self.only[k].unsafe_ptr()), n)
+        return n == want and bytes_equal(name, Int(self.only[k].unsafe_ptr()), n)
 
     def sync(mut self, reap: Int) -> Int:
         """The generation a check made now belongs to, or -1 (no watch:
@@ -584,7 +584,7 @@ struct _Cache(Movable):
             self.dirs.append(String(dir))
             self.wds.append(wd)
             # Above the root (a proper prefix of it): the next entry only.
-            var above = end < rl and len(b) > rl and _same(Int(p), Int(self.root.unsafe_ptr()), rl)
+            var above = end < rl and len(b) > rl and bytes_equal(Int(p), Int(self.root.unsafe_ptr()), rl)
             if above:
                 var from_ = end + 1 if end > 0 or p[unsafe_offset=0] == UInt8(47) else end
                 self.only.append(String(unsafe_from_utf8=b[from_:child_end]))
@@ -850,15 +850,6 @@ struct _Cache(Movable):
             return False
         self.name(i, named)
         return self.load(3 * i, root, canonical, content_type(named), _IDENTITY)
-
-
-def _same(a: Int, b: Int, n: Int) -> Bool:
-    var x = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
-    var y = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b)
-    for k in range(n):
-        if x[unsafe_offset=k] != y[unsafe_offset=k]:
-            return False
-    return True
 
 
 @always_inline

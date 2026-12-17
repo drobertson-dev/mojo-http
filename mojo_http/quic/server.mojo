@@ -88,6 +88,7 @@ from .token import (
     make_token,
     open_token,
 )
+from mojo_http.http.buffer import bytes_equal
 
 comptime QuicApp = def(Int, Int) thin -> None
 """The application's turn on one connection: its context (`app_ctx`) and
@@ -143,15 +144,6 @@ def _cid_key(addr: Int, n: Int) -> Int:
     for i in range(n):
         k = (k * 1099511628211) ^ _byte(addr + i)
     return k ^ n
-
-
-def _same(a: List[UInt8], addr: Int, n: Int) -> Bool:
-    if len(a) != n:
-        return False
-    for i in range(n):
-        if Int(a[i]) != _byte(addr + i):
-            return False
-    return True
 
 
 def _list_key(cid: List[UInt8]) -> Int:
@@ -365,7 +357,7 @@ struct QuicServer(Movable):
             )
             if kind == TOKEN_NEW and not self.token_log.take(number):
                 kind = TOKEN_NONE  # presented before, or too old to tell: as if it brought none
-            if kind == TOKEN_RETRY and not _same(self.token_rscid, data + h.dcid, h.dcid_len):
+            if kind == TOKEN_RETRY and (len(self.token_rscid) != h.dcid_len or not bytes_equal(Int(self.token_rscid.unsafe_ptr()), data + h.dcid, h.dcid_len)):
                 kind = TOKEN_BAD_RETRY  # not the ID that Retry gave
             if kind == TOKEN_BAD_RETRY:
                 return
