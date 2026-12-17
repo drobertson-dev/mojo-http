@@ -11,7 +11,9 @@ read offset can be read, the rest waits (up to the receive window the
 stream gave the peer, which bounds it).
 """
 
-from mojo_http.http.buffer import ByteBuf
+from std.memory import unsafe_memset
+
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 
 
 struct RangeSet(Copyable, Movable, Sized):
@@ -73,6 +75,17 @@ struct RangeSet(Copyable, Movable, Sized):
         """Add [start, end), merging with the ranges it touches."""
         if start >= end:
             return
+        var n = len(self.ends)
+        # At the end, as packet numbers and in-order stream data come: past
+        # the last range, or touching only it.
+        if n == 0 or start > self.ends[n - 1]:
+            self.starts.append(start)
+            self.ends.append(end)
+            return
+        if start >= self.starts[n - 1]:
+            if end > self.ends[n - 1]:
+                self.ends[n - 1] = end
+            return
         var i = self._first_ending_at_or_after(start)  # first that may touch
         var s = start
         var e = end
@@ -90,7 +103,6 @@ struct RangeSet(Copyable, Movable, Sized):
         var k = i + 1
         var gone = j - k
         if gone > 0:
-            var n = len(self.starts)
             for m in range(k, n - gone):
                 self.starts[m] = self.starts[m + gone]
                 self.ends[m] = self.ends[m + gone]
@@ -138,7 +150,13 @@ struct RangeSet(Copyable, Movable, Sized):
             self.ends.resize(n - gone, 0)
 
     def drop_below(mut self, v: Int):
-        """Forget everything below `v` (packet numbers no longer reported)."""
+        """Forget everything below `v` (packet numbers no longer reported,
+        stream bytes read)."""
+        if len(self.starts) == 0 or self.starts[0] >= v:
+            return
+        if self.ends[0] > v:
+            self.starts[0] = v  # the first range only, cut short
+            return
         self.remove(-(1 << 62), v)
 
     def keep_last(mut self, n: Int):
@@ -207,20 +225,17 @@ struct Reassembly(Movable):
             return REASSEMBLY_OK  # already read, or nothing to keep
         var from_ = max(offset, self.read_offset)
         var skip = from_ - offset
-        var at = from_ - self.read_offset
-        var need = end - self.read_offset
-        if self.buf.readable() < need:
-            var grow = need - self.buf.readable()
-            self.buf.reserve(grow)
-            var p = self.buf.write_ptr()
-            for i in range(grow):
-                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + i)[] = 0
-            self.buf.commit(grow)
-        var dst = self.buf.read_ptr() + at
-        for i in range(n - skip):
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst + i)[] = Pointer[
-                UInt8, ImmUntrackedOrigin
-            ](unsafe_from_address=data + skip + i)[]
+        var tail = self.read_offset + self.buf.readable()
+        if from_ == tail:
+            # In order, as nearly every frame comes: onto the end.
+            self.buf.append(data + skip, end - from_)
+        else:
+            if tail < end:
+                var grow = end - tail
+                self.buf.reserve(grow)
+                unsafe_memset(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=self.buf.write_ptr()), 0, grow)
+                self.buf.commit(grow)
+            copy_bytes(self.buf.read_ptr() + (from_ - self.read_offset), data + skip, end - from_)
         self.have.add(from_, end)
         return REASSEMBLY_OK
 

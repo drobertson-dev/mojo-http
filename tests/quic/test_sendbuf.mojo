@@ -130,5 +130,61 @@ def test_shared_blocks() raises:
     shared_release(b)
 
 
+def test_acks_in_any_order_against_the_bytes() raises:
+    """800 bytes written in pieces, sent in chunks, the chunks acknowledged
+    in order and out of it, some lost and sent again: every byte still kept
+    is the message's own, and once every chunk is acknowledged none is."""
+    var x: UInt64 = 4242
+    for round in range(100):
+        var msg = List[UInt8]()
+        for i in range(800):
+            msg.append(UInt8((i * 13 + round) % 251))
+        var p = Int(msg.unsafe_ptr())
+        var s = SendBuffer()
+        var written = 0
+        var out = List[Int]()  # (offset, length) of chunks sent, not yet acknowledged or lost
+        var steps = 0
+        while s.base < 800:
+            steps += 1
+            assert_true(steps < 100000, String("round ", round, ": stuck at ", s.base))
+            x = x * 6364136223846793005 + 1442695040888963407
+            var op = Int((x >> 60) % 4)
+            var r = Int((x >> 33) % 1000)
+            if op == 0 and written < 800:
+                var n = min(1 + r % 100, 800 - written)
+                s.write(p + written, n)
+                written += n
+            elif op == 1:
+                var off = 0
+                var n = 0
+                if s.next_chunk(1 + r % 120, off, n):
+                    for i in range(n):
+                        assert_equal(
+                            Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=s.at(off) + i)[]),
+                            Int(msg[off + i]),
+                            String("round ", round, " byte ", off + i),
+                        )
+                    s.sent(off, n)
+                    out.append(off)
+                    out.append(n)
+            elif len(out) > 0:
+                # The oldest chunk half the time (acknowledgements mostly in
+                # order), else any.
+                var k = 0 if r % 2 == 0 else 2 * (r % (len(out) // 2))
+                var off = out[k]
+                var n = out[k + 1]
+                if op == 2 or r % 7 != 0:
+                    s.on_acked(off, n, False)
+                else:
+                    s.on_lost(off, n, False)
+                out[k] = out[len(out) - 2]
+                out[k + 1] = out[len(out) - 1]
+                _ = out.pop()
+                _ = out.pop()
+        assert_equal(s.end, 800)
+        assert_true(s.all_acked())
+        _ = msg^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

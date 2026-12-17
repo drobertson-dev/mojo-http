@@ -198,8 +198,15 @@ struct SendBuffer(Movable):
             self.fin_acked = True
         if length == 0:
             return
+        if not self.lost.is_empty():
+            self.lost.remove(offset, offset + length)
+        if offset <= self.base and self.acked.is_empty():
+            # In order, as nearly every acknowledgement comes: what it covers
+            # goes at once, with nothing held back for later.
+            if offset + length > self.base:
+                self._advance(offset + length)
+            return
         self.acked.add(offset, offset + length)
-        self.lost.remove(offset, offset + length)
         if not self.acked.is_empty() and self.acked.lowest() <= self.base:
             var upto = self.acked.end(0)
             if upto > self.base:

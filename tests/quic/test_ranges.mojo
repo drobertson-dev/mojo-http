@@ -51,9 +51,9 @@ def test_range_set() raises:
 
 
 def test_range_set_against_a_model() raises:
-    """Random adds and removes (remove works in place: splits, trims at
-    either end, whole ranges dropped, holes between ranges) against a
-    bitmap of the same 200 values."""
+    """Random adds, removes and drops below a value (remove works in
+    place: splits, trims at either end, whole ranges dropped, holes between
+    ranges) against a bitmap of the same 200 values."""
     var r = RangeSet()
     var model = List[Bool](length=200, fill=False)
     var x: UInt64 = 12345
@@ -67,6 +67,10 @@ def test_range_set_against_a_model() raises:
             r.add(a, b)
             for v in range(a, b):
                 model[v] = True
+        elif (x >> 56) % 8 == 0:
+            r.drop_below(a)
+            for v in range(a):
+                model[v] = False
         else:
             r.remove(a, b)
             for v in range(a, b):
@@ -117,6 +121,48 @@ def test_reassembly() raises:
     var u = Reassembly()
     assert_equal(feed(u, 10, "late"), REASSEMBLY_OK)
     assert_equal(feed(u, 0, "x", True), REASSEMBLY_FINAL_SIZE)  # ends before data seen
+
+
+def test_reassembly_against_the_bytes() raises:
+    """Frames of a 300-byte message at random places and lengths, in
+    random order, repeated and overlapping, with reads between: what is
+    read is the message, in order, each byte once."""
+    var x: UInt64 = 777
+    for round in range(50):
+        var msg = List[UInt8]()
+        for i in range(300):
+            msg.append(UInt8((i * 7 + round) % 251))
+        var p = Int(msg.unsafe_ptr())
+        var s = Reassembly()
+        var got = List[UInt8]()
+        var steps = 0
+        while len(got) < 300:
+            x = x * 6364136223846793005 + 1442695040888963407
+            var a = Int((x >> 33) % 300)
+            var n = 1 + Int((x >> 20) % 60)
+            if (x >> 58) % 4 == 0:
+                a = s.read_offset + s.readable()  # the next in order
+            if a + n > 300:
+                n = 300 - a
+            if n > 0:
+                assert_equal(s.insert(a, p + a, n, a + n == 300, 1000), REASSEMBLY_OK)
+            if (x >> 50) % 3 == 0:
+                var k = s.readable()
+                for i in range(k):
+                    got.append(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=s.read_ptr() + i)[])
+                s.consume(k)
+            steps += 1
+            if steps > 5000:
+                var k = s.readable()
+                for i in range(k):
+                    got.append(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=s.read_ptr() + i)[])
+                s.consume(k)
+                break
+        assert_equal(len(got), 300, String("round ", round))
+        for i in range(300):
+            assert_equal(Int(got[i]), Int(msg[i]), String("round ", round, " byte ", i))
+        assert_true(s.finished())
+        _ = msg^
 
 
 def main() raises:
