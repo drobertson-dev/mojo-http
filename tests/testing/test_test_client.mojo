@@ -102,6 +102,8 @@ def test_cookies_are_kept_and_removed() raises:
     assert_equal(client.get("/whoami").text(), "theme=dark")
     client.set_cookie("x", "1")
     assert_equal(client.get("/whoami").text(), "theme=dark; x=1")
+    client.clear_cookies()
+    assert_equal(client.get("/whoami").text(), "")
 
 
 def test_redirects() raises:

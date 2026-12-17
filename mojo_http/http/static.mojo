@@ -896,16 +896,6 @@ def _locate(root: StringSpan, prefix: StringSpan, path: StringSpan, mut named: S
     return _inside(canonical, root) and path_info(canonical, info) and info.kind == S_IFREG
 
 
-def resolve_file(root: StringSpan, prefix: StringSpan, path: StringSpan) -> String:
-    """The canonical path of the regular file `path` names under `root`
-    (a directory's index.html), or empty."""
-    var named = String()
-    var canonical = String()
-    if _locate(root, prefix, path, named, canonical):
-        return canonical^
-    return String()
-
-
 def _inside(canonical: String, root: StringSpan) -> Bool:
     """Whether `canonical` is the root or beneath it. Nothing is inside an
     empty root: a root that was never set (an unset variable) serves no

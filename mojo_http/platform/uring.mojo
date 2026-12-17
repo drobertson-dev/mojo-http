@@ -150,12 +150,6 @@ def sqe_buf_group(e: Int, group: Int):
     _put16(e + 40, group)
 
 
-@always_inline
-def sqe_addr2(e: Int, v: UInt64):
-    """The second address (a cancel's target user data)."""
-    _put64(e + 8, v)
-
-
 def _mmap(size: Int, prot: Int, flags: Int, fd: Int, offset: Int) -> Int:
     var a = external_call["mmap", Int](Int(0), UInt(size), c_int(prot), c_int(flags), c_int(fd), offset)
     return 0 if a == -1 else a

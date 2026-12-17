@@ -563,10 +563,6 @@ def _add_child(mut t: Tree, parent: Int, n: Int):
         t.nodes[parent].children.append(n)
 
 
-def _children_of(t: Tree, parent: Int) -> Int:
-    return len(t.top) if parent < 0 else len(t.nodes[parent].children)
-
-
 def _last_child(t: Tree, parent: Int) -> Int:
     if parent < 0:
         return t.top[len(t.top) - 1] if len(t.top) > 0 else -1

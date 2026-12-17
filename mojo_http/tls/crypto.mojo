@@ -311,10 +311,6 @@ def hmac(dst: Int, digest: Int, key: Int, key_len: Int, data: Int, data_len: Int
     return result
 
 
-def digest_size(digest: Int) -> Int:
-    return external_call["EVP_MD_size", Int](digest)
-
-
 def digest_once(dst: Int, digest: Int, data: Int, n: Int) -> Int:
     """The hash of `n` bytes into `dst` (room for the digest size): its
     length, or -1."""

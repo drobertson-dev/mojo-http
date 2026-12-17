@@ -294,10 +294,6 @@ struct Executor(Movable):
         if not self.manual_clock:
             self._now = self.clock.now()
 
-    def advance_clock(mut self, ns: Int):
-        """Manual clock only: move time forward."""
-        self._now += ns
-
     # ------------------------------------------------------------- records
 
     def _alloc_record(mut self) -> Int:

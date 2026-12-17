@@ -19,7 +19,7 @@ referenced, the rest literal, each string Huffman-coded (HPACK's code)
 when that is shorter.
 """
 
-from mojo_http.h2.hpack import HpackTables
+from mojo_http.h2.hpack import HpackTables, append_prefixed_int, append_string_literal, prefixed_int
 from mojo_http.http.buffer import ByteBuf
 
 from .tables import STATIC_ENTRIES, STATIC_TABLE
@@ -48,31 +48,9 @@ comptime _INT_LIMIT = (1 << 62) - 1
 
 
 def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
-    """An N-bit prefix integer (RFC 9204 4.1.1, as HPACK's) at `pos`."""
-    if pos >= n:
-        return False
-    var mask = (1 << prefix) - 1
-    var v = _b(p + pos) & mask
-    pos += 1
-    if v < mask:
-        value = v
-        return True
-    var shift = 0
-    while True:
-        if pos >= n or shift > 56:
-            return False
-        var c = _b(p + pos)
-        pos += 1
-        # Checked before adding, so a long run can't wrap into the sign bit.
-        var add = c & 127
-        if (add << shift) > _INT_LIMIT - v:
-            return False
-        v += add << shift
-        shift += 7
-        if (c & 128) == 0:
-            break
-    value = v
-    return True
+    """An N-bit prefix integer (RFC 9204 4.1.1, as HPACK's) at `pos`, up to
+    62 bits."""
+    return prefixed_int(p, n, pos, prefix, value, _INT_LIMIT)
 
 
 def qpack_instructions(p: Int, n: Int, encoder: Bool) -> Int:
@@ -179,7 +157,7 @@ struct QpackEncoder(Movable):
         self.tried = second
         if self.capacity == 0:
             self.capacity = min(peer_capacity, _DYN_CAPACITY)
-            _append_int(out, self.capacity, 5, 0x20)  # Set Dynamic Table Capacity
+            append_prefixed_int(out, self.capacity, 5, 0x20)  # Set Dynamic Table Capacity
         if self.inserted - self.dropped >= self.capacity // _DATE_ENTRY:
             # Full: the oldest goes, if it may (RFC 9204 2.1.1).
             if self.dropped >= self.known or self._held(self.dropped):
@@ -187,8 +165,8 @@ struct QpackEncoder(Movable):
             self.dropped += 1
         # Insert with Name Reference: the static table's "date", the value
         # as it is (Huffman would save seven bytes once a second).
-        _append_int(out, _DATE_STATIC, 6, 0xC0)
-        _append_int(out, value_len, 7, 0)
+        append_prefixed_int(out, _DATE_STATIC, 6, 0xC0)
+        append_prefixed_int(out, value_len, 7, 0)
         out.append(value, value_len)
         self.date_index = self.inserted
         self.date_second = second
@@ -204,7 +182,7 @@ struct QpackEncoder(Movable):
         is then the line `date_line` writes: Required Insert Count the
         entry's index + 1, Base the same (RFC 9204 4.5.1)."""
         var ric = self.date_index + 1
-        _append_int(out, ric % (2 * self.max_entries) + 1, 8, 0)
+        append_prefixed_int(out, ric % (2 * self.max_entries) + 1, 8, 0)
         out.append_byte(0)  # Delta Base 0, sign 0: Base = Required Insert Count
         self.unacked.append(stream_id)
         self.unacked.append(self.date_index)
@@ -261,19 +239,6 @@ struct QpackEncoder(Movable):
                     return -QPACK_DECODER_STREAM_ERROR
                 self.known += v
         return at
-
-
-def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
-    var mask = (1 << prefix) - 1
-    if value < mask:
-        out.append_byte(UInt8(flags | value))
-        return
-    out.append_byte(UInt8(flags | mask))
-    var rest = value - mask
-    while rest >= 128:
-        out.append_byte(UInt8((rest & 127) | 128))
-        rest >>= 7
-    out.append_byte(UInt8(rest))
 
 
 comptime _MEMO_SLOTS = 16
@@ -546,20 +511,6 @@ def qpack_decode(mut t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut field
     return QPACK_OK
 
 
-def _append_string(
-    mut out: ByteBuf, t: QpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, plain: Bool = False
-):
-    var coded = n if plain else t.huff.huffman_length(src, n, lower)
-    if coded < n:
-        _append_int(out, coded, prefix, flags | (1 << prefix))
-        t.huff.huffman_encode(src, n, lower, out)
-        return
-    _append_int(out, n, prefix, flags)
-    for i in range(n):
-        var c = _b(src + i)
-        out.append_byte(UInt8(_lower(c) if lower else c))
-
-
 def qpack_begin(mut out: ByteBuf):
     """A field section's prefix: Required Insert Count 0, Base 0."""
     out.append_byte(0)
@@ -597,10 +548,10 @@ def qpack_status(mut out: ByteBuf, t: QpackTables, status: Int):
     elif status == 500:
         index = 71
     if index >= 0:
-        _append_int(out, index, 6, 0xC0)
+        append_prefixed_int(out, index, 6, 0xC0)
         return
-    _append_int(out, 24, 4, 0x50)  # the name :status, by reference
-    _append_int(out, 3, 7, 0)
+    append_prefixed_int(out, 24, 4, 0x50)  # the name :status, by reference
+    append_prefixed_int(out, 3, 7, 0)
     out.append_byte(UInt8(48 + status // 100 % 10))
     out.append_byte(UInt8(48 + status // 10 % 10))
     out.append_byte(UInt8(48 + status % 10))
@@ -622,10 +573,10 @@ def qpack_static_field(mut out: ByteBuf, t: QpackTables, index: Int, value: Int,
                 same = False
                 break
         if same:
-            _append_int(out, index, 6, 0xC0)
+            append_prefixed_int(out, index, 6, 0xC0)
             return
-    _append_int(out, index, 4, 0x50)
-    _append_string(out, t, value, value_len, 7, 0, False, False)
+    append_prefixed_int(out, index, 4, 0x50)
+    append_string_literal(out, t.huff, value, value_len, 7, 0, False, False)
 
 
 def qpack_field(
@@ -636,11 +587,11 @@ def qpack_field(
     var name_index = -1
     var exact = t.find(name, name_len, value, value_len, name_index)
     if exact >= 0:
-        _append_int(out, exact, 6, 0xC0)
+        append_prefixed_int(out, exact, 6, 0xC0)
         return
     if name_index >= 0:
-        _append_int(out, name_index, 4, 0x50)
-        _append_string(out, t, value, value_len, 7, 0, False, plain)
+        append_prefixed_int(out, name_index, 4, 0x50)
+        append_string_literal(out, t.huff, value, value_len, 7, 0, False, plain)
         return
-    _append_string(out, t, name, name_len, 3, 0x20, True)
-    _append_string(out, t, value, value_len, 7, 0, False)
+    append_string_literal(out, t.huff, name, name_len, 3, 0x20, True)
+    append_string_literal(out, t.huff, value, value_len, 7, 0, False)

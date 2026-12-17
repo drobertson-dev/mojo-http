@@ -614,9 +614,6 @@ struct Request(TrivialRegisterPassable):
         var n = parse_decimal(Int(b.unsafe_ptr()), len(b), ok)
         return n if ok else default
 
-    def body_ptr(self) -> Int:
-        return Int(self.body_bytes().unsafe_ptr())
-
     def read(self) -> BodyRead:
         """Awaitable: the next piece of the body (async handlers). Returns
         how many bytes `chunk_bytes()` now holds, 0 at the end of the body,

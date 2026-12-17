@@ -101,11 +101,6 @@ def own_cpus() -> List[Int]:
     return cpus^
 
 
-def allowed_cpus() -> Int:
-    """How many CPUs this thread may run on; 0 where that can't be told (off Linux)."""
-    return len(own_cpus())
-
-
 def thread_id() -> Int:
     """This thread's id as the kernel has it, which `move_thread` takes (Linux;
     0 elsewhere)."""
@@ -131,12 +126,3 @@ def move_thread(tid: Int, cpus: List[Int], first: Int, count: Int = 1) -> Bool:
         return rc == 0
     else:
         return False
-
-
-def pin_thread(index: Int):
-    """Keep this thread on the `index`th of the CPUs it may run on (wrapping
-    round): a worker per CPU then stays on its own, with what it had in cache.
-    Linux only; elsewhere, and if the kernel refuses, it stays free to move."""
-    var cpus = own_cpus()
-    if len(cpus) > 0:
-        _ = move_thread(0, cpus, index % len(cpus))

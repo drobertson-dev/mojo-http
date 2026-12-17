@@ -163,6 +163,7 @@ def put_startup(mut out: List[UInt8], user: StringSpan, database: StringSpan, ap
 
 
 def put_ssl_request(mut out: List[UInt8]):
+    """An SSLRequest: the client asks for TLS before its startup message."""
     put_i32(out, 8)
     put_i32(out, SSL_REQUEST_CODE)
 

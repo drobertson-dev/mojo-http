@@ -290,16 +290,6 @@ def _wsx_down_close(h: Int, g: Int, up: Int) -> WsOp:
 
 
 @no_inline
-def _wsx_h(res: Response) -> Int:
-    return res._h
-
-
-@no_inline
-def _wsx_g(res: Response) -> Int:
-    return res._g
-
-
-@no_inline
 def _wsx_let_go(up: Int):
     _ws_free(up)
 

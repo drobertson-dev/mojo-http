@@ -1,7 +1,8 @@
 # The gRPC client (mojo_http/grpc/client.mojo) against this server, for
 # what the generated client's lane (scripts/grpc-codegen-check.sh) doesn't
 # reach: a channel over TLS, agreed by ALPN; answers that aren't gRPC's (a
-# page, a 404), and the status each becomes; a task cancelled while its
+# page, a 404), and the status each becomes; a call refused with a status
+# and a message, as a streamed call sees it; a task cancelled while its
 # call waits, the server's handler stopped; a channel closed, and the
 # calls made after. Compression: messages sent gzip- and deflate-coded and
 # the replies read back coded, a short one left as it is, a call's own
@@ -85,6 +86,14 @@ def broken(req: Request, res: Response):
     raw_reply(res, "gzip")
 
 
+def refuse(req: Request, res: Response):
+    """t.T/Refuse: a status and a message, and no reply."""
+    var call = GrpcCall(req, res)
+    if not call.ok():
+        return
+    call.fail(GRPC_UNAVAILABLE, "try later: 50% full")
+
+
 def page(req: Request, res: Response):
     """t.T/Page: an answer that isn't gRPC's."""
     res.header("Content-Type", "text/html")
@@ -138,6 +147,7 @@ def routes() -> Router:
     r.post("/t.T/Page", page)
     r.post("/t.T/Odd", odd)
     r.post("/t.T/Broken", broken)
+    r.post("/t.T/Refuse", refuse)
     r.post[slow]("/t.T/Slow")
     return r^
 
@@ -213,10 +223,16 @@ __async def answers(addr: Int, dest: Int) -> Int:
     note(dest, said(o1^))  # 1
     var o2 = __await chan_at(addr)[].unary("/t.T/Missing", m, in_five())
     note(dest, said(o2^))  # 2
+    var call = chan_at(addr)[].call("/t.T/Refuse", in_five())
+    var before = call.is_over()
+    _ = __await call.send(m)
+    call.finish()
+    var got = __await call.recv()
+    note(dest, String(before, " ", got, " ", call.is_over(), " ", call.status(), " ", call.status_message()))  # 3
     close_chan(addr)
     _ = __await sleep_ms(20)
-    var o3 = __await chan_at(addr)[].unary("/t.T/Echo", m, in_five())
-    note(dest, said(o3^))  # 3: closed here
+    var o4 = __await chan_at(addr)[].unary("/t.T/Echo", m, in_five())
+    note(dest, said(o4^))  # 4: closed here
     return 0
 
 
@@ -229,11 +245,12 @@ def test_answers_and_what_isnt_grpc() raises:
     server.stop()
     _ = server.join()
     _ = channel^
-    assert_equal(len(out), 4)
+    assert_equal(len(out), 5)
     assert_equal(out[0], "over the channel")
     assert_equal(out[1], String(GRPC_UNKNOWN))
     assert_equal(out[2], String(GRPC_UNIMPLEMENTED))
-    assert_equal(out[3], String(GRPC_UNAVAILABLE))
+    assert_equal(out[3], String("False -1 True ", GRPC_UNAVAILABLE, " try later: 50% full"))
+    assert_equal(out[4], String(GRPC_UNAVAILABLE))
 
 
 __async def over_tls(addr: Int, dest: Int) -> Int:

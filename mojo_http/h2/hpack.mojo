@@ -51,26 +51,31 @@ def _lower(c: Int) -> Int:
 
 
 @always_inline
-def _int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int) -> Bool:
-    """An integer with an N-bit prefix (RFC 7541 5.1), at most 2^31 - 1."""
+def prefixed_int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int, limit: Int = 0x7FFFFFFF) -> Bool:
+    """An integer with an N-bit prefix (RFC 7541 5.1, which QPACK's RFC 9204
+    4.1.1 uses too) at `pos`, at most `limit` (HPACK's 2^31 - 1 unless
+    given): True with `value` set and `pos` past it, or False (cut short,
+    or past the limit)."""
     if pos >= n:
         return False
     var mask = (1 << prefix) - 1
-    value = _b(p + pos) & mask
+    var v = _b(p + pos) & mask
     pos += 1
-    if value < mask:
+    if v < mask:
+        value = v
         return True
     var shift = 0
     while pos < n:
         var c = _b(p + pos)
         pos += 1
-        # Checked before adding: past 2^31 - 1 (or nine continuation bytes)
+        # Checked before adding: past the limit (or nine continuation bytes)
         # it's a decoding error, never a wrapped or shifted-out value.
         var add = c & 127
-        if shift > 56 or (add << shift) > 0x7FFFFFFF - value:
+        if shift > 56 or (add << shift) > limit - v:
             return False
-        value += add << shift
+        v += add << shift
         if c < 128:
+            value = v
             return True
         shift += 7
     return False
@@ -355,7 +360,7 @@ struct HpackDecoder(Movable):
             return False
         var huffman = (_b(p + pos) & 128) != 0
         var length = 0
-        if not _int(p, n, pos, 7, length) or length > n - pos:
+        if not prefixed_int(p, n, pos, 7, length) or length > n - pos:
             return False
         if huffman:
             if not t.huffman_decode(p + pos, length, out):
@@ -383,7 +388,7 @@ struct HpackDecoder(Movable):
             var index = 0
             if (first & 0xE0) == 0x20:
                 # Dynamic table size update: only at the start of a block.
-                if not updates_allowed or not _int(p, n, pos, 5, index) or index > self.max_size:
+                if not updates_allowed or not prefixed_int(p, n, pos, 5, index) or index > self.max_size:
                     return COMPRESSION_ERROR
                 self.size = index
                 self._evict_to(index)
@@ -397,7 +402,7 @@ struct HpackDecoder(Movable):
             if first & 0x80:
                 var name = 0
                 var value = 0
-                if not _int(p, n, pos, 7, index) or not self._lookup(t, index, name, name_len, value, value_len):
+                if not prefixed_int(p, n, pos, 7, index) or not self._lookup(t, index, name, name_len, value, value_len):
                     return COMPRESSION_ERROR
                 name_off = out.end
                 out.append(name, name_len)
@@ -405,7 +410,7 @@ struct HpackDecoder(Movable):
                 out.append(value, value_len)
             else:
                 var incremental = (first & 0x40) != 0
-                if not _int(p, n, pos, 6 if incremental else 4, index):
+                if not prefixed_int(p, n, pos, 6 if incremental else 4, index):
                     return COMPRESSION_ERROR
                 name_off = out.end
                 if index > 0:
@@ -442,7 +447,9 @@ struct HpackDecoder(Movable):
 # --------------------------------------------------------------------------
 
 
-def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
+def append_prefixed_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
+    """`value` with an N-bit prefix (RFC 7541 5.1), `flags` in the first
+    byte's bits above the prefix."""
     var mask = (1 << prefix) - 1
     if value < mask:
         out.append_byte(UInt8(flags | value))
@@ -455,13 +462,19 @@ def _append_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
     out.append_byte(UInt8(rest))
 
 
-def _append_string(mut out: ByteBuf, t: HpackTables, src: Int, n: Int, lower: Bool):
-    var coded = t.huffman_length(src, n, lower)
+def append_string_literal(
+    mut out: ByteBuf, huff: HpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, plain: Bool = False
+):
+    """`n` bytes at `src` as a string literal (RFC 7541 5.2; RFC 9204 4.1.2):
+    its length with a `prefix`-bit prefix, the Huffman flag just above it,
+    `flags` above that; Huffman coded when that is shorter and not `plain`,
+    and lowercased if `lower`."""
+    var coded = n if plain else huff.huffman_length(src, n, lower)
     if coded < n:
-        _append_int(out, coded, 7, 0x80)
-        t.huffman_encode(src, n, lower, out)
+        append_prefixed_int(out, coded, prefix, flags | (1 << prefix))
+        huff.huffman_encode(src, n, lower, out)
         return
-    _append_int(out, n, 7, 0)
+    append_prefixed_int(out, n, prefix, flags)
     if not lower:
         out.append(src, n)
         return
@@ -486,11 +499,11 @@ def encode_status(mut out: ByteBuf, t: HpackTables, status: Int):
     elif status == 500:
         index = 14
     if index:
-        _append_int(out, index, 7, 0x80)
+        append_prefixed_int(out, index, 7, 0x80)
         return
     # Literal without indexing, name :status, three raw digits.
-    _append_int(out, 8, 4, 0)
-    _append_int(out, 3, 7, 0)
+    append_prefixed_int(out, 8, 4, 0)
+    append_prefixed_int(out, 3, 7, 0)
     out.append_byte(UInt8(48 + status // 100 % 10))
     out.append_byte(UInt8(48 + status // 10 % 10))
     out.append_byte(UInt8(48 + status % 10))
@@ -500,16 +513,10 @@ def encode_field(mut out: ByteBuf, t: HpackTables, name: Int, name_len: Int, val
     """A literal field without indexing; the name is lowercased (HTTP/2
     field names are lowercase)."""
     var index = t.static_name_index(name, name_len)
-    _append_int(out, index, 4, 0)
+    append_prefixed_int(out, index, 4, 0)
     if index == 0:
-        _append_string(out, t, name, name_len, True)
-    _append_string(out, t, value, value_len, False)
-
-
-def encode_indexed_name(mut out: ByteBuf, t: HpackTables, index: Int, value: Int, value_len: Int):
-    """A literal field without indexing whose name is static entry `index`."""
-    _append_int(out, index, 4, 0)
-    _append_string(out, t, value, value_len, False)
+        append_string_literal(out, t, name, name_len, 7, 0, True)
+    append_string_literal(out, t, value, value_len, 7, 0, False)
 
 
 # --------------------------------------------------------------------------
@@ -618,8 +625,8 @@ struct HpackEncoder(Movable):
             return
         self.version += 1
         if self.update_low < self.update_to:
-            _append_int(out, self.update_low, 5, 0x20)
-        _append_int(out, self.update_to, 5, 0x20)
+            append_prefixed_int(out, self.update_low, 5, 0x20)
+        append_prefixed_int(out, self.update_to, 5, 0x20)
         self.update_low = -1
         self.update_to = -1
 
@@ -639,10 +646,10 @@ struct HpackEncoder(Movable):
         which saves looking it up."""
         if _never_indexed(name, name_len):
             var si = t.static_name_index(name, name_len) if static_name < 0 else static_name
-            _append_int(out, si, 4, 0x10)
+            append_prefixed_int(out, si, 4, 0x10)
             if si == 0:
-                _append_string(out, t, name, name_len, True)
-            _append_string(out, t, value, value_len, False)
+                append_string_literal(out, t, name, name_len, 7, 0, True)
+            append_string_literal(out, t, value, value_len, 7, 0, False)
             return
         # Sent before? The index finds the entry by (name, value) without
         # scanning the table (most fields a response repeats, and most it
@@ -650,7 +657,7 @@ struct HpackEncoder(Movable):
         var h = _field_hash(name, name_len, value, value_len)
         var found = self._lookup(h, name, name_len, value, value_len)
         if found > 0:
-            _append_int(out, STATIC_ENTRIES + found, 7, 0x80)  # indexed
+            append_prefixed_int(out, STATIC_ENTRIES + found, 7, 0x80)  # indexed
             return
         var dynamic_name = 0
         if static_name == 0 or (static_name < 0 and t.static_name_index(name, name_len) == 0):
@@ -664,16 +671,16 @@ struct HpackEncoder(Movable):
         var size = name_len + value_len + ENTRY_OVERHEAD
         if size > self.limit // 4:
             # Literal without indexing.
-            _append_int(out, name_index, 4, 0)
+            append_prefixed_int(out, name_index, 4, 0)
             if name_index == 0:
-                _append_string(out, t, name, name_len, True)
-            _append_string(out, t, value, value_len, False)
+                append_string_literal(out, t, name, name_len, 7, 0, True)
+            append_string_literal(out, t, value, value_len, 7, 0, False)
             return
         # Literal with incremental indexing, then the same entry here.
-        _append_int(out, name_index, 6, 0x40)
+        append_prefixed_int(out, name_index, 6, 0x40)
         if name_index == 0:
-            _append_string(out, t, name, name_len, True)
-        _append_string(out, t, value, value_len, False)
+            append_string_literal(out, t, name, name_len, 7, 0, True)
+        append_string_literal(out, t, value, value_len, 7, 0, False)
         self._insert(name, name_len, value, value_len, h)
 
     def _evict_to(mut self, limit: Int):

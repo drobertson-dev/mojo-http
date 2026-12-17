@@ -263,6 +263,7 @@ from .wire import (
     put_password,
     put_sasl_initial,
     put_sasl_response,
+    put_ssl_request,
     put_startup,
     put_sync,
     put_terminate,
@@ -1435,9 +1436,7 @@ def _conn_connected(addr: Int, result: ConnectResult):
     if r == LINK_OK:
         ref cfg = _worker(c[].worker)[].config
         if _sslmode(addr) >= SSL_PREFER:
-            # SSLRequest: length 8, code 80877103 (1234.5679).
-            for b in [0, 0, 0, 8, 4, 210, 22, 47]:
-                c[].ctl.append(UInt8(b))
+            put_ssl_request(c[].ctl)
             c[].state = _C_SSL
             return
         c[].state = _C_STARTUP

@@ -638,10 +638,6 @@ struct _Compiler(Movable):
                 return
         _ = self._emit(OP_TEXT, start, end - start)
 
-    def _emit_literal(mut self, s: StringSpan):
-        var at = self._pool(s)
-        self._emit_text(at, at + s.byte_length())
-
     def _out(mut self, x: Int, raw: Bool) raises:
         var pos = self.tree.exprs[x].pos
         var t = self.typed(x)

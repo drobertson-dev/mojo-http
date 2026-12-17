@@ -13,11 +13,6 @@ def byte_at(addr: Int) -> Int:
 
 
 @always_inline
-def set_byte(addr: Int, v: Int):
-    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)[] = UInt8(v & 0xFF)
-
-
-@always_inline
 def load64(addr: Int) -> UInt64:
     """The eight bytes at `addr` (any alignment), first byte lowest."""
     var w = UInt64(0)

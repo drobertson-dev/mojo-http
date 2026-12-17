@@ -214,10 +214,6 @@ def _on_response[A: App](app: Int, req: Request, info: ResponseInfo):
     Pointer[A, MutUntrackedOrigin](unsafe_from_address=app)[].on_response(req, info)
 
 
-def _no_response_hook(app: Int, req: Request, info: ResponseInfo):
-    pass
-
-
 comptime HeadHook = def(Int, Request, Response) thin -> None
 """The server's view of an application's `on_head`."""
 

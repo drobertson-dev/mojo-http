@@ -1393,15 +1393,6 @@ def parse_bool(s: StringSpan) -> Optional[Bool]:
     return None
 
 
-def _int_of_float(f: Float64) -> Optional[Int]:
-    if f != f or f >= 9.2233720368547758e18 or f < -9.2233720368547758e18:
-        return None
-    var i = Int(f)
-    if Float64(i) != f:
-        return None
-    return i
-
-
 struct JsonReader(Movable):
     """A cursor over JSON text, with the location stack and the errors
     found so far. `decode` reads values through it."""

@@ -527,13 +527,6 @@ def _call_looked(addr: Int, status: Int):
 
 
 @no_inline
-def _call_next(addr: Int) -> Bool:
-    """Whether to try connecting to the next address."""
-    var c = _call(addr)
-    return c[].code == 0 and not c[].cancelled and not c[].connected and c[].next_addr < len(c[].ips)
-
-
-@no_inline
 def _call_connect(addr: Int) -> Connect:
     var c = _call(addr)
     var i = c[].next_addr
@@ -564,14 +557,6 @@ def _ip_bytes(host: String) -> List[UInt8]:
     """An IP literal's bytes, for checking a certificate's IP SANs; empty
     for a name (`localhost` included, which is checked as a name)."""
     return address_bytes(host)
-
-
-@no_inline
-def _call_writing(addr: Int) -> Bool:
-    var c = _call(addr)
-    if c[].code == 0 and not c[].cancelled and not c[].connected:
-        c[].fail(ERR_HTTP_CLIENT, String("can't connect to ", c[].host))
-    return c[].code == 0 and not c[].cancelled and c[].connected
 
 
 @no_inline

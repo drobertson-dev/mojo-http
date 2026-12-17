@@ -55,12 +55,6 @@ struct Lookup(Movable):
 comptime _LookupPtr = Pointer[Lookup, MutUntrackedOrigin]
 
 
-def _load_u16(p: Int) -> Int:
-    return Int(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)[]) | (
-        Int(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 1)[]) << 8
-    )
-
-
 def _byte(p: Int) -> Int:
     return Int(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)[])
 

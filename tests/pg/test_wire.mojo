@@ -37,6 +37,7 @@ from mojo_http.pg.wire import (
     put_execute,
     put_i32,
     put_parse,
+    put_ssl_request,
     put_startup,
     put_sync,
 )
@@ -60,6 +61,27 @@ def test_startup_bytes() raises:
     var body = String(unsafe_from_utf8=Span(out)[8:])
     assert_equal(body, "user\x00bench\x00database\x00benchmark\x00application_name\x00app\x00client_encoding\x00UTF8\x00\x00")
     _ = out^
+
+
+def test_ssl_request_bytes() raises:
+    var out = List[UInt8]()
+    put_ssl_request(out)
+    assert_equal(_hex(out), "0000000804d2162f")  # length 8, code 1234.5679
+    _ = out^
+
+
+def test_parameters_as_text() raises:
+    var params = Params()
+    params.add_float(2.5)
+    params.add_bool(True)
+    params.add_bool(False)
+    params.add_int(-7)
+    assert_equal(len(params), 4)
+    assert_equal(String(unsafe_from_utf8=Span(params.data)), "2.5tf-7")
+    assert_equal(params.lens[0], 3)
+    assert_equal(params.lens[1], 1)
+    assert_equal(params.lens[2], 1)
+    assert_equal(params.lens[3], 2)
 
 
 def test_extended_query_bytes() raises:

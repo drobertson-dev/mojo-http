@@ -77,10 +77,6 @@ struct _ChanState[T: Movable & Deinitable](Movable):
         self.received += 1
         return v^
 
-    def drop_buffered(mut self):
-        while self.len > 0:
-            _ = self.pop()
-
     def __deinit__(deinit self):
         var p = self.buf.unsafe_ptr()
         var i = 0

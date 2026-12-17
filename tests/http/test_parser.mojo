@@ -508,6 +508,13 @@ def _in(lo: UInt64, hi: UInt64, c: Int) -> Bool:
     return (bits >> UInt64(c & 63)) & 1 != 0
 
 
+comptime _TCHAR_LO = UInt64(0x03FF6CFA00000000)
+"""RFC 9110 token characters below 64, one bit each: ! # $ % & ' * + - .
+and the digits."""
+comptime _TCHAR_HI = UInt64(0x57FFFFFFC7FFFFFE)
+"""Token characters from 64 to 127: letters, ^ _ ` | ~."""
+
+
 def test_the_byte_class_table_matches_the_masks() raises:
     from mojo_http.http.parser import (
         _AUTH_HI,
@@ -519,8 +526,6 @@ def test_the_byte_class_table_matches_the_masks() raises:
         _REG,
         _REG_HI,
         _REG_LO,
-        _TCHAR_HI,
-        _TCHAR_LO,
         _TOKEN,
         byte_class,
     )

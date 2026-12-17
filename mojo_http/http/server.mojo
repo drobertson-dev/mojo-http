@@ -1173,11 +1173,6 @@ def _send_out(c: ConnPtr) -> Int:
     return _send_buf(c, Pointer(to=c[].out).unsafe_origin_cast[MutUntrackedOrigin]())
 
 
-@no_inline
-def _conn_executor(ca: Int) -> Int:
-    return _ctx(_conn(ca)[].ctx)[].executor
-
-
 comptime _FILE_STEP = 64 * 1024
 """The most `Response.send_file` reads at a time on HTTP/1.1."""
 
@@ -2815,16 +2810,6 @@ def request_ends_after_write(req: Request):
     if a == 0 or a == _CLEANUP_CALL:
         return
     _conn(a)[].after_write = True
-
-
-@no_inline
-def request_worker(req: Request) -> Int:
-    """The worker context (a token for `cleanup_context`) of a live
-    request, or 0."""
-    var a = _live(req._h, req._g)
-    if a == 0 or a == _CLEANUP_CALL:
-        return 0
-    return _conn(a)[].ctx
 
 
 @no_inline
