@@ -72,9 +72,12 @@ gives those spellings (patch 0078). They are the same keywords as
 project's documentation writes. The patch changes no generated code.
 
 **A fault in the compiler** is fixed here, as a patch with a reproduction
-(`probes/`, and an IR test where one fits), and reported upstream
-([docs/upstream-reports/](../docs/upstream-reports/README.md)); it is not
-worked around in the server's code.
+(`probes/`, and an IR test where one fits), and written up for Modular
+([docs/upstream-reports/](../docs/upstream-reports/README.md): one
+directory a fault, with the report, its program and the patch, sorted by
+what Modular's nightly does with it; `pixi run -e nightly
+upstream-reports-nightly` runs them again); it is not worked around in the
+server's code.
 
 ## What defines it
 

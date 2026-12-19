@@ -1,0 +1,8 @@
+fault = "`unsafe_memcmp` of four-byte elements orders by the last differing byte of a word (a case the fix for the closed issue #6859 did not cover)"
+kind = "library"
+patches = ["0033"]
+note = "Issue #6859, the signed form of the same function, is closed and its own case is fixed."
+
+[[check]]
+file = "memcmp_word_order.mojo"
+right = ["re:^1 1$", "re:^-1 -1$"]

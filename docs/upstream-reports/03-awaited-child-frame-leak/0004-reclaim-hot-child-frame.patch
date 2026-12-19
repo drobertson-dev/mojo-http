@@ -1,0 +1,27 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+index bd30561eb67355257fa73eaa24564c03bd703065..de3ab194c06c00021145f8bed601f3360e7622b3 100644
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1207,6 +1207,9 @@ void LowerAsyncBuildContext::preprocessAsyncFunction(
+       for (auto [result, image] :
+            llvm::zip(hotInvoke.getResults(), results.getResults()))
+         result.replaceAllUsesWith(image);
++      // Match lowerAwait: retrieve the completed child's results before
++      // releasing its frame. Hot-call canonicalization consumes the handle.
++      DestroyOp::create(builder, partiallyLoweredHotInvoke->getResult(0));
+       hotInvoke->erase();
+       SymbolRefAttr callee = partiallyLoweredHotInvoke.getCalleeSymbol();
+       auto maybe = temperatures.find(callee);
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index e55ddbf3996ce7fe891a3f510ae19d5094373e97..9c36a2a0979b370f97d0b1912a9a840ec6c82e47 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1586,6 +1586,8 @@ kgen.func @trigger_creation(%arg1: index) async -> index {
+    // CHECK-NEXT: [[PROMISE_SLOT:%.*]] = kgen.struct.gep [[CORO_WITH_PROMISE]][[[#PROMISE_IDX:]]]
+    // CHECK-NEXT: [[PROMISE_PTR:%.*]] = kgen.struct.gep [[PROMISE_SLOT]][0] : <struct<(index)>>
+    // CHECK-NEXT: [[PROMISE:%.*]] = pop.load [[PROMISE_PTR]] : !kgen.pointer<index>
++   // The completed child's frame is reclaimed after its result is loaded.
++   // CHECK-NEXT: pop.aligned_free [[CORO2]]
+ 
+    // Store results of child coro in this coro and return.
+    // CHECK-NEXT: [[MY_RESULT_SLOT:%.*]] = kgen.struct.gep %arg0[[[#PROMISE_IDX]]]

@@ -1,0 +1,10 @@
+fault = "A coroutine with two suspensions that is awaited in one place and called in another does not build"
+kind = "async"
+patches = ["0049"]
+design = true
+
+[[check]]
+file = "awaited_and_called.mojo"
+right = ["re:^1 1$"]
+no_build = "text"
+fault = ["failed to translate a module slice"]

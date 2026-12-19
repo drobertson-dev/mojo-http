@@ -13,7 +13,7 @@
 # Present on Mojo 1.2.0.
 # Clean with -D ASSERT=none. Workaround: do such List accesses in a
 # @no_inline synchronous helper. Stdlib-only version:
-# docs/upstream-reports/repros/list_index_stale_stack.mojo.
+# docs/upstream-reports/05-stack-temporary-read-after-resume/list_index_stale_stack.mojo.
 
 from std.builtin._coroutine import AnyCoroutine, Coroutine, _suspend_async, _coro_resume_fn
 from std.memory.alloc import alloc, dealloc, Layout

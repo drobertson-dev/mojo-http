@@ -1,0 +1,7 @@
+fault = "A `break` or `continue` of an outer `comptime for`, in the `else` clause of an inner `comptime for`, does nothing"
+kind = "compiler"
+patches = ["0068"]
+
+[[check]]
+file = "comptime_for_nested_else.mojo"
+right = ["re:break outer:\\s+2 104 206 306", "finally at a return: 102 101"]

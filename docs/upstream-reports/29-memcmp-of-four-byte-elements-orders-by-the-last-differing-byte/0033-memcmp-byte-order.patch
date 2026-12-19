@@ -1,0 +1,47 @@
+diff --git a/Mojo/stdlib/std/memory/memory.mojo b/Mojo/stdlib/std/memory/memory.mojo
+index d5183fd9383ad2fbf0fee066435847c7a6c1585a..733e5e74492609f0ecc8e0296161a11765c3523c 100644
+--- a/Mojo/stdlib/std/memory/memory.mojo
++++ b/Mojo/stdlib/std/memory/memory.mojo
+@@ -228,13 +228,7 @@ def unsafe_memcmp[
+     """
+     var byte_count = count * size_of[T]()
+ 
+-    comptime if size_of[T]() % size_of[UInt32]() == 0:
+-        return _memcmp_impl(
+-            s1.unsafe_bitcast[UInt32](),
+-            s2.unsafe_bitcast[UInt32](),
+-            byte_count // size_of[UInt32](),
+-        )
+-
++    # Lexicographic order is determined by the first unequal byte in memory.
+     return _memcmp_impl(
+         s1.unsafe_bitcast[Byte](), s2.unsafe_bitcast[Byte](), byte_count
+     )
+diff --git a/Mojo/stdlib/test/memory/test_memory.mojo b/Mojo/stdlib/test/memory/test_memory.mojo
+index dbc82fd51ba2bcfa2b234ebcab8de2ae18fcef97..02ecee3791b7d1f21d4a6b6f6581ec29a7a685ef 100644
+--- a/Mojo/stdlib/test/memory/test_memory.mojo
++++ b/Mojo/stdlib/test/memory/test_memory.mojo
+@@ -631,6 +631,23 @@ struct SixteenByteStruct(TrivialRegisterPassable):
+     var b: UInt64
+ 
+ 
++def test_memcmp_uses_first_byte_in_address_order() raises:
++    # Vary the first differing word across the SIMD lanes and final tail.
++    var a = List[UInt32](length=37, fill=0)
++    var b = List[UInt32](length=37, fill=0)
++    var left = a.unsafe_ptr().unsafe_bitcast[UInt8]()
++    var right = b.unsafe_ptr().unsafe_bitcast[UInt8]()
++    for word in range(len(a)):
++        left[unsafe_offset=4 * word] = 1
++        right[unsafe_offset=4 * word + 1] = 1
++        assert_equal(unsafe_memcmp(a.unsafe_ptr(), b.unsafe_ptr(), word), 0)
++        for count in [word + 1, len(a)]:
++            assert_equal(unsafe_memcmp(a.unsafe_ptr(), b.unsafe_ptr(), count), 1)
++            assert_equal(unsafe_memcmp(b.unsafe_ptr(), a.unsafe_ptr(), count), -1)
++        left[unsafe_offset=4 * word] = 0
++        right[unsafe_offset=4 * word + 1] = 0
++
++
+ def test_memcmp_high_bit_and_multiples_of_4() raises:
+     # 4-byte element: high bit set should compare as unsigned
+     var a4 = List[UInt32](length=1, fill=0x8000_0001)

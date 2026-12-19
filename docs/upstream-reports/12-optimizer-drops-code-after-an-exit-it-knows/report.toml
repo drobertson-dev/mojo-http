@@ -1,0 +1,18 @@
+fault = "An inlined counted loop that makes no pass gives the value of a pass it did not make"
+kind = "compiler"
+patches = ["0044"]
+note = "What is left is cases B and C of `loop_makes_no_pass.mojo`; the rest of the report is fixed in 1.3.0."
+
+[[check]]
+file = "loop_makes_no_pass.mojo"
+levels = ["", "-O3"]
+right = ["D five passes"]
+
+[[check]]
+file = "exit_under_known_condition.mojo"
+right = ["E break or continue, other arm : 33 expect 33 -> OK"]
+
+[[check]]
+file = "set_before_known_return.mojo"
+right = ["re:^0$"]
+builds = 4

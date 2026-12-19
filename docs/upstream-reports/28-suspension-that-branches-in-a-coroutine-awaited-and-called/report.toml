@@ -1,0 +1,9 @@
+fault = "An awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler"
+kind = "async"
+patches = ["0062"]
+design = true
+
+[[check]]
+file = "suspension_body_branches.mojo"
+right = ["16 12011 102"]
+no_build = "crash"

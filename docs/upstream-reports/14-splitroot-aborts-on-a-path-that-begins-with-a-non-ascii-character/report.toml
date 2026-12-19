@@ -1,0 +1,7 @@
+fault = "`os.path.splitroot` ends the process on a path that begins with a character longer than one byte"
+kind = "library"
+patches = ["0064"]
+
+[[check]]
+file = "splitroot_non_ascii.mojo"
+right = ["root [ / ] tail [ éa/b ]"]

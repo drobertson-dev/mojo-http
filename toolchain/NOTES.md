@@ -41,11 +41,11 @@ and nothing else. The ones that changed in substance:
   loop and one after it, when the loop may make no pass: both are first),
   and the coroutine resumed after the loop goes back into it. The patch
   stores the state before every suspension of the resume function
-  ([report 31](../docs/upstream-reports/31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop.md)).
+  ([report 31](../docs/upstream-reports/31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop/README.md)).
 - **0035** keeps one part: a loop unrolled by a factor stops before the
   first value of the passes left over, also when the loop's own test
   includes its bound
-  ([report 32](../docs/upstream-reports/32-loop-unrolled-by-a-factor-repeats-passes-when-its-test-includes-the-bound.md)).
+  ([report 32](../docs/upstream-reports/32-loop-unrolled-by-a-factor-repeats-passes-when-its-test-includes-the-bound/README.md)).
   What it repaired in `RaiseForLoops` went with 1.2.0's pass.
 - **0038** keeps its parts in the loop's trip count, its canonicalizer and
   the unroller; 1.3.0 has its part in `LowerLoops`.
@@ -75,7 +75,7 @@ carried in another order came back in the loop's order; an exit test whose
 `if` yields values to the rest of the pass was erased while they were in
 use; and a counter stepped from another argument was taken for a counted
 loop. The patch makes the counted loop give what the `break` carried
-([report 30](../docs/upstream-reports/30-loop-else-takes-the-outer-loops-variable-and-reads-back-wrong.md)).
+([report 30](../docs/upstream-reports/30-loop-else-takes-the-outer-loops-variable-and-reads-back-wrong/README.md)).
 The loop fuzzer found it: of 120 generated programs, 20 gave different
 answers at different levels on Modular's 1.3.0 and one crashed the
 compiler; with the patch none does.
@@ -751,7 +751,7 @@ on both). Where the code cut off stood in a method of a parametric struct,
 the same fault was a build error at `-O0` that came in some builds and not
 in others ("'kgen.param.apply' op cannot reference generator with input
 parameters from within a concrete 'kgen.func'"): about one build in three
-of `docs/upstream-reports/repros/comptime_if_jump_build_error.mojo` on
+of `docs/upstream-reports/16-comptime-if-arm-ending-in-a-jump-crashes-the-compiler/comptime_if_jump_build_error.mojo` on
 Modular's 1.2.0 and its nightly, each started with an empty cache, and none
 in twelve here. The code now goes when it is cut off: from the lists of
 operations still to do, from the parameter graph, and from the block.

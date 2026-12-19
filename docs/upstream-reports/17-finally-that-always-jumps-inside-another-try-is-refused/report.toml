@@ -1,0 +1,10 @@
+fault = "A `try` whose `finally` always jumps, inside another `try`, is refused"
+kind = "compiler"
+patches = ["0074"]
+note = "Issue #7818 is about a `finally` too, and is another fault."
+
+[[check]]
+file = "finally_always_jumps.mojo"
+right = ["finally outside: 23 23 23 24"]
+no_build = "text"
+fault = ["use of uninitialized value"]

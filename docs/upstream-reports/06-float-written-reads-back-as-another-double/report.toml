@@ -1,0 +1,8 @@
+fault = "Some doubles are written with a neighbour's digits"
+kind = "library"
+patches = []
+
+[[check]]
+file = "float_repr.mojo"
+right = ["round-trips: True"]
+fault = ["round-trips: False"]

@@ -1,0 +1,9 @@
+fault = "Values changed in a loop that awaits read back wrong"
+kind = "async"
+patches = []
+group = "fixed"
+note = "Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has, so it does not build there."
+
+[[check]]
+file = "loop_values.mojo"
+right = ["two values after loop: 5005", "one value after loop : 50", "36 (expect 36)"]

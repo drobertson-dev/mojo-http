@@ -1,0 +1,10 @@
+fault = "A loop that can never end is removed at `-O1` and above, and the program goes on past it"
+kind = "compiler"
+patches = ["0040"]
+
+[[check]]
+file = "loop_that_cannot_end.mojo"
+levels = ["-O3"]
+right_is_timeout = true
+run_timeout = 5
+fault = ["went on past a loop that cannot end"]

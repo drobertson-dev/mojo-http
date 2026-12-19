@@ -1,0 +1,23 @@
+fault = "A loop raised to a counted loop loses what runs before its exit test"
+kind = "compiler"
+patches = []
+
+[[check]]
+file = "loop_exit_effect.mojo"
+right = ["sends: 5 tries: 4"]
+
+[[check]]
+file = "loop_nested_exit_test.mojo"
+right = ["re:^10$"]
+
+[[check]]
+file = "loop_step_zero.mojo"
+right = ["passes: 0"]
+
+[[check]]
+file = "iterator_stops_on_equal.mojo"
+right = ["D by one to 5"]
+
+[[check]]
+file = "for_else_over_range.mojo"
+right = ["C the search found"]

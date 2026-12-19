@@ -9,7 +9,7 @@
 # union type". Bounds-checked List indexing hits it through check_bounds'
 # `Optional[SourceLocation]` argument (c06). Stdlib AsyncRT only. Builds and
 # prints 3 on this project's toolchain.
-# Report draft: docs/upstream-reports/04-optional-before-first-await-crashes.md
+# Report draft: docs/upstream-reports/04-optional-before-first-await-crashes/README.md
 from std.runtime._asyncrt import _run, create_task
 
 

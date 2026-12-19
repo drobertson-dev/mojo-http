@@ -38,7 +38,7 @@ const guides = [
   ['testing', 'tests/fuzz/README.md', 'Test harnesses'],
   [
     'float-report',
-    'docs/upstream-reports/06-float-written-reads-back-as-another-double.md',
+    'docs/upstream-reports/06-float-written-reads-back-as-another-double/README.md',
     'Float conversion report',
   ],
 ].map(([slug, file, title, group = 'Further reading']) => ({

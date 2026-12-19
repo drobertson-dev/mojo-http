@@ -105,7 +105,7 @@ issue doesn't.
 > helper. If `enqueue_copy`/`enqueue_function` build an `Optional` argument
 > or bounds-check, `-D ASSERT=none` might also make your repro build (for
 > the `List` case it does). Details:
-> `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/04-optional-before-first-await-crashes.md`.
+> `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/04-optional-before-first-await-crashes/README.md`.
 
 
 ## modular/modular#7241 (pointer from `stack_allocation` passed to an out-of-line call is emitted as `tail call`)
@@ -128,7 +128,7 @@ issue doesn't.
 > argument into a local first (`arg: Reader` borrowed, then
 > `var body = arg`) makes the same calls plain `call`s and the output
 > right. 75-line repro, standard library only, Mojo 1.2.0 (2016d0cd), macOS
-> and Linux arm64: `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/repros/var_arg_tail_call.mojo`
+> and Linux arm64: `https://github.com/drobertson-dev/mojo-http/blob/main/docs/upstream-reports/issue-7241-stack-pointer-passed-in-a-tail-call/var_arg_tail_call.mojo`
 > (prints `binders end 0` instead of 46). Found in a TLS ClientHello
 > parser, where a real client's pre_shared_key extension lost its binders.
 >

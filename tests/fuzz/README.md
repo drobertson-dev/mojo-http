@@ -55,7 +55,7 @@ with at least that many `--iterations` replays it.
 - **Floats written:** Mojo 1.2's own formatting writes some doubles with
   a digit too few, so a response's number changed, and takes the odd
   digit of some ties
-  ([upstream report 06](../../docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
+  ([upstream report 06](../../docs/upstream-reports/06-float-written-reads-back-as-another-double/README.md)).
   `write_float` writes those from exact integers now. Random doubles found
   the first only from 1e16 to 1e20; the target now also generates the
   doubles beside a short-decimal midpoint and exact ties, which found it

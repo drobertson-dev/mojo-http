@@ -1,0 +1,11 @@
+fault = "`atof` reads one byte past a text that is only a sign, white space or one letter"
+kind = "library"
+patches = ["0054"]
+issue = 8056
+issue_state = "open"
+note = "Modular opened the issue on 16 December."
+
+[[check]]
+file = "atof_short_text.mojo"
+asan = true
+right = ["not a number"]

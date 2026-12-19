@@ -1,0 +1,8 @@
+fault = "`while len(list) > 0:` around `list.pop(i)` does not build with AddressSanitizer"
+kind = "compiler"
+patches = []
+
+[[check]]
+file = "asan_while_len_pop.mojo"
+asan = true
+right = ["4950"]

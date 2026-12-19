@@ -1,0 +1,10 @@
+fault = "A resumed coroutine reads a stack temporary of an earlier resume"
+kind = "async"
+patches = []
+group = "fixed"
+note = "Its program uses `_asyncrt._run`, which the nightly no longer has; the nightly of 14 December was right with the same coroutine driven by hand."
+
+[[check]]
+file = "list_index_stale_stack.mojo"
+asan = true
+right = ["result 0 before 7 after 3"]

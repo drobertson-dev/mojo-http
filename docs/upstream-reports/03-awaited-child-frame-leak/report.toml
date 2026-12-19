@@ -1,0 +1,9 @@
+fault = "Each await of a child that is not inlined leaks its frame"
+kind = "async"
+patches = ["0004"]
+design = true
+note = "Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has; a program that drives the coroutine itself measured 64 bytes an await on the nightly of 14 December."
+
+[[check]]
+file = "frame_leak.mojo"
+right = ["bytes per await (no_inline): 0"]

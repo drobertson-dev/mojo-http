@@ -28,9 +28,24 @@ mojo = "==1.3.0"
 
 [feature.stock.tasks]
 probes-stock = { cmd = "MOJO=$CONDA_PREFIX/bin/mojo PROBES_LANE=stock sh probes/run.sh", description = "The reproductions with Modular's own Mojo 1.3.0: what it gets wrong (`pixi run -e stock probes-stock`)" }
+upstream-reports-release = { cmd = "MOJO=$CONDA_PREFIX/bin/mojo python3 docs/upstream-reports/check.py --record release", description = "The upstream reports' reproductions with Modular's own release: what it gets wrong, written to docs/upstream-reports" }
+
+[feature.nightly]
+# Modular's latest nightly, also not built with: for seeing which of the
+# faults written up in docs/upstream-reports/ it still has
+# (`pixi run -e nightly upstream-reports`). The lock holds one nightly;
+# `pixi update -e nightly mojo` moves it to the latest.
+channels = [{ channel = "https://conda.modular.com/max-nightly", priority = 1 }]
+
+[feature.nightly.dependencies]
+mojo = "*"
+
+[feature.nightly.tasks]
+upstream-reports-nightly = { cmd = "MOJO=$CONDA_PREFIX/bin/mojo python3 docs/upstream-reports/check.py --record nightly", description = "The upstream reports' reproductions with Modular's nightly: what it still gets wrong, written to docs/upstream-reports (`pixi update -e nightly mojo` first, for the latest)" }
 
 [tasks]
-check-repo = { cmd = "python3 scripts/check-repo.py", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names" }
+check-repo = { cmd = "python3 scripts/check-repo.py && python3 docs/upstream-reports/check.py --check", description = "Repository hygiene: tracked outputs, local paths, documentation links and task names; the upstream reports' index is current and places every patch" }
+upstream-reports = { cmd = "python3 docs/upstream-reports/check.py", description = "The upstream reports' reproductions (docs/upstream-reports/) with this project's compiler: every one must give the right answer" }
 test = { cmd = "sh tests/run.sh", description = "Build and run all tests (optional substring filter)" }
 lint = { cmd = "sh scripts/lint.sh", description = "What the compiler accepts and the program then gets wrong (tools/lint.mojo: an address taken where its value is last mentioned), over the repository or the paths given; then the lint's own cases" }
 probes = { cmd = "sh probes/run.sh", description = "The reproductions of what Modular's Mojo gets wrong, with this project's compiler: every one must give the right answer (`pixi run -e stock probes-stock` shows the faults themselves)" }
@@ -100,3 +115,4 @@ package = { cmd = "sh scripts/package.sh", description = "The library as precomp
 default = { solve-group = "default" }
 package = { features = ["package"], solve-group = "default" }
 stock = { features = ["stock"] }
+nightly = { features = ["nightly"] }

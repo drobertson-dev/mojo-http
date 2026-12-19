@@ -2976,7 +2976,7 @@ tested on Apple silicon macOS, and on Linux ARM64 and x86-64.
   order) and `HTTPException`. Floats are written as Python's `repr`
   writes them, also where Mojo 1.2's own formatting writes another
   double's digits or a tie's odd digit
-  ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double.md)).
+  ([upstream report 06](docs/upstream-reports/06-float-written-reads-back-as-another-double/README.md)).
   A string is checked for escapes eight bytes at a time and copied whole; one of
   fewer than eight, as two loads that overlap, with no loop. An integer of up to
   four digits is written where it's asked for, with one division at most.

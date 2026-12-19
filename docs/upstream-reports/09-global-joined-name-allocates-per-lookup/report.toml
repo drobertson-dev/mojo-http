@@ -1,0 +1,8 @@
+fault = "A `_Global` named by joining a parameter allocates on every lookup"
+kind = "library"
+patches = ["0029"]
+note = "About 115 MiB in the program, on Linux."
+
+[[check]]
+file = "global_joined_name.mojo"
+right = ["re:joined key:\\s+peak RSS grew \\d{1,4}\\b"]

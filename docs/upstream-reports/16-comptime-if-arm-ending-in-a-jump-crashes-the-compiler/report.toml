@@ -1,0 +1,18 @@
+fault = "A `comptime if` arm that ends in `continue`, inside a run-time `if` in a `comptime for`, crashes the compiler"
+kind = "compiler"
+patches = ["0068"]
+note = "The second program fails in some builds only: it is built twelve times, each from an empty cache."
+
+[[check]]
+file = "comptime_if_jump_crash.mojo"
+levels = ["-O0", "-O3"]
+right = ["100113 100112"]
+no_build = "crash"
+
+[[check]]
+file = "comptime_if_jump_build_error.mojo"
+levels = ["-O0"]
+right = ["112"]
+builds = 12
+no_build = "text"
+fault = ["error:"]

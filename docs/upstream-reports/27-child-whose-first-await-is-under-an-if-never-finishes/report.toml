@@ -1,0 +1,9 @@
+fault = "A child coroutine whose first suspension is under an `if` never finishes"
+kind = "async"
+patches = ["0050"]
+design = true
+
+[[check]]
+file = "first_await_under_an_if.mojo"
+right = ["1026 971089"]
+fault = ["-1 -1"]

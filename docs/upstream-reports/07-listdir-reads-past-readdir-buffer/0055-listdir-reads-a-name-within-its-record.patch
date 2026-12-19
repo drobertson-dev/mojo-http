@@ -1,0 +1,104 @@
+diff --git a/Mojo/stdlib/std/os/os.mojo b/Mojo/stdlib/std/os/os.mojo
+index 95421693bfc50b427171cc9af8a82dcf1c9f30e9..c02cd0c1e996dc8dead05e480ea9e820fa5aa326 100644
+--- a/Mojo/stdlib/std/os/os.mojo
++++ b/Mojo/stdlib/std/os/os.mojo
+@@ -59,6 +59,8 @@ comptime SEEK_END: UInt8 = 2
+ 
+ struct _DirentLinux(Copyable):
+     comptime max_name_size = 256
++    comptime name_offset = 19
++    """Where `name` begins in a record: the size of the fields before it."""
+     var d_ino: Int64
+     """File serial number."""
+     var d_off: Int64
+@@ -131,14 +133,19 @@ struct _DirHandle:
+         while case .some(ep) = external_call[
+             "readdir", Optional[Pointer[_DirentLinux, MutUntrackedOrigin]]
+         ](self._handle):
+-            ref name = ep.unsafe_take_pointee().name
+-            var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
++            # What readdir gives is a record of `d_reclen` bytes in its own
++            # buffer, not a whole `_DirentLinux`: the name is read where it
++            # is, and no further than its record goes.
++            ref entry = ep[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
++            var room = min(
++                Int(entry.d_reclen) - _DirentLinux.name_offset,
++                _DirentLinux.max_name_size,
++            )
+             var name_str = StringSpan(
+                 unsafe_from_utf8=Span(
+                     unsafe_ptr=name_ptr,
+-                    length=Int(
+-                        _unsafe_strlen(name_ptr, _DirentLinux.max_name_size)
+-                    ),
++                    length=Int(_unsafe_strlen(name_ptr, room)),
+                 )
+             )
+             if name_str == "." or name_str == "..":
+@@ -158,13 +165,15 @@ struct _DirHandle:
+         while case .some(ep) = external_call[
+             "readdir", Optional[Pointer[_DirentMacOS, MutUntrackedOrigin]]
+         ](self._handle):
+-            ref name = ep.unsafe_take_pointee().name
+-            var name_ptr = name.unsafe_ptr().unsafe_bitcast[Byte]()
++            # As on Linux, a record is shorter than a whole `_DirentMacOS`.
++            # Its name is `d_namlen` bytes long.
++            ref entry = ep[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
+             var name_str = StringSpan(
+                 unsafe_from_utf8=Span(
+                     unsafe_ptr=name_ptr,
+-                    length=Int(
+-                        _unsafe_strlen(name_ptr, _DirentMacOS.max_name_size)
++                    length=min(
++                        Int(entry.d_namlen), _DirentMacOS.max_name_size - 1
+                     ),
+                 )
+             )
+diff --git a/Mojo/stdlib/test/os/test_listdir.mojo b/Mojo/stdlib/test/os/test_listdir.mojo
+index ad063905336a3335b40a0545875faf139beb2c32..3c1ba3c2cd6205eb6cbed89aa8afc91ffc598536 100644
+--- a/Mojo/stdlib/test/os/test_listdir.mojo
++++ b/Mojo/stdlib/test/os/test_listdir.mojo
+@@ -11,10 +11,11 @@
+ # limitations under the License.
+ # ===----------------------------------------------------------------------=== #
+ 
+-from std.os import listdir
++from std.os import listdir, remove, rmdir
+ from std.pathlib import Path
++from std.tempfile import mkdtemp
+ 
+-from std.testing import TestSuite, assert_true
++from std.testing import TestSuite, assert_equal, assert_true
+ 
+ 
+ def test_listdir() raises:
+@@ -22,5 +23,27 @@ def test_listdir() raises:
+     assert_true(len(ls) > 0)
+ 
+ 
++def test_listdir_many_entries() raises:
++    """Every name of a directory large enough to fill readdir's buffer
++    several times. A record at the end of that buffer is shorter than a whole
++    `dirent`, and is read within itself (a sanitizer build reports a read
++    past it)."""
++    comptime COUNT = 1200
++    var dir = mkdtemp()
++    for i in range(COUNT):
++        with open(String(dir, "/entry-", i), "w") as f:
++            f.write("")
++    var names = listdir(dir)
++    assert_equal(len(names), COUNT)
++    var seen = List[Bool](length=COUNT, fill=False)
++    for name in names:
++        assert_true(name.startswith("entry-"))
++        seen[Int(name[byte=6:])] = True
++    for i in range(COUNT):
++        assert_true(seen[i])
++        remove(String(dir, "/entry-", i))
++    rmdir(dir)
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

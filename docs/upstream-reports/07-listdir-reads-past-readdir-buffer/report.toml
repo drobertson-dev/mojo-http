@@ -1,0 +1,10 @@
+fault = "`os.listdir` copies a whole `struct dirent` out of each record, past the end of readdir's buffer"
+kind = "library"
+patches = ["0055"]
+reading = "`os.listdir` still copies a whole `struct dirent` out of each record on main (read 15 December). The sanitizer does not see the read: readdir's buffer is the C library's."
+reading_verdict = "present"
+
+[[check]]
+file = "listdir_overread.mojo"
+asan = true
+right = ["300 entries"]

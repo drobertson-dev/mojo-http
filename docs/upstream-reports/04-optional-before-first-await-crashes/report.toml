@@ -1,0 +1,9 @@
+fault = "An `Optional` before the first `__await` crashes the compiler"
+kind = "async"
+patches = []
+group = "fixed"
+note = "Its program uses `_asyncrt._run`, which the nightly no longer has; the nightly of 14 December built the same coroutine driven by hand."
+
+[[check]]
+file = "optional_before_await.mojo"
+right = ["result 3 (expect 3)"]

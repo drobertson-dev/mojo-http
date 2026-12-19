@@ -1,0 +1,163 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+index 10ecebabf63bc62679f9c7a3400499f25da45294..19e44236fbea051dc486845c8df5677ad0525a6a 100644
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -670,12 +670,14 @@ void LowerAsyncBuildContext::populateHotResumeFrom(FuncOp original,
+   // (1) Collect ops to remove.
+   FrameInterface &frame = *coTypes.getFrameData()->frame;
+   SmallVector<Operation *> opsToRemove;
++  SmallVector<Operation *> firstStateJumps;
+   walkVirtualBlocks(frame.firstStateVirtualBlocks(), [&](Operation *op) {
+     if (isa<HLCF::ControlFlowTerminator>(op)) {
+       builder.setInsertionPoint(op);
+       for (auto [index, type] : llvm::enumerate(op->getOperandTypes()))
+         op->setOperand(
+             index, ParamConstantOp::create(builder, UninitMemAttr::get(type)));
++      firstStateJumps.push_back(op);
+     } else if (!isa<SuspendOp, SuspendEndOp>(op)) {
+       opsToRemove.push_back(op);
+     }
+@@ -704,6 +706,42 @@ void LowerAsyncBuildContext::populateHotResumeFrom(FuncOp original,
+     }
+   }
+ 
++  // (2b) Keep the way to what stays. A jump of the first state can be the
++  // only edge into code the coroutine is resumed in: the raise that enters an
++  // `except` region which suspends, the break that leaves a loop for a
++  // suspension after it. Such a jump usually stands inside control flow of
++  // the first state that holds no suspension (the `if` on a call's error
++  // flag). Step (3) would erase that control flow whole, the jump with it,
++  // and nothing would lead to the region any more: the lowering to a
++  // control-flow graph erases a block nothing reaches, its suspension points
++  // included, and a resume at one of them then finds no case. So where the
++  // node a jump goes to stays, the nodes between the two stay as well,
++  // emptied like those on a suspension's own path. A node kept this way may
++  // be the target of another jump, hence the repetition.
++  for (bool grew = true; grew;) {
++    grew = false;
++    for (Operation *jump : firstStateJumps) {
++      Operation *target =
++          HLCF::getParentNode(cast<HLCF::ControlFlowTerminator>(jump));
++      if (!parents.contains(target))
++        continue;
++      for (Operation *node = jump->getParentOp();
++           node != target && node != resumeFunction.getOperation();
++           node = node->getParentOp()) {
++        if (!parents.insert(node).second)
++          continue;
++        grew = true;
++        if (frame.isAfterSuspend(node))
++          continue;
++        builder.setInsertionPoint(node);
++        for (auto [index, operand] : llvm::enumerate(node->getOperands()))
++          node->setOperand(index,
++                           ParamConstantOp::create(
++                               builder, UninitMemAttr::get(operand.getType())));
++      }
++    }
++  }
++
+   // (3) Remove the first state.
+   for (Operation *op : llvm::reverse(opsToRemove)) {
+     if (isa<HLCF::ControlFlowNode>(op) && parents.contains(op))
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index 93e54d6ced76de8c533b4a2dcd61979b52e815c9..4f076982d092fa50b92e2cc44d59d2ab97bcb4e3 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1931,6 +1931,96 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
+ 
+ // -----
+ 
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  kgen.func @make(%value: index) -> index { hlcf.return %value : index }
++  kgen.func @check(%value: index) -> !kgen.scalar<bool> {
++    %zero = index.constant 0
++    %bit = index.cmp eq(%value, %zero)
++    %bool = pop.cast_from_builtin %bit : i1 to !kgen.scalar<bool>
++    hlcf.return %bool : !kgen.scalar<bool>
++  }
++
++  // The raise that enters the except region is in the first state, inside
++  // an `if` that holds no suspension, and the except region suspends. The
++  // hot resume function keeps that `if` and its raise, emptied: they are
++  // the only way to the region, and without them its suspension point is
++  // erased as code nothing reaches when the function becomes a graph.
++  // CHECK-LABEL: kgen.func @raise_before_suspend_resume(
++  // CHECK: lit.try "try0"
++  // CHECK: hlcf.if
++  // CHECK: lit.try.raise "try0" handler 0
++  // CHECK: } <state = 1>
++  // CHECK: } except (
++  // CHECK: } <state = 2>
++  kgen.func @raise_before_suspend(%count: index) async -> index {
++    %one = kgen.param.constant: index = <1>
++    %kept = kgen.call @make(%count) : (index) -> index
++    %r = lit.try "try0" -> index {
++      %bad = kgen.call @check(%kept) : (index) -> !kgen.scalar<bool>
++      hlcf.if %bad {
++        lit.try.raise "try0" handler 0 %kept : index
++      } else {
++        hlcf.yield
++      }
++      co.suspend (%hdl) { co.suspend.end }
++      %n = index.add %kept, %one
++      lit.try.yield %n : index
++    } except (%e: index) {
++      co.suspend (%hdl) { co.suspend.end }
++      %t = index.add %e, %kept
++      lit.try.yield %t : index
++    } else (%v: index) {
++      lit.try.yield %v : index
++    }
++    %s = index.add %r, %kept
++    hlcf.return %s : index
++  }
++
++  // The same for the break that leaves a loop before its first suspension:
++  // it is the only way to the suspension after the loop. (The loop's body
++  // ends by returning: with a `continue` after the suspension the body
++  // would be reached in a later state as well, and none of it pruned.)
++  // CHECK-LABEL: kgen.func @break_before_suspend_resume(
++  // CHECK: hlcf.loop
++  // CHECK: hlcf.if
++  // CHECK: hlcf.break
++  // CHECK: } <state = 1>
++  // CHECK: hlcf.return
++  // CHECK: } <state = 2>
++  kgen.func @break_before_suspend(%count: index) async -> index {
++    %kept = kgen.call @make(%count) : (index) -> index
++    hlcf.loop {
++      %done = kgen.call @check(%kept) : (index) -> !kgen.scalar<bool>
++      hlcf.if %done {
++        hlcf.break
++      } else {
++        hlcf.yield
++      }
++      co.suspend (%hdl) {
++        %first = kgen.call @make(%kept) : (index) -> index
++        co.suspend.end
++      }
++      hlcf.return %kept : index
++    }
++    co.suspend (%hdl) {
++      %second = kgen.call @make(%kept) : (index) -> index
++      co.suspend.end
++    }
++    hlcf.return %kept : index
++  }
++  kgen.func @outer(%count: index) async -> index {
++    %first = co.hot_invoke[(index) async -> index: @raise_before_suspend](%count)
++    %second = co.hot_invoke[(index) async -> index: @break_before_suspend](%first)
++    hlcf.return %second : index
++  }
++  kgen.func @entry(%count: index) {
++    %root = co.invoke[(index) async -> index: @outer](%count)
++    hlcf.return
++  }
++}
++
++// -----
++
+ // COM: An ordinary await's transfer is a tail transfer.
+ 
+ !handler = !kgen.generator<(index, !kgen.pointer<index> byref_result) async -> ()>

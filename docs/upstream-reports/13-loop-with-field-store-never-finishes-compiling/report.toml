@@ -1,0 +1,16 @@
+fault = "A loop with a field store never finishes compiling"
+kind = "compiler"
+patches = ["0063", "0067"]
+note = "Fixed on main on 12 December, after 1.3.0 was cut."
+
+[[check]]
+file = "loop_field_store_hang.mojo"
+right = ["re:^f 1$"]
+no_build = "timeout"
+build_timeout = 200
+
+[[check]]
+file = "loop_move_then_nested_for.mojo"
+right = ["f 9"]
+no_build = "text"
+fault = ["cannot be consumed"]

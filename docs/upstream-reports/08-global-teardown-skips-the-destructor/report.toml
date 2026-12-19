@@ -1,0 +1,9 @@
+fault = "`_Global`'s teardown frees its value without destroying it (the same fault as issue #7109)"
+kind = "library"
+patches = ["0028"]
+issue = 7109
+issue_state = "open"
+
+[[check]]
+file = "global_teardown.mojo"
+right = ["re:^destroyed$"]

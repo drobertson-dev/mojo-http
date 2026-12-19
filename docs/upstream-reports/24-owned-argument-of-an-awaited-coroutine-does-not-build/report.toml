@@ -1,0 +1,10 @@
+fault = "An owned `String` or `List` argument of an awaited coroutine does not build"
+kind = "async"
+patches = ["0014"]
+design = true
+
+[[check]]
+file = "owned_argument_await.mojo"
+right = ["17 133"]
+no_build = "text"
+fault = ["use of uninitialized value"]

@@ -1,0 +1,9 @@
+fault = "A child coroutine with a `try` or a `match` around its awaits crashes the compiler"
+kind = "async"
+patches = ["0050", "0060"]
+design = true
+
+[[check]]
+file = "child_try_or_match.mojo"
+right = ["12101 12101 12125"]
+no_build = "crash"

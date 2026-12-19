@@ -1,0 +1,10 @@
+fault = "A `continue` of a `comptime for`, in the `else` clause of a run-time loop of its body, does nothing at `-O0` and is refused above"
+kind = "compiler"
+patches = ["0061"]
+
+[[check]]
+file = "comptime_for_continue_in_else.mojo"
+levels = ["-O0", "-O3"]
+right = ["22 22 22 33"]
+no_build = "text"
+fault = ["specifies 1 branch inputs", "33 33 33 33"]

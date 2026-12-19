@@ -1,0 +1,8 @@
+fault = "An indexed `_Global` is taken out of its table before its finalizer is called"
+kind = "library"
+patches = ["0030"]
+note = "On Modular's builds the program stops short for another reason as well: while issue #7109 stands, the finalizer runs no destructor."
+
+[[check]]
+file = "global_indexed_finalizer.mojo"
+right = ["finalized, and found itself"]

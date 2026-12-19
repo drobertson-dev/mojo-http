@@ -1,0 +1,133 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+index 478bc53ae58738d1594f1443a6c2ab262987cd7a..bd30561eb67355257fa73eaa24564c03bd703065 100644
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -661,11 +661,15 @@ void LowerAsyncBuildContext::populateHotResumeFrom(FuncOp original,
+     op->erase();
+   }
+ 
+-  // (4) Insert state updates.
++  // (4) Insert state updates. Every suspension the resume function holds
++  // saves its own state, the first ones included: the hot ramp saved a first
++  // suspension's state when it stopped there, but the resume function comes
++  // to the same suspension again when it stands in a loop, and to a
++  // suspension that only an empty loop makes "first" after it has been
++  // resumed from another. Left with the state of the suspension before, the
++  // coroutine would be resumed there a second time.
+   Value continuation = resumeFunction.getBodyRegion().getArgument(0);
+   resumeFunction.walk([&](SuspendOp suspendOp) {
+-    if (frame.firstSuspends().contains(suspendOp))
+-      return;
+     builder.setInsertionPoint(suspendOp);
+     Value newState = ParamConstantOp::create(
+         builder, builder.getI32IntegerAttr(getSuspensionState(suspendOp)));
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index e034a63878a68df9c2ac7a9905f411221f1ec9f7..e55ddbf3996ce7fe891a3f510ae19d5094373e97 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1610,6 +1610,9 @@ kgen.func @trigger_trigger_creation(%arg1: index) {
+ 
+ module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+ // CHECK-LABEL: kgen.func @hot_stack_alloc_resume
++// CHECK-NEXT:  [[STATE:%.*]] = kgen.param.constant: i32 = <1>
++// CHECK-NEXT:  [[STATE_SLOT:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[STATE]], [[STATE_SLOT]] : !kgen.pointer<i32>
+ // CHECK-NEXT:  co.suspend {
+ // CHECK-NEXT:  co.suspend.end
+ // CHECK-NEXT:  }
+@@ -1664,6 +1667,9 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
+ // The first suspension point was handled by the hot ramp, so it does not store
+ // a state again. Its number came with the op instead of being counted here.
+ // CHECK-LABEL: kgen.func @two_suspends_resume
++// CHECK-NEXT:  [[STATE:%.*]] = kgen.param.constant: i32 = <1>
++// CHECK-NEXT:  [[STATE_SLOT:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[STATE]], [[STATE_SLOT]] : !kgen.pointer<i32>
+ // CHECK-NEXT:  co.suspend {
+ // CHECK-NEXT:  co.suspend.end
+ // CHECK-NEXT:  } <state = 1>
+@@ -1698,11 +1704,66 @@ kgen.func @trigger_trigger_two_suspends(%arg0: index, %arg1: index) {
+ 
+ // -----
+ 
++// COM: A hot only coroutine suspends in a loop and once more after it. The
++// COM: loop may make no pass, so both are first-state suspensions and the hot
++// COM: ramp stores state 1 or state 2. The resume function reaches each of
++// COM: them again after a resumption, when the frame holds the other one's
++// COM: number, so each stores its own state there too: without the second
++// COM: store, the coroutine resumed after the loop went back into it.
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++// CHECK-LABEL: kgen.func @loop_then_site_resume
++// CHECK:       hlcf.loop "_loop_0"
++// CHECK:       [[LOOP_STATE:%.*]] = kgen.param.constant: i32 = <1>
++// CHECK-NEXT:  [[LOOP_SLOT:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[LOOP_STATE]], [[LOOP_SLOT]] : !kgen.pointer<i32>
++// CHECK-NEXT:  co.suspend {
++// CHECK:       } <state = 1>
++// CHECK:       hlcf.continue
++// CHECK:       [[AFTER_STATE:%.*]] = kgen.param.constant: i32 = <2>
++// CHECK-NEXT:  [[AFTER_SLOT:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[AFTER_STATE]], [[AFTER_SLOT]] : !kgen.pointer<i32>
++// CHECK-NEXT:  co.suspend {
++// CHECK:       } <state = 2>
++kgen.func @loop_then_site(%arg0: i1, %arg1: index) async -> index {
++  hlcf.loop "_loop_0" (%turns = %arg1 : index) {
++    %done = pop.cast_from_builtin %arg0 : i1 to !kgen.scalar<bool>
++    hlcf.if %done {
++      hlcf.break "_loop_0"
++    } else {
++      hlcf.yield
++    }
++    co.suspend (%h1) {
++      co.suspend.end
++    }
++    %next = index.add %turns, %arg1
++    hlcf.continue %next : index
++  }
++  co.suspend (%h2) {
++    co.suspend.end
++  }
++  hlcf.return %arg1 : index
++}
++
++kgen.func @trigger_loop_then_site(%arg0: i1, %arg1: index) async {
++  %coro = co.hot_invoke[(i1, index) async -> index: @loop_then_site](%arg0, %arg1)
++  hlcf.return
++}
++
++kgen.func @trigger_trigger_loop_then_site(%arg0: i1, %arg1: index) {
++  %coro = co.invoke[(i1, index) async -> (): @trigger_loop_then_site](%arg0, %arg1)
++  hlcf.return
++}
++}
++
++// -----
++
+ // COM: Hot only coroutine with more than one first-state suspension point (one
+ // COM: per branch). The hot ramp stores states 1 and 2 for them. The kept
+-// COM: first-state suspends in the resume function keep those numbers without
+-// COM: storing a state again, so the later suspends store 3 and 4. The
+-// COM: `firstSuspends()` check in `populateHotResumeFrom` decides which.
++// COM: first-state suspends in the resume function keep those numbers and
++// COM: store them too: the resume function can reach one of them again (in a
++// COM: loop, or after another suspension), when the frame holds another
++// COM: state's number. The later suspends store 3 and 4.
+ 
+ module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+ // CHECK-LABEL: kgen.func @branchy_hot_ramp
+@@ -1713,9 +1774,15 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
+ 
+ // CHECK-LABEL: kgen.func @branchy_resume
+ // CHECK:       hlcf.if
++// CHECK-NEXT:  [[STATE:%.*]] = kgen.param.constant: i32 = <1>
++// CHECK-NEXT:  [[STATE_SLOT:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[STATE]], [[STATE_SLOT]] : !kgen.pointer<i32>
+ // CHECK-NEXT:  co.suspend {
+ // CHECK:       } <state = 1>
+ // CHECK:       } else {
++// CHECK-NEXT:  [[STATE2:%.*]] = kgen.param.constant: i32 = <2>
++// CHECK-NEXT:  [[SLOT2:%.*]] = kgen.struct.gep %arg0[0]
++// CHECK-NEXT:  pop.store [[STATE2]], [[SLOT2]] : !kgen.pointer<i32>
+ // CHECK-NEXT:  co.suspend {
+ // CHECK:       } <state = 2>
+ // CHECK-NOT:   kgen.param.constant: i32

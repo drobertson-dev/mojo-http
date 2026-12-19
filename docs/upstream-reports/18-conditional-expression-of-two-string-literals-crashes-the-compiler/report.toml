@@ -1,0 +1,8 @@
+fault = "A conditional expression of two string literals, for a `StringSpan`, crashes the compiler"
+kind = "compiler"
+patches = ["0032"]
+
+[[check]]
+file = "conditional_string_literals.mojo"
+right = ["re:^1 4 0$"]
+no_build = "crash"

@@ -1,0 +1,906 @@
+{
+ "nightly": {
+  "date": "19 December 2026",
+  "reports": {
+   "01": {
+    "checks": [
+     {
+      "file": "loop_values.mojo",
+      "level": "",
+      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "verdict": "unclear"
+     }
+    ],
+    "verdict": "unclear"
+   },
+   "02": {
+    "checks": [
+     {
+      "file": "destroyed_twice.mojo",
+      "level": "",
+      "seen": "copies 4 drops 8 (expect drops == copies + 1)",
+      "verdict": "fault"
+     },
+     {
+      "file": "lifetime_hang.mojo",
+      "level": "",
+      "seen": "the build never finishes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "03": {
+    "checks": [
+     {
+      "file": "frame_leak.mojo",
+      "level": "",
+      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "verdict": "unclear"
+     }
+    ],
+    "verdict": "unclear"
+   },
+   "04": {
+    "checks": [
+     {
+      "file": "optional_before_await.mojo",
+      "level": "",
+      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "verdict": "unclear"
+     }
+    ],
+    "verdict": "unclear"
+   },
+   "05": {
+    "checks": [
+     {
+      "file": "list_index_stale_stack.mojo",
+      "level": "",
+      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "verdict": "unclear"
+     }
+    ],
+    "verdict": "unclear"
+   },
+   "06": {
+    "checks": [
+     {
+      "file": "float_repr.mojo",
+      "level": "",
+      "seen": "239905980008.20312 -> 239905980008.20312 round-trips: True",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "07": {
+    "checks": [
+     {
+      "file": "listdir_overread.mojo",
+      "level": "",
+      "seen": "300 entries",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "08": {
+    "checks": [
+     {
+      "file": "global_teardown.mojo",
+      "level": "",
+      "seen": "main returns (expect 'destroyed' after this)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "09": {
+    "checks": [
+     {
+      "file": "global_joined_name.mojo",
+      "level": "",
+      "seen": "(units: bytes on macOS, KiB on Linux) 28000000",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "10": {
+    "checks": [
+     {
+      "file": "asan_while_len_pop.mojo",
+      "level": "",
+      "seen": "4950",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "11": {
+    "checks": [
+     {
+      "file": "loop_exit_effect.mojo",
+      "level": "",
+      "seen": "sends: 5 tries: 4",
+      "verdict": "right"
+     },
+     {
+      "file": "loop_nested_exit_test.mojo",
+      "level": "",
+      "seen": "10",
+      "verdict": "right"
+     },
+     {
+      "file": "loop_step_zero.mojo",
+      "level": "",
+      "seen": "passes: 0",
+      "verdict": "right"
+     },
+     {
+      "file": "iterator_stops_on_equal.mojo",
+      "level": "",
+      "seen": "D by one to 5 (control)             : 5 expect 5 -> OK",
+      "verdict": "right"
+     },
+     {
+      "file": "for_else_over_range.mojo",
+      "level": "",
+      "seen": "C the search found (control)       : 0 expect 0 -> OK",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "12": {
+    "checks": [
+     {
+      "file": "loop_makes_no_pass.mojo",
+      "level": "",
+      "seen": "B while, no pass            : 1 expect 0 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "loop_makes_no_pass.mojo",
+      "level": "-O3",
+      "seen": "B while, no pass            : 1 expect 0 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "exit_under_known_condition.mojo",
+      "level": "",
+      "seen": "E break or continue, other arm : 33 expect 33 -> OK",
+      "verdict": "right"
+     },
+     {
+      "file": "set_before_known_return.mojo",
+      "level": "",
+      "seen": "0",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "present in part"
+   },
+   "13": {
+    "checks": [
+     {
+      "file": "loop_field_store_hang.mojo",
+      "level": "",
+      "seen": "f 1",
+      "verdict": "right"
+     },
+     {
+      "file": "loop_move_then_nested_for.mojo",
+      "level": "",
+      "seen": "f 9",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "14": {
+    "checks": [
+     {
+      "file": "splitroot_non_ascii.mojo",
+      "level": "",
+      "seen": "the program dies (exit -4): At: Mojo/stdlib/std/collections/string/string_span.mojo:447:41: Assert Error: String span ends on, 1 which is ",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "15": {
+    "checks": [
+     {
+      "file": "comptime_for_nested_else.mojo",
+      "level": "",
+      "seen": "finally at a return: 102 1212",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "16": {
+    "checks": [
+     {
+      "file": "comptime_if_jump_crash.mojo",
+      "level": "-O0",
+      "seen": "100113 100112",
+      "verdict": "right"
+     },
+     {
+      "file": "comptime_if_jump_crash.mojo",
+      "level": "-O3",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     },
+     {
+      "file": "comptime_if_jump_build_error.mojo",
+      "level": "-O0",
+      "seen": "no build: 'kgen.param.apply' op cannot reference generator with input parameters from within a concrete 'kgen.func'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "17": {
+    "checks": [
+     {
+      "file": "finally_always_jumps.mojo",
+      "level": "",
+      "seen": "no build: use of uninitialized value 'tr'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "18": {
+    "checks": [
+     {
+      "file": "conditional_string_literals.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "19": {
+    "checks": [
+     {
+      "file": "loop_that_cannot_end.mojo",
+      "level": "-O3",
+      "seen": "went on past a loop that cannot end: 7",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "20": {
+    "checks": [
+     {
+      "file": "try_after_loop_that_returns.mojo",
+      "level": "-O0",
+      "seen": "2 2",
+      "verdict": "right"
+     },
+     {
+      "file": "try_after_loop_that_returns.mojo",
+      "level": "-O3",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "21": {
+    "checks": [
+     {
+      "file": "comptime_for_continue_in_else.mojo",
+      "level": "-O0",
+      "seen": "33 33 33 33",
+      "verdict": "fault"
+     },
+     {
+      "file": "comptime_for_continue_in_else.mojo",
+      "level": "-O3",
+      "seen": "no build: 'hlcf.break' op specifies 1 branch inputs but target expected 0 along control-flow edge from here",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "22": {
+    "checks": [
+     {
+      "file": "global_indexed_finalizer.mojo",
+      "level": "",
+      "seen": "initialized",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "23": {
+    "checks": [
+     {
+      "file": "atof_short_text.mojo",
+      "level": "",
+      "seen": "AddressSanitizer: heap-buffer-overflow on address 0x6e370d5e02f1 at pc 0x55ec7326390d bp",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "24": {
+    "checks": [
+     {
+      "file": "owned_argument_await.mojo",
+      "level": "",
+      "seen": "no build: use of uninitialized value '(expression temporary)'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "25": {
+    "checks": [
+     {
+      "file": "awaited_and_called.mojo",
+      "level": "",
+      "seen": "no build: failed to produce an archive for the module: failed to translate a module slice to LLVM IR",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "26": {
+    "checks": [
+     {
+      "file": "child_try_or_match.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "27": {
+    "checks": [
+     {
+      "file": "first_await_under_an_if.mojo",
+      "level": "",
+      "seen": "-1 -1",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "28": {
+    "checks": [
+     {
+      "file": "suspension_body_branches.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "29": {
+    "checks": [
+     {
+      "file": "memcmp_word_order.mojo",
+      "level": "",
+      "seen": "1 -1",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "30": {
+    "checks": [
+     {
+      "file": "loop_else_takes_the_outer_variable.mojo",
+      "level": "-O0",
+      "seen": "seen 1 expect 3 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "loop_else_takes_the_outer_variable.mojo",
+      "level": "-O3",
+      "seen": "seen 1 expect 3 -> BROKEN",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "31": {
+    "checks": [
+     {
+      "file": "suspension_in_a_loop_then_another.mojo",
+      "level": "-O0",
+      "seen": "BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "suspension_in_a_loop_then_another.mojo",
+      "level": "-O3",
+      "seen": "BROKEN",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "32": {
+    "checks": [],
+    "verdict": "not run"
+   },
+   "issue-7241": {
+    "checks": [
+     {
+      "file": "var_arg_tail_call.mojo",
+      "level": "",
+      "seen": "binders end 46 (expect 46) -> OK",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   }
+  },
+  "version": "1.4.0.dev2026121809"
+ },
+ "release": {
+  "date": "19 December 2026",
+  "reports": {
+   "01": {
+    "checks": [
+     {
+      "file": "loop_values.mojo",
+      "level": "",
+      "seen": "for i in range(1, 4)  : 36 (expect 36)",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "02": {
+    "checks": [
+     {
+      "file": "destroyed_twice.mojo",
+      "level": "",
+      "seen": "copies 4 drops 5 (expect drops == copies + 1)",
+      "verdict": "right"
+     },
+     {
+      "file": "lifetime_hang.mojo",
+      "level": "",
+      "seen": "copies 4 drops 5 (correct: drops == copies + 1)",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "03": {
+    "checks": [
+     {
+      "file": "frame_leak.mojo",
+      "level": "",
+      "seen": "bytes per await (no_inline): 68",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "04": {
+    "checks": [
+     {
+      "file": "optional_before_await.mojo",
+      "level": "",
+      "seen": "result 3 (expect 3)",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "05": {
+    "checks": [
+     {
+      "file": "list_index_stale_stack.mojo",
+      "level": "",
+      "seen": "result 0 before 7 after 3 (expect 0 7 3)",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "06": {
+    "checks": [
+     {
+      "file": "float_repr.mojo",
+      "level": "",
+      "seen": "239905980008.20312 -> 239905980008.20312 round-trips: True",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "07": {
+    "checks": [
+     {
+      "file": "listdir_overread.mojo",
+      "level": "",
+      "seen": "300 entries",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "08": {
+    "checks": [
+     {
+      "file": "global_teardown.mojo",
+      "level": "",
+      "seen": "main returns (expect 'destroyed' after this)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "09": {
+    "checks": [
+     {
+      "file": "global_joined_name.mojo",
+      "level": "",
+      "seen": "(units: bytes on macOS, KiB on Linux) 28000000",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "10": {
+    "checks": [
+     {
+      "file": "asan_while_len_pop.mojo",
+      "level": "",
+      "seen": "4950",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "11": {
+    "checks": [
+     {
+      "file": "loop_exit_effect.mojo",
+      "level": "",
+      "seen": "sends: 5 tries: 4",
+      "verdict": "right"
+     },
+     {
+      "file": "loop_nested_exit_test.mojo",
+      "level": "",
+      "seen": "10",
+      "verdict": "right"
+     },
+     {
+      "file": "loop_step_zero.mojo",
+      "level": "",
+      "seen": "passes: 0",
+      "verdict": "right"
+     },
+     {
+      "file": "iterator_stops_on_equal.mojo",
+      "level": "",
+      "seen": "D by one to 5 (control)             : 5 expect 5 -> OK",
+      "verdict": "right"
+     },
+     {
+      "file": "for_else_over_range.mojo",
+      "level": "",
+      "seen": "C the search found (control)       : 0 expect 0 -> OK",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "fixed"
+   },
+   "12": {
+    "checks": [
+     {
+      "file": "loop_makes_no_pass.mojo",
+      "level": "",
+      "seen": "B while, no pass            : 1 expect 0 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "loop_makes_no_pass.mojo",
+      "level": "-O3",
+      "seen": "B while, no pass            : 1 expect 0 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "exit_under_known_condition.mojo",
+      "level": "",
+      "seen": "E break or continue, other arm : 33 expect 33 -> OK",
+      "verdict": "right"
+     },
+     {
+      "file": "set_before_known_return.mojo",
+      "level": "",
+      "seen": "0",
+      "verdict": "right"
+     }
+    ],
+    "verdict": "present in part"
+   },
+   "13": {
+    "checks": [
+     {
+      "file": "loop_field_store_hang.mojo",
+      "level": "",
+      "seen": "the build never finishes",
+      "verdict": "fault"
+     },
+     {
+      "file": "loop_move_then_nested_for.mojo",
+      "level": "",
+      "seen": "no build: value 's.a' cannot be consumed, because 's' is used later",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "14": {
+    "checks": [
+     {
+      "file": "splitroot_non_ascii.mojo",
+      "level": "",
+      "seen": "the program dies (exit -4): At: Mojo/stdlib/std/collections/string/string_span.mojo:447:41: Assert Error: String span ends on, 1 which is ",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "15": {
+    "checks": [
+     {
+      "file": "comptime_for_nested_else.mojo",
+      "level": "",
+      "seen": "finally at a return: 102 1212",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "16": {
+    "checks": [
+     {
+      "file": "comptime_if_jump_crash.mojo",
+      "level": "-O0",
+      "seen": "100113 100112",
+      "verdict": "right"
+     },
+     {
+      "file": "comptime_if_jump_crash.mojo",
+      "level": "-O3",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     },
+     {
+      "file": "comptime_if_jump_build_error.mojo",
+      "level": "-O0",
+      "seen": "no build: 'kgen.param.apply' op cannot reference generator with input parameters from within a concrete 'kgen.func'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "17": {
+    "checks": [
+     {
+      "file": "finally_always_jumps.mojo",
+      "level": "",
+      "seen": "no build: use of uninitialized value 'tr'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "18": {
+    "checks": [
+     {
+      "file": "conditional_string_literals.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "19": {
+    "checks": [
+     {
+      "file": "loop_that_cannot_end.mojo",
+      "level": "-O3",
+      "seen": "went on past a loop that cannot end: 7",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "20": {
+    "checks": [
+     {
+      "file": "try_after_loop_that_returns.mojo",
+      "level": "-O0",
+      "seen": "2 2",
+      "verdict": "right"
+     },
+     {
+      "file": "try_after_loop_that_returns.mojo",
+      "level": "-O3",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "21": {
+    "checks": [
+     {
+      "file": "comptime_for_continue_in_else.mojo",
+      "level": "-O0",
+      "seen": "33 33 33 33",
+      "verdict": "fault"
+     },
+     {
+      "file": "comptime_for_continue_in_else.mojo",
+      "level": "-O3",
+      "seen": "no build: 'hlcf.break' op specifies 1 branch inputs but target expected 0 along control-flow edge from here",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "22": {
+    "checks": [
+     {
+      "file": "global_indexed_finalizer.mojo",
+      "level": "",
+      "seen": "initialized",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "23": {
+    "checks": [
+     {
+      "file": "atof_short_text.mojo",
+      "level": "",
+      "seen": "AddressSanitizer: heap-buffer-overflow on address 0x7972d9fe02f1 at pc 0x5b629535a994 bp",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "24": {
+    "checks": [
+     {
+      "file": "owned_argument_await.mojo",
+      "level": "",
+      "seen": "no build: use of uninitialized value '(expression temporary)'",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "25": {
+    "checks": [
+     {
+      "file": "awaited_and_called.mojo",
+      "level": "",
+      "seen": "no build: failed to produce an archive for the module: failed to translate a module slice to LLVM IR",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "26": {
+    "checks": [
+     {
+      "file": "child_try_or_match.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "27": {
+    "checks": [
+     {
+      "file": "first_await_under_an_if.mojo",
+      "level": "",
+      "seen": "-1 -1",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "28": {
+    "checks": [
+     {
+      "file": "suspension_body_branches.mojo",
+      "level": "",
+      "seen": "the compiler crashes",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "29": {
+    "checks": [
+     {
+      "file": "memcmp_word_order.mojo",
+      "level": "",
+      "seen": "1 -1",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "30": {
+    "checks": [
+     {
+      "file": "loop_else_takes_the_outer_variable.mojo",
+      "level": "-O0",
+      "seen": "seen 1 expect 3 -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "loop_else_takes_the_outer_variable.mojo",
+      "level": "-O3",
+      "seen": "seen 1 expect 3 -> BROKEN",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "31": {
+    "checks": [
+     {
+      "file": "suspension_in_a_loop_then_another.mojo",
+      "level": "-O0",
+      "seen": "BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "suspension_in_a_loop_then_another.mojo",
+      "level": "-O3",
+      "seen": "BROKEN",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "32": {
+    "checks": [],
+    "verdict": "not run"
+   },
+   "issue-7241": {
+    "checks": [
+     {
+      "file": "var_arg_tail_call.mojo",
+      "level": "",
+      "seen": "binders end 0 (expect 46) -> BROKEN",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   }
+  },
+  "version": "1.3.0"
+ }
+}

@@ -1,0 +1,198 @@
+diff --git a/Mojo/lib/Transforms/LoopUnrolling.cpp b/Mojo/lib/Transforms/LoopUnrolling.cpp
+index 400b7b90e7d8941cfea178b70c6f043dddb59be6..f8dbf3734f6c5ccd4de37e1b4dfdfe6dccfde9c1 100644
+--- a/Mojo/lib/Transforms/LoopUnrolling.cpp
++++ b/Mojo/lib/Transforms/LoopUnrolling.cpp
+@@ -261,6 +261,16 @@ LogicalResult LoopUnrolling::unrollForLoopN(ForOp loop, int64_t unrollFactorN) {
+       break;
+     }
+     int64_t newUnrollNUpperBound = newTailLowerBound;
++    // That bound is the first value the unrolled loop must not reach: the
++    // tail starts there, or the loop is over. So the unrolled loop stops
++    // before it, also when the original loop ran up to and including its own
++    // bound.
++    HLCF::ForLoopBoundCmpPredicate unrolledPredicate =
++        loop.getCmpPredicateType();
++    if (unrolledPredicate == HLCF::ForLoopBoundCmpPredicate::SLE)
++      unrolledPredicate = HLCF::ForLoopBoundCmpPredicate::SLT;
++    else if (unrolledPredicate == HLCF::ForLoopBoundCmpPredicate::SGE)
++      unrolledPredicate = HLCF::ForLoopBoundCmpPredicate::SGT;
+ 
+     rewriter.setInsertionPoint(loop);
+     // Create the new ForOp with reordered operands.
+@@ -278,7 +288,7 @@ LogicalResult LoopUnrolling::unrollForLoopN(ForOp loop, int64_t unrollFactorN) {
+         rewriter, loop->getLoc(),
+         SmallVector<Type>{llvm::drop_begin(loop.getIterArgs().getTypes())},
+         loop.getLowerBound(), newUnrollNUpperBoundOp, newStepOp,
+-        loop.getIterArgs(), UnrollLevel::none(), loop.getCmpPredicateType(),
++        loop.getIterArgs(), UnrollLevel::none(), unrolledPredicate,
+         loop.getIndVarComputeType());
+ 
+     // Create the block for the new ForOp.
+diff --git a/Mojo/test/kgen/transforms/loop-unrolling.mlir b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+index 7854dca60577d1a7478f36d4e897ae702405d143..e89c98568eb76edc423f1cbf892a0005c0fe8594 100644
+--- a/Mojo/test/kgen/transforms/loop-unrolling.mlir
++++ b/Mojo/test/kgen/transforms/loop-unrolling.mlir
+@@ -335,7 +335,9 @@ kgen.func @unroll_factor_not_divisible() -> index {
+    // CHECK-NEXT: [[IDX0:%.*]] = index.constant 0
+    // CHECK-NEXT: [[IDX1:%.*]] = index.constant 1
+    // CHECK-NEXT: [[IDX3:%.*]] = index.constant 3
+-   // CHECK-NEXT: [[V0:%.*]] = hlcf.for [[[IDX0]] to [[IDX3]] step [[IDX3]] sle add]  (%arg0 = [[IDX0]] : index, %arg1 = [[IDX0]] : index) -> index {
++   // The unrolled loop stops before 3, where the tail starts: its test is
++   // strict. With `sle` it would also pass at 3, and call @foo eight times.
++   // CHECK-NEXT: [[V0:%.*]] = hlcf.for [[[IDX0]] to [[IDX3]] step [[IDX3]] slt add]  (%arg0 = [[IDX0]] : index, %arg1 = [[IDX0]] : index) -> index {
+    // CHECK-NEXT:   [[V1:%.*]] = index.add %arg0, [[IDX1]]
+    // CHECK-NEXT:   kgen.call @foo(%1) : (index) -> ()
+    // CHECK-NEXT:   [[V2:%.*]] = index.add %arg0, [[IDX2]]
+@@ -357,6 +359,152 @@ kgen.func @unroll_factor_not_divisible() -> index {
+    hlcf.return %0 : index
+  }
+ 
++// The loop goes on while its variable is above the bound, and the variable
++// starts below it: the first test fails, so there is no pass, whichever way
++// the step goes.
++// CHECK-LABEL: @first_test_fails_against_the_step
++kgen.func @first_test_fails_against_the_step() {
++  // CHECK-NOT: hlcf.for
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  hlcf.for [%idx0 to %idx1 step %idx1 sgt add] (%arg0 = %idx0 : index) {
++    %0 = index.add %arg0, %idx1
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// The first test passes and the variable goes away from the bound: the loop
++// never fails its test, so its trip count is not known and it is left alone.
++// CHECK-LABEL: @step_away_from_the_bound
++kgen.func @step_away_from_the_bound() {
++  // CHECK: hlcf.for
++  // CHECK: kgen.call @foo
++  // CHECK: hlcf.for.yield
++
++  %idx5 = index.constant 5
++  %idx1 = index.constant 1
++  hlcf.for [%idx5 to %idx1 step %idx1 sgt add] (%arg0 = %idx5 : index) {
++    %0 = index.add %arg0, %idx1
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } <unrollLevel = #hlcf<unroll_level full>>
++  hlcf.return
++}
++
++// A step of zero: no pass when the first test fails, and no known trip count
++// when it passes (the count once divided by the step).
++// CHECK-LABEL: @zero_step_first_test_fails
++kgen.func @zero_step_first_test_fails() {
++  // CHECK-NOT: hlcf.for
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx3 = index.constant 3
++  %idx5 = index.constant 5
++  hlcf.for [%idx5 to %idx3 step %idx0 slt add] (%arg0 = %idx5 : index) {
++    %0 = index.add %arg0, %idx0
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  }
++  hlcf.return
++}
++
++// CHECK-LABEL: @zero_step_first_test_passes
++kgen.func @zero_step_first_test_passes() {
++  // CHECK: hlcf.for
++  // CHECK: kgen.call @foo
++  // CHECK: hlcf.for.yield
++
++  %idx0 = index.constant 0
++  %idx3 = index.constant 3
++  hlcf.for [%idx0 to %idx3 step %idx0 slt add] (%arg0 = %idx0 : index) {
++    %0 = index.add %arg0, %idx0
++    kgen.call @foo(%arg0) : (index) -> ()
++    hlcf.for.yield [induction_var (%0 : index)] [retvals ()] [iterargs ()]
++  } <unrollLevel = #hlcf<unroll_level full>>
++  hlcf.return
++}
++
++
++// A loop that runs up to and including its bound, unrolled by a factor. The
++// unrolled loop stops before the first value it must not reach, so its test
++// is strict: 0 and 2 here, four calls.
++// CHECK-LABEL: @inclusive_bound_by_factor
++kgen.func @inclusive_bound_by_factor() -> index {
++  // CHECK: [[R:%.*]] = hlcf.for [%idx0 to %idx4 step %idx2 slt add]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return [[R]]
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx3 = index.constant 3
++  %r = hlcf.for [%idx0 to %idx3 step %idx1 sle add] (%arg0 = %idx0 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } <unrollLevel = #hlcf<unroll_level 2>>
++  hlcf.return %r : index
++}
++
++// The same with one pass left over: 0 and 2 in the unrolled loop, then the
++// pass at 4 by itself. Five calls.
++// CHECK-LABEL: @inclusive_bound_by_factor_with_tail
++kgen.func @inclusive_bound_by_factor_with_tail() -> index {
++  // CHECK: hlcf.for [%idx0 to %idx4{{.*}} step %idx2 slt add]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx4 = index.constant 4
++  %r = hlcf.for [%idx0 to %idx4 step %idx1 sle add] (%arg0 = %idx0 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.add %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } <unrollLevel = #hlcf<unroll_level 2>>
++  hlcf.return %r : index
++}
++
++// Counting down to and including its bound: 3 and 1 in the unrolled loop.
++// CHECK-LABEL: @inclusive_bound_down_by_factor
++kgen.func @inclusive_bound_down_by_factor() -> index {
++  // CHECK: [[R:%.*]] = hlcf.for [%idx3 to %idx-1 step %idx2 sgt sub]
++  // CHECK: kgen.call @foo
++  // CHECK: kgen.call @foo
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.for.yield
++  // CHECK-NOT: kgen.call @foo
++  // CHECK: hlcf.return [[R]]
++
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx3 = index.constant 3
++  %r = hlcf.for [%idx3 to %idx0 step %idx1 sge sub] (%arg0 = %idx3 : index, %arg1 = %idx0 : index) -> index {
++    kgen.call @foo(%arg0) : (index) -> ()
++    %0 = index.sub %arg0, %idx1
++    %1 = index.add %arg1, %idx1
++    hlcf.for.yield [induction_var (%0 : index)] [retvals (%1 : index)] [iterargs ()]
++  } <unrollLevel = #hlcf<unroll_level 2>>
++  hlcf.return %r : index
++}
++
+ // CHECK-LABEL: @eliminate_zero_iter_loop_with_invalid_range
+ kgen.func @eliminate_zero_iter_loop_with_invalid_range() {
+   %idx0 = index.constant 0

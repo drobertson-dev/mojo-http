@@ -1,0 +1,9 @@
+fault = "A `try` after a loop that every pass leaves by returning crashes the compiler at `-O1` and above"
+kind = "compiler"
+patches = ["0053"]
+
+[[check]]
+file = "try_after_loop_that_returns.mojo"
+levels = ["-O0", "-O3"]
+right = ["re:^2 2$"]
+no_build = "crash"
