@@ -179,7 +179,7 @@ def patch_starlette():
     Its decoder is replaced to note that, and to decode as this layer does."""
     import starlette.formparsers as fp
 
-    def decode(src, codec):
+    def decode(src, codec="utf-8"):  # (Starlette before 1.11 passed the part's charset)
         try:
             return bytes(src).decode(codec)
         except (UnicodeDecodeError, LookupError):

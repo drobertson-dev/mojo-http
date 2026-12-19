@@ -394,6 +394,7 @@ def test_repeats_at_every_distance_round_trip() raises:
         var cut = ByteBuf(64)
         assert_equal(inf.inflate(packed.read_ptr(), packed.readable(), cut, 1000, used), INFLATE_TOO_LARGE, String("level ", level))
         assert_true(cut.readable() <= 1000)
+        assert_true(packed.readable() > 0)  # (and keeps `packed` alive through the inflate above)
 
 
 def test_compression_ratio() raises:
