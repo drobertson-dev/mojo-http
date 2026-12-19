@@ -137,7 +137,7 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run lanes-affected [--since REF] [PATH...]` | Which lanes a change reaches, and why, without running them |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
 | `pixi run probes` | The reproductions of what Modular's Mojo gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
-| `pixi run upstream-reports` | The reproductions of the reports written for Modular ([docs/upstream-reports/](upstream-reports/README.md)), with the project's compiler: each must give the right answer. `pixi run -e stock upstream-reports-release` and `pixi run -e nightly upstream-reports-nightly` run them with Modular's release and its nightly, and rewrite the reports' index from what those show |
+| `pixi run upstream-reports` | The reproductions of the reports written for Modular (`docs/upstream-reports/`), with the project's compiler: each must give the right answer. `pixi run -e stock upstream-reports-release` and `pixi run -e nightly upstream-reports-nightly` run them with Modular's release and its nightly, and rewrite the reports' index from what those show |
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS; gRPC with grpcio (pinned, in a virtualenv); trailers through curl |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic (pinned) |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker, seeded from `tests/pg/data` |
