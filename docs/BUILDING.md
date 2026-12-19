@@ -136,7 +136,7 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run lanes [--since REF] [--all] [NAME...]` | The check lanes a change reaches (`scripts/lanes.py`: below), one at a time, logs in `build/lanes/`; `--all` every lane, or the ones named |
 | `pixi run lanes-affected [--since REF] [PATH...]` | Which lanes a change reaches, and why, without running them |
 | `pixi run check-repo` | Repository hygiene: tracked outputs, local paths, documentation links and task names |
-| `pixi run probes` | The reproductions of what Modular's Mojo 1.2.0 gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
+| `pixi run probes` | The reproductions of what Modular's Mojo gets wrong (`probes/`), with the project's compiler: each must give the right answer. `pixi run -e stock probes-stock` runs them with Modular's release, to show the faults |
 | `pixi run h2-check` | HTTP/2: h2spec and raw-frame checks, cleartext and TLS; gRPC with grpcio (pinned, in a virtualenv); trailers through curl |
 | `pixi run quic-check` | QUIC and HTTP/3 against aioquic (pinned) |
 | `pixi run pg-check` | The PostgreSQL client against postgres:18 in Docker, seeded from `tests/pg/data` |
@@ -167,7 +167,7 @@ mojo build -I build/package/opt/mojo-http-toolchain/lib/mojo -Xlinker -L$CONDA_P
 | `pixi run package` | The packages as `.mojoc` files in `build/package`, laid out as the conda package is, and a consumer built against them alone |
 | `pixi run package-conda` | The two conda packages for this platform in `build/conda`, each built by rattler-build and tested: `mojo-http-toolchain` (the pinned archive, as `mojo-patched`) and `mojo-http` (the library precompiled by it); no upload |
 | `pixi run package-wheel` | The `mojo-http-asgi` wheel for this platform in `build/wheel`, with the server and its libraries, then run from a fresh venv on CPython 3.14 and 3.14t; no upload |
-| `pixi run toolchain-setup` | The toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.2.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
+| `pixi run toolchain-setup` | The toolchain from its recipe ([toolchain/](../toolchain/README.md)): fetch Mojo 1.3.0's source, apply the patches, build, validate, select. Stages: `--prepare-only`, `--build-only`, `--validate-only` |
 | `pixi run toolchain-pack` | The selected toolchain as an archive that installs by unpacking (`build/toolchain/dist/`), tried from an empty environment; `--pin` records it in `toolchain/dist.lock.json` |
 | `pixi run toolchain-install` | The pinned archive (or the one named), fetched from its release if it is not on disk, checked against `toolchain/dist.lock.json`, unpacked under `build/toolchain/installed/` and tried: the compiler everything here is built with |
 | `pixi run toolchain-check` | The installed toolchain's files against the pin; prints its compiler's path |
@@ -224,13 +224,13 @@ output goes to the ignored `build/` directory, and lane logs to
 
 ## The toolchain
 
-Everything here is built with one compiler: Mojo 1.2 with this project's
+Everything here is built with one compiler: Mojo 1.3 with this project's
 patches ([toolchain/README.md](../toolchain/README.md): what the patches
 repair, how the toolchain is built and validated, how it is packed). A
 checkout pins one build of it by the SHA-256 of its archive
 (`toolchain/dist.lock.json`), and `pixi run toolchain-install` fetches that
 archive from this repository's release, checks it, and unpacks it under
-`build/toolchain/installed/` (a minute, 43 MiB). In the pixi environment
+`build/toolchain/installed/` (a minute, 69 MiB). In the pixi environment
 `mojo` is `toolchain/bin/mojo`, which runs that compiler and no other.
 
 - `MOJO_HTTP_TOOLCHAIN=DIR` makes `mojo` an unpacked archive somewhere
@@ -242,11 +242,12 @@ archive from this repository's release, checks it, and unpacks it under
   only needed to change the compiler: Bazel, a C++ toolchain and most of
   an hour.
 
-Modular's own Mojo 1.2.0 does not build this code: it rejects, or
+Modular's own Mojo 1.3.0 does not build this code: it rejects, or
 miscompiles, what the patches make work (awaiting a function that raises,
 calling an async function through a value, and the shapes in
-[the record of its faults](ASYNC-ENVELOPE.md)). It was the default
-compiler up to 0.0.3, the last release built with it.
+[the record of its faults](ASYNC-ENVELOPE.md)). Modular's release (1.2.0
+then) was the default compiler up to 0.0.3, the last release built with
+it.
 `pixi run -e stock probes-stock` installs it in an environment of its own
 and runs the reproductions with it.
 

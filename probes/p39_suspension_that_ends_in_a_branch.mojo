@@ -2,7 +2,6 @@
 # awaited where two paths meet that have suspended a different number of
 # times (this project's toolchain before its patch 0066: the compiler
 # crashes; found 2026-11-30 in a review of patches 0060 and 0061).
-# STOCK: no build
 # LEVELS: -O0 -O1 -O3
 #
 # The pass that numbers a coroutine's states drops a path that reaches a

@@ -1,5 +1,4 @@
 # Probe 21: more shapes of probe 20's fault than the first reproducer.
-# STOCK: no finish
 #
 # Each function reads a 2-byte length with a `mut self` method of a
 # register-passable reader, narrows it with a field store, then walks the

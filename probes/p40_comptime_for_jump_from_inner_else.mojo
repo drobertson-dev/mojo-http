@@ -3,6 +3,7 @@
 # nightly of 2026-11-30: the jump does nothing; found 2026-11-30 in a review
 # of this project's patch 0061, which repairs the same jump out of a
 # run-time loop's `else`).
+# STOCK: no build
 # LEVELS: -O0 -O3
 #
 # A loop's `else` clause is outside the loop: a jump there belongs to the

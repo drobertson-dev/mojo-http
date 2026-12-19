@@ -2,8 +2,28 @@
 
 ## Unreleased
 
-### Cheaper HTTP/3 and JSON, and forms read as Starlette reads them
+### Built on Mojo 1.3.0; cheaper HTTP/3 and JSON; forms read as Starlette reads them
 
+- **The toolchain is Mojo 1.3.0 with this project's patches** (it was
+  1.2.0). Of the 78 patches on 1.2.0, 28 are gone, because 1.3.0 does what
+  they did; 50 are carried; and one is new, for a fault in a pass 1.3.0
+  rewrote ([the toolchain's page](toolchain/README.md) says how each was
+  judged, and its notes list them). The library, its tests and the examples follow 1.3.0's standard
+  library; what the library offers is unchanged.
+- **Three faults found in 1.3.0 on the way**, each with a patch and a
+  report for Modular (reports 30 to 32 in `docs/upstream-reports/`): a
+  variable set in a loop's `else` clause from the loop around it read back
+  wrong after the loops; a child coroutine that suspends in a loop and once
+  more after it went back into the loop; a counted loop unrolled by a
+  factor repeated passes. The first two are in 1.2.0 as well, where earlier
+  patches covered them.
+- **An application built with the toolchain** needs the same changes as
+  any move to Mojo 1.3.0 (`String.find` returns an `Optional`, `guard` and
+  `union` are keywords, and the names 1.3.0 deprecates). One is of
+  behaviour: `Pointer(unsafe_from_address=0)` ends the program in 1.3.0.
+- **A program the toolchain builds loads four libraries, not three**:
+  `libLLVMSupport.so` is beside the other three in the toolchain's `lib/`,
+  and the wheel carries it.
 - **A request's Huffman-coded header values are decoded once per worker,
   not on every request.** We offer QPACK no dynamic table, so a client sends
   every field of every request as a literal: the same authority and

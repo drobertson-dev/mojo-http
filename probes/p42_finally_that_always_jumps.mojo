@@ -1,6 +1,7 @@
 # Probe 42: a `finally` clause that always ends in a jump, in a `try` that
 # stands inside another `try` (Modular's Mojo 1.2.0 and its nightly of
 # 2026-11-30 refuse the program: "use of uninitialized value").
+# STOCK: no build
 # LEVELS: -O0 -O3
 #
 # A `finally` clause is copied to every jump that leaves its `try`. One that

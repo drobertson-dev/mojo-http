@@ -1,6 +1,5 @@
 # Probe 32: an awaited child's loop before its first await (this project's
 # toolchain before its patch 0047; found 2026-11-29 with generated programs).
-# STOCK: no build
 # LEVELS: -O0 -O1 -O3
 #
 # A child that is awaited by name, is not inlined and always suspends before

@@ -1,6 +1,6 @@
 # [BUG] A loop that stores a field after a nested `for`, with the field stored again after the loop, never finishes compiling
 
-**Status, 14 December 2026:** Fixed on main on 12 December: the nightly 1.4.0.dev2026121417 builds both programs and they are right. 1.3.0rc1, cut before that, still shows both.
+**Status, 14 December 2026:** Fixed on main on 12 December: the nightly 1.4.0.dev2026121417 builds both programs and they are right. 1.3.0, cut before that, still shows both.
 
 Suggested labels: `mojo`, `compiler`.
 

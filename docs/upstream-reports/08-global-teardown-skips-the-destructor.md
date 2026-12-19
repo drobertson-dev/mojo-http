@@ -1,6 +1,6 @@
 # [BUG] `_Global`'s teardown frees its value without destroying it
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417. Upstream issue #7109 is the same fault.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417. Upstream issue #7109 is the same fault.
 
 Suggested labels: `mojo`, `stdlib`.
 

@@ -1,6 +1,6 @@
 # [BUG] Values modified in a `while` loop that awaits come back wrong after the loop
 
-**Status, 14 December 2026:** Fixed in 1.3.0rc1. (The nightly 1.4.0.dev2026121417 no longer has `_asyncrt._run`, which this reproduction uses.)
+**Status, 14 December 2026:** Fixed in 1.3.0. (The nightly 1.4.0.dev2026121417 no longer has `_asyncrt._run`, which this reproduction uses.)
 
 Suggested labels: `mojo`, `async`, `symptom: miscompile`.
 

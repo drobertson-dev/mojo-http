@@ -1,6 +1,6 @@
 # [BUG] A conditional expression of two string literals, for a `StringSpan`, crashes the compiler
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417.
 
 Suggested labels: `mojo`, `compiler`.
 
@@ -52,4 +52,4 @@ pixi run mojo build docs/upstream-reports/repros/conditional_string_literals.moj
 
 ### System information
 
-Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.

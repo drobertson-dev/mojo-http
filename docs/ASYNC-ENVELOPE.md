@@ -4,7 +4,8 @@ Until 22 November 2026 this page was "the async envelope": the subset of
 Mojo that mojo-http stayed inside, because Modular's 1.2.0 compiler lowers
 some coroutine shapes (and a few synchronous ones) wrongly, and the rules
 that followed from it. mojo-http is now built with its own toolchain, Mojo
-1.2 with this project's patches ([toolchain/](../toolchain/README.md)),
+with this project's patches ([toolchain/](../toolchain/README.md): on
+1.2.0 then, on 1.3.0 since 18 December 2026),
 whose compiler repairs the faults listed here (the status paragraphs at
 the end say what was checked for each). So **rules 1 to 7 and 9 to 19
 below no longer bind this project's code, nor an application built with
@@ -15,6 +16,12 @@ lifetime suite that did not at the time.) They are kept for two reasons:
 they are the record behind the patches and the reports upstream
 ([upstream-reports/](upstream-reports/README.md)), and they still hold for
 any code built with Modular's own 1.2.0.
+
+Modular's 1.3.0 repairs a good part of what is listed here and keeps the
+rest: [the probes' page](../probes/README.md#rechecked-on-mojo-130-2026-12-18)
+says which, probe by probe, and
+[the reports](upstream-reports/README.md) which reported faults it still
+has. The rules below were written on 1.2.0 and are left as they were.
 
 The probes in [`probes/`](../probes/README.md) keep each claim executable:
 `pixi run probes` runs them with the project's compiler, where every one

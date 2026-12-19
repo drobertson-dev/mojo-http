@@ -1,6 +1,6 @@
 # [BUG] An indexed `_Global` is taken out of its table before its finalizer is called
 
-**Status, 14 December 2026:** Still present on main as of 2026-12-14, by reading its source. No program can show it on 1.2.0, 1.3.0rc1 or the nightly 1.4.0.dev2026121417 while issue #7109 stands.
+**Status, 14 December 2026:** Still present on main as of 2026-12-14, by reading its source. No program can show it on 1.2.0, 1.3.0 or the nightly 1.4.0.dev2026121417 while issue #7109 stands.
 
 Suggested labels: `mojo`, `runtime`.
 
@@ -30,7 +30,7 @@ destructor ends the interpreter, and code run from there that asks for the
 interpreter gets a new one, created from a finalizer callback at process
 exit.
 
-**No Mojo program shows this on 1.2.0, 1.3.0rc1 or the nightly yet**, because of
+**No Mojo program shows this on 1.2.0, 1.3.0 or the nightly yet**, because of
 issue #7109 (report 08): `_Global._deinit_wrapper` frees the storage
 without running the value's destructor, so no code of the value runs in the
 finalizer. The reproduction prints `initialized` and nothing more on both.
@@ -55,4 +55,4 @@ pixi run mojo run docs/upstream-reports/repros/global_indexed_finalizer.mojo
 
 ### System information
 
-Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.

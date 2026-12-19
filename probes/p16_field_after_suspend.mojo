@@ -1,5 +1,4 @@
 # Probe 16: field addresses (GEPs) used after a suspension inside a loop.
-# STOCK: no build
 #
 # On Mojo 1.1.0 our HTTP test clients failed to build with "Instruction does
 # not dominate all uses!" when a String local's fields (ptr/len, a

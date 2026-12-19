@@ -9,11 +9,14 @@ Written against **Mojo 1.1.0 (8189361e)** and rechecked on **1.2.0
 (2016d0cd)**, macOS 27 arm64 (Apple M4) and, since 2026-10-25, Linux arm64
 (Ubuntu 24.04), where every probe and crasher behaves the same; the
 "Findings" tables describe 1.1.0 and "Rechecked on Mojo 1.2.0" lists what
-changed. Two ways to run them:
+changed. Since 18 December 2026 the project's compiler is built on **1.3.0
+(421b1046)** and the stock lane runs that release, on Linux x86-64:
+"Rechecked on Mojo 1.3.0" lists what it fixes and what it keeps. Two ways
+to run them:
 
 ```sh
 pixi run probes                    # this project's compiler: every answer must be right
-pixi run -e stock probes-stock     # Modular's 1.2.0: the faults, as the tables say
+pixi run -e stock probes-stock     # Modular's 1.3.0: the faults it still has
 ```
 
 On this project's compiler every probe gives the right answer and every
@@ -175,6 +178,41 @@ replaced (new code behind an off-by-default option). Independently reported:
 upstream issue that day: p14/r01, p04, p08, p16, p17, and the two found on
 1.2.0, p18 and c06/c07 (reports 04 and 05 in `docs/upstream-reports/`;
 #7249 may be c07).
+
+## Rechecked on Mojo 1.3.0 (2026-12-18)
+
+Modular's 1.3.0 (421b1046), Linux x86-64, every probe and crasher that
+imports only the standard library (`pixi run -e stock probes-stock`; the
+six crashers that import this library are not shown there, since the
+release does not build it). Of the probes' 56 builds (some are built at
+several levels), 39 run, and give the right answer but for the lines
+below. 1.3.0 worked out anew which
+values a coroutine keeps across a suspension, and most of what the tables
+above say of awaits in loops is repaired there.
+
+| Probe or crasher | 1.2.0 | 1.3.0 |
+|---|---|---|
+| p03, p14, p16, p17, p18 (values, fields and stack slots across a suspension in a loop) | wrong values, a second destruction, or no build | correct |
+| p04 non-inlined suspending child | about 64 B leaked per await | the same (report 03) |
+| p08 nested non-inlined children | runaway loop | correct |
+| p20, p21 (field stores after a `mut self` call), p23 to p27, p29, p30 (what a loop's exit keeps) | wrong, no build or no finish, each as its file says | correct |
+| p19 a `var` argument's second call | wrong | still wrong |
+| p28 a loop that makes no pass | wrong in cases B and C | still wrong in B and C (report 12) |
+| p32, p33 (a loop, or an unreached await, before the first await of a child) | no build | correct |
+| p34, p35, p36, p38 (awaits through a value; a jump before the first await; a suspension with a branch in it; many awaits each under an `if`) | no build | no build |
+| p37 a field stored in a loop and after it | the build never finishes | the build never finishes (report 13) |
+| p39 a suspension that ends in a branch | no build | builds; wrong on two paths |
+| p40 a jump of an outer `comptime for` from an inner one's `else` | the jump does nothing | no build ("use of uninitialized value") |
+| p42 a `finally` that always jumps, in another `try` | refused | still refused (report 17) |
+| c01, c04, c05, c06, c07, c12, c16, c20, c23, c25 | no build | build and are right |
+| c02, c08, c10, c17, c19, c21 | no build | no build |
+| c18 a child that suspends in both arms of an `if` in a loop | no build | builds, and the child never finishes (report 31) |
+| c22, c24 (a `try` after a loop that returns; a `comptime if` arm ending in a jump) | compiler crash at `-O1` and above | the same |
+
+What 1.3.0 still gets wrong is what the toolchain's 49 repairs are for
+([toolchain/NOTES.md](../toolchain/NOTES.md#on-mojo-130) lists them and the
+28 patches that 1.3.0 made unnecessary). Three faults were found in 1.3.0's
+new code on the way (reports 30 to 32 in `docs/upstream-reports/`).
 
 ## Candidate compiler lane
 

@@ -1,6 +1,6 @@
 # [BUG] A `while True:` loop that counts loses what it runs before its exit test on the last pass
 
-**Status, 14 December 2026:** Fixed in 1.3.0rc1 and the nightly 1.4.0.dev2026121417, the step of zero too.
+**Status, 14 December 2026:** Fixed in 1.3.0 and the nightly 1.4.0.dev2026121417, the step of zero too.
 
 Suggested labels: `mojo`, `compiler`.
 

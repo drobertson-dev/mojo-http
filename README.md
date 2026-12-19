@@ -221,7 +221,7 @@ independent check of the findings and their fixes.
   [changelog](CHANGELOG.md) describes each fix. The few costs that remain
   by design are documented where they apply, as the cost of some
   unanchored patterns is in the [API guide](docs/API.md).
-- What it found in Mojo 1.2.0's compiler and standard library is repaired
+- What it found in Mojo's compiler and standard library is repaired
   in this project's [toolchain](toolchain/README.md), which builds
   everything here and every package released from here, and has been
   passed on to Modular.
@@ -292,7 +292,7 @@ site/       Nuxt documentation, changelog and benchmark explorer
 - [Outbound HTTP](docs/OUTBOUND.md)
 - [Deploying](docs/DEPLOYING.md): a container image, a systemd service, graceful stops
 - [Protocols, limits and omissions](docs/PROTOCOLS.md)
-- [What Modular's Mojo 1.2.0 gets wrong in async code](docs/ASYNC-ENVELOPE.md)
+- [What Modular's Mojo gets wrong in async code](docs/ASYNC-ENVELOPE.md)
 - [Portable application contract](docs/APP-CONTRACT.md)
 - [Compiler probes](probes/README.md)
 - [Security](SECURITY.md), [changes](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md)

@@ -1,4 +1,3 @@
-# STOCK: no build
 # Probe 29: a variable set just before a `return` the optimizer knows is
 # taken.
 #

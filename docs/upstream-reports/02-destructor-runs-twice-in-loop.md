@@ -1,6 +1,6 @@
 # [BUG] Value reassigned in a `while` loop whose condition reads one of its fields is destroyed twice (or the compiler hangs)
 
-**Status, 14 December 2026:** Fixed in 1.3.0rc1 (upstream issue #7759). The fix was reverted on main on 11 December, so the nightly 1.4.0.dev2026121417 still shows it.
+**Status, 14 December 2026:** Fixed in 1.3.0 (upstream issue #7759). The fix was reverted on main on 11 December, so the nightly 1.4.0.dev2026121417 still shows it.
 
 Suggested labels: `mojo`, `mojo-lang`, `symptom: miscompile`. Not async-related.
 

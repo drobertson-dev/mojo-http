@@ -1,6 +1,6 @@
 # [BUG] `os.path.splitroot` ends the process on a path that begins with a non-ASCII character
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417.
 
 Suggested labels: `mojo`, `stdlib`.
 

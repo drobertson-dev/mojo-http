@@ -2,8 +2,9 @@ import { releases, github } from '../generated/navigation.json'
 
 const highlights = {
   unreleased: {
-    title: 'Cheaper HTTP/3 and JSON, and forms read as Starlette reads them',
+    title: 'Built on Mojo 1.3.0; cheaper HTTP/3 and JSON; forms read as Starlette reads them',
     points: [
+      "The toolchain is Mojo 1.3.0 with this project's patches: 28 of the 78 it carried on 1.2.0 are no longer needed.",
       "HTTP/3 requests cost 40% less of the server's own CPU: header values decoded once, responses written in one piece, QUIC's in-order fast paths.",
       'JSON documents cost 28% less CPU a request: strings without escapes copied as they came, one parse loop, floats written in place.',
       'read_form reads a whole form in a plain handler, and urlencoded forms keep to Starlette\'s limits.',

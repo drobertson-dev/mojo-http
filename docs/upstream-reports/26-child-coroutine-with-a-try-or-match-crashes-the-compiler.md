@@ -1,6 +1,6 @@
 # [BUG] A child coroutine with a `try` or a `match` around its awaits crashes the compiler
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417.
 
 Suggested labels: `mojo`, `compiler`, `async`.
 
@@ -75,4 +75,4 @@ pixi run mojo build docs/upstream-reports/repros/child_try_or_match.mojo
 
 ### System information
 
-Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.

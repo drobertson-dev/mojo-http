@@ -1,6 +1,6 @@
 # [BUG] A coroutine with two suspensions that is awaited in one place and called in another does not build: "Terminator found in the middle of a basic block!"
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417.
 
 Suggested labels: `mojo`, `compiler`, `async`.
 
@@ -58,4 +58,4 @@ pixi run mojo build docs/upstream-reports/repros/awaited_and_called.mojo
 
 ### System information
 
-Mojo 1.2.0, 1.3.0rc1 and the nightly 1.4.0.dev2026121417, Linux x86-64.
+Mojo 1.2.0, 1.3.0 and the nightly 1.4.0.dev2026121417, Linux x86-64.

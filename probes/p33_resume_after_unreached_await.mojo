@@ -1,6 +1,5 @@
 # Probe 33: a resume after an await that nothing reaches (this project's
 # toolchain before its patch 0048; found 2026-11-29 with generated programs).
-# STOCK: no build
 # LEVELS: -O0 -O1 -O3
 #
 # A coroutine's frame keeps the number of the suspension point it is parked

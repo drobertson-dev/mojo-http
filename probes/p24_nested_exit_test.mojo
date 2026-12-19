@@ -1,5 +1,4 @@
 # Probe 24: a loop whose one exit test sits inside another branch.
-# STOCK: no build
 #
 # Synchronous code. `while True:` with a counter stepped by one, and its only
 # `break` under a `<` test of that counter which is itself under another

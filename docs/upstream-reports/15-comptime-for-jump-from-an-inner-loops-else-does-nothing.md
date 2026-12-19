@@ -1,6 +1,6 @@
 # [BUG] `break`/`continue` of an outer `comptime for`, in the `else` clause of an inner `comptime for`, does nothing
 
-**Status, 14 December 2026:** Still present in 1.3.0rc1 and the nightly 1.4.0.dev2026121417.
+**Status, 14 December 2026:** Still present in 1.3.0 and the nightly 1.4.0.dev2026121417.
 
 Suggested labels: `mojo`, `compiler`.
 
