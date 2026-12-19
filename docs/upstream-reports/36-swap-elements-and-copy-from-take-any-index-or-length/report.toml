@@ -1,0 +1,23 @@
+fault = "`swap_elements` and `copy_from` take an index or a length out of range in a default build"
+kind = "library"
+patches = ["0058"]
+
+[[check]]
+file = "swap_and_copy_from.mojo"
+args = ["swap", "8"]
+aborts_with = "index out of bounds"
+
+[[check]]
+file = "swap_and_copy_from.mojo"
+args = ["swap", "-1"]
+aborts_with = "index out of bounds"
+
+[[check]]
+file = "swap_and_copy_from.mojo"
+args = ["lswap", "8"]
+aborts_with = "must be within the range"
+
+[[check]]
+file = "swap_and_copy_from.mojo"
+args = ["copy_from", "8"]
+aborts_with = "must be of equal length"

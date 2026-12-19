@@ -1,0 +1,9 @@
+fault = "The default hasher has one fixed key: chosen `Dict` keys cost quadratic time"
+kind = "library"
+patches = ["0075"]
+design = true
+
+[[check]]
+file = "default_hasher_fixed_key.mojo"
+levels = ["-O3"]
+two_runs_differ = true

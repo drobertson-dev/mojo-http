@@ -1,0 +1,9 @@
+fault = "`TemporaryDirectory` cleanup walks the tree by name"
+kind = "library"
+patches = ["0070"]
+issue = 7778
+issue_state = "closed"
+design = true
+note = "The closed issue is the case of a link inside the tree, which is fixed."
+reading = "The walk still goes by name in `tempfile.mojo` on main (read 14 December); no program is given."
+reading_verdict = "present"

@@ -1,0 +1,12 @@
+fault = "`std.tempfile` names repeat in every process, and `gettempdir` probes through a link"
+kind = "library"
+patches = ["0057"]
+issue = 6849
+issue_state = "open"
+design = true
+note = "#6853, also open, is about the names too."
+
+[[check]]
+file = "tempfile_names.mojo"
+args = ["{tmp}"]
+two_runs_differ = true

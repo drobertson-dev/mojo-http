@@ -17,6 +17,12 @@
   more after it went back into the loop; a counted loop unrolled by a
   factor repeated passes. The first two are in 1.2.0 as well, where earlier
   patches covered them.
+- **What the security review found in Mojo is written up in the open.**
+  The ten items it found in the compiler and the standard library, which
+  the toolchain's patches repair, are reports 33 to 42 of
+  `docs/upstream-reports/`, each with its program and its patch. Modular
+  was told of them first. The reports are now one directory a fault,
+  sorted by what Modular's latest nightly does with each.
 - **An application built with the toolchain** needs the same changes as
   any move to Mojo 1.3.0 (`String.find` returns an `Optional`, `guard` and
   `union` are keywords, and the names 1.3.0 deprecates). One is of

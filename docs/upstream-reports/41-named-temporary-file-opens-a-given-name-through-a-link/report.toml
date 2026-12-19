@@ -1,0 +1,9 @@
+fault = "`NamedTemporaryFile(name=...)` opens the name through a link"
+kind = "library"
+patches = ["0070"]
+design = true
+
+[[check]]
+file = "named_temporary_file_link.mojo"
+aborts_with = "Failed to create temporary file"
+fault = ["written through name="]

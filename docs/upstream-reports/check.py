@@ -35,6 +35,12 @@ which says how a reproduction is judged:
                                  one of `fault`'s texts; "timeout" for a build
                                  that never ends
     right_is_timeout = true      the right program runs until it is stopped
+    args = ["swap", "8"]         the program's arguments ("{tmp}" is an empty
+                                 directory made for the run)
+    aborts_with = "text"         the right program refuses: it ends with an
+                                 error and that text
+    two_runs_differ = true       the right program prints another first line
+                                 in each process (a key, a name)
     builds = 6                   built that many times, each from an empty
                                  cache (a fault that shows in some builds)
 
@@ -114,14 +120,32 @@ def judge(check: dict, level: str, mojo: str, scratch: Path, directory: Path) ->
                 return "fault", ("the compiler crashes" if crashed else "no build: " + says(log))
             return "unclear", "no build: " + says(log)
     env = dict(os.environ, ASAN_OPTIONS="detect_stack_use_after_return=1:detect_leaks=0")
+    given = scratch / f"given-{name}"
+    given.mkdir(exist_ok=True)
+    command = [str(binary), *(arg.replace("{tmp}", str(given)) for arg in check.get("args", []))]
     try:
-        ran = subprocess.run([str(binary)], capture_output=True, text=True, errors="replace",
+        ran = subprocess.run(command, capture_output=True, text=True, errors="replace",
                              timeout=check.get("run_timeout", 120), env=env)
     except subprocess.TimeoutExpired:
         if check.get("right_is_timeout"):
             return "right", "runs until it is stopped"
         return "fault", "the program does not finish"
     out = ran.stdout + ran.stderr
+    if check.get("two_runs_differ"):
+        again = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                               timeout=check.get("run_timeout", 120), env=env)
+        first, second = (text.splitlines()[0].replace(str(given), "") if text.strip() else "" for text in (ran.stdout, again.stdout))
+        if not first or first == second:
+            return "fault", "the same in two processes: " + first[:90]
+        return "right", "differs between two processes"
+    if check.get("aborts_with"):
+        if ran.returncode != 0 and check["aborts_with"] in out:
+            return "right", "refused: " + check["aborts_with"]
+        if any(matches(f, out) for f in faults) or ran.returncode == 0:
+            return "fault", next((l.strip()[:110] for l in out.splitlines() if l.strip()), "(no output)")
+        how = f"signal {-ran.returncode}" if ran.returncode < 0 else f"exit {ran.returncode}"
+        said = next((l[l.index("Assert"):][:110] for l in out.splitlines() if "Assert" in l), "")
+        return "fault", f"the program dies another way ({how})" + (": " + said if said else "")
     last = next((line.strip()[:110] for line in reversed(out.splitlines())
                  if line.strip() and not line.lstrip().startswith(("#", "="))), "")
     if check.get("right_is_timeout"):
@@ -146,7 +170,8 @@ def run(report: dict, mojo: str) -> dict:
         for check in report.get("check", []):
             for level in check.get("levels", [""]):
                 verdict, seen = judge(check, level, mojo, Path(scratch), report["dir"])
-                rows.append({"file": check["file"], "level": level, "verdict": verdict, "seen": seen})
+                rows.append({"file": check["file"], "level": " ".join([level, *check.get("args", [])]).strip(),
+                             "verdict": verdict, "seen": seen})
     # A program shows the fault if any of its builds does (a fault of -O3
     # alone is the fault); a report is present in part when one of its
     # programs shows it and another is right at every level.
@@ -272,11 +297,6 @@ def index(all_reports: dict, status: dict, extra: dict) -> str:
             out.append(f"| [comment](comments-on-existing-issues.md) | {row['fault']} (issue #{row['issue']}, {row['state']}) | "
                        f"{row.get('release', '')} | {row.get('nightly', '')} | {', '.join(row.get('patches', [])) or 'none now'} |")
     out += [f"| | {text} | present | fixed | {number} |" for number, text in extra.get("fixed", {}).items()]
-    out += ["", "## Written up for Modular separately", "",
-            "Bounds and overflow checks in the standard library, and two faults of the lifetime check. Their "
-            "patches are in the toolchain. Modular has been told of them directly; they are not written up here.", "",
-            "| Patch | What it changes | Issue |", "|---|---|---|"]
-    out += [f"| {number} | {row['text']} | {row.get('issue', 'none')} |" for number, row in extra.get("private", {}).items()]
     out += ["", "## Patches with no report", "",
             "Repairs that no Mojo program shows on Modular's builds, or that are reached only through another "
             "patch here ([the toolchain's notes](../../toolchain/NOTES.md) describe each).", "",

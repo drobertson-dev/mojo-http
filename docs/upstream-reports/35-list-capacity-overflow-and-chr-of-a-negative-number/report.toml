@@ -1,0 +1,15 @@
+fault = "`List` capacity overflow (`reserve`, `List(capacity=)`, `unsafe_alloc`), and `chr` of a negative number"
+kind = "library"
+patches = ["0059", "0073"]
+issue = 7860
+issue_state = "open"
+note = "The issue is about `chr`; #8021, also open, is a neighbour (a negative `List` length)."
+
+[[check]]
+file = "list_capacity_overflow.mojo"
+aborts_with = "more bytes than can be allocated"
+fault = ["without a reallocation"]
+
+[[check]]
+file = "chr_negative.mojo"
+aborts_with = "is not a valid Unicode codepoint"

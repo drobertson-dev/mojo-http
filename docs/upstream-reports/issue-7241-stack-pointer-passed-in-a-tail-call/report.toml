@@ -4,8 +4,11 @@ patches = ["0020"]
 issue = 7241
 issue_state = "open"
 group = "tracked"
-note = "The program here, a `var` argument's second call, is right on the nightly; the issue's own program, a pointer from `stack_allocation`, still shows the fault there."
 
 [[check]]
 file = "var_arg_tail_call.mojo"
 right = ["binders end 46"]
+
+[[check]]
+file = "stack_allocation_tail_call.mojo"
+right = ["untracked callee: 42", "re:generic callee:\\s+42", "re:stack buffer:\\s+42"]

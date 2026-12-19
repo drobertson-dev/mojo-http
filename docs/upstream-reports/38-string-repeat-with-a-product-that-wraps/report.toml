@@ -1,0 +1,13 @@
+fault = "`String * n` with a product that wraps writes past an inline string"
+kind = "library"
+patches = ["0072"]
+
+[[check]]
+file = "string_repeat_wraps.mojo"
+args = ["6148914691236517205", "3"]
+aborts_with = "String multiplication"
+
+[[check]]
+file = "string_repeat_wraps.mojo"
+args = ["uninit", "-5"]
+aborts_with = "the length is negative"

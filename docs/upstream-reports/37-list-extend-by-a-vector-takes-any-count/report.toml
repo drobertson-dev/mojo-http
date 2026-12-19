@@ -1,0 +1,13 @@
+fault = "`List.extend(vector, count=)` takes any count"
+kind = "library"
+patches = ["0071"]
+
+[[check]]
+file = "list_extend_count.mojo"
+args = ["-1"]
+aborts_with = "count must be within"
+
+[[check]]
+file = "list_extend_count.mojo"
+args = ["9"]
+aborts_with = "count must be within"

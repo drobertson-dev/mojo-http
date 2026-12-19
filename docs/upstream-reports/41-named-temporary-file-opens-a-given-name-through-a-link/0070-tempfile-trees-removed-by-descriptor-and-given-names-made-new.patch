@@ -1,0 +1,317 @@
+diff --git a/Mojo/stdlib/std/tempfile/tempfile.mojo b/Mojo/stdlib/std/tempfile/tempfile.mojo
+index 4e826de50c8f259a7f2c9b5c1861af16edd180db..f1248627010367f30db0546729002dfd85db07a0 100644
+--- a/Mojo/stdlib/std/tempfile/tempfile.mojo
++++ b/Mojo/stdlib/std/tempfile/tempfile.mojo
+@@ -27,6 +27,7 @@ from std.tempfile import gettempdir
+ """
+ 
+ import std.os
++from std.collections.string.string_span import _unsafe_strlen
+ from std.ffi import c_int, external_call
+ from std.format._utils import _FlushingWriteBuffer
+ from std.io import RawFileDescriptor
+@@ -38,9 +39,11 @@ from std.io.file import (
+     O_RDWR,
+     O_WRONLY,
+ )
++from std.memory import OpaquePointer
++from std.os.os import _DirentLinux, _DirentMacOS
+ from std.pathlib import Path
+ from std.sys._libc_errno import ErrNo, get_errno
+-from std.sys.info import platform_map
++from std.sys.info import CompilationTarget, platform_map
+ from std.utils._nicheable import _FieldNicheable
+ 
+ from std.collections import Span
+@@ -264,33 +267,148 @@ def _rmtree(path: String, ignore_errors: Bool = False) raises:
+     _rmtree(dir_path)
+     ```
+     """
+-    if std.os.path.islink(path):
+-        raise Error("`path`can not be a symbolic link: ", path)
+-
+-    for file_or_dir in std.os.listdir(path):
+-        var curr_path = std.os.path.join(path, file_or_dir)
+-
+-        # unlink path if the current path is a link or file
+-        if std.os.path.islink(curr_path) or std.os.path.isfile(curr_path):
++    # The tree is walked through descriptors, never by name: a directory is
++    # opened below its parent's descriptor without following a symbolic link,
++    # and what it holds is removed relative to that descriptor. A name that
++    # is exchanged for a link while the walk goes on is then removed as the
++    # link it is, and nothing outside the tree is reached.
++    # (`link/` names what the link leads to: the path is taken without the
++    # slashes it ends in, so that a link is seen as one)
++    var end = path.byte_length()
++    while end > 1 and path.as_bytes()[end - 1] == Byte(ord("/")):
++        end -= 1
++    _rmtree_at(_AT_FDCWD, String(path[byte=0:end]), ignore_errors, 0)
++
++
++comptime _AT_FDCWD = platform_map[T=Int, "AT_FDCWD", linux=-100, macos=-2]()
++comptime _AT_REMOVEDIR = platform_map[
++    T=Int, "AT_REMOVEDIR", linux=0x200, macos=0x80
++]()
++
++
++def _o_directory_nofollow() -> Int:
++    """`O_DIRECTORY | O_NOFOLLOW`, which differ by system and by processor."""
++    comptime if CompilationTarget.is_macos():
++        return 0x100000 | 0x100
++    else:
++        comptime if CompilationTarget.is_x86():
++            return 0x10000 | 0x20000
++        else:
++            return 0x4000 | 0x8000
++
++
++def _names_of(dir: OpaquePointer[MutUntrackedOrigin]) -> List[String]:
++    """The entries of an open directory stream, without `.` and `..`."""
++    var res = List[String]()
++    comptime if CompilationTarget.is_linux():
++        while case .some(ep) = external_call[
++            "readdir", Optional[Pointer[_DirentLinux, MutUntrackedOrigin]]
++        ](dir):
++            ref entry = ep[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
++            var room = min(
++                Int(entry.d_reclen) - _DirentLinux.name_offset,
++                _DirentLinux.max_name_size,
++            )
++            var name = StringSpan(
++                unsafe_from_utf8=Span(
++                    unsafe_ptr=name_ptr,
++                    length=Int(_unsafe_strlen(name_ptr, room)),
++                )
++            )
++            if not (name == "." or name == ".."):
++                res.append(String(name))
++    else:
++        while case .some(ep) = external_call[
++            "readdir", Optional[Pointer[_DirentMacOS, MutUntrackedOrigin]]
++        ](dir):
++            ref entry = ep[]
++            var name_ptr = entry.name.unsafe_ptr().unsafe_bitcast[Byte]()
++            var name = StringSpan(
++                unsafe_from_utf8=Span(
++                    unsafe_ptr=name_ptr,
++                    length=min(
++                        Int(entry.d_namlen), _DirentMacOS.max_name_size - 1
++                    ),
++                )
++            )
++            if not (name == "." or name == ".."):
++                res.append(String(name))
++    return res^
++
++
++# One call and one open descriptor a level: a tree deeper than this is refused
++# with an error, where the stack would end first (about 1,000 levels of an
++# unoptimised build on an 8 MiB stack) wherever the descriptor limit is high.
++comptime _RMTREE_MAX_DEPTH = 256
++
++
++def _rmtree_at(
++    parent: Int, var name: String, ignore_errors: Bool, depth: Int
++) raises:
++    """Removes the directory `name` below the directory open at `parent`
++    (`_AT_FDCWD`: a path as any other), and all it holds."""
++    if depth > _RMTREE_MAX_DEPTH:
++        raise Error("Can not remove directory: ", name, " Err: tree too deep")
++    var fd = Int(
++        external_call["openat", c_int, num_fixed_args=3](
++            c_int(parent),
++            name.as_c_string_span(),
++            c_int(O_RDONLY | _o_directory_nofollow() | O_CLOEXEC),
++        )
++    )
++    if fd < 0:
++        # (a symbolic link is refused here: it is not opened through)
++        raise Error(
++            "Can not open directory: ", name, " Err: ", String(get_errno())
++        )
++    guard case .some(dir) = external_call[
++        "fdopendir", Optional[Pointer[NoneType, MutUntrackedOrigin]]
++    ](c_int(fd)) else:
++        var err = get_errno()
++        _ = external_call["close", c_int](c_int(fd))
++        raise Error("Can not read directory: ", name, " Err: ", String(err))
++
++    # The stream owns `fd` from here: `closedir` closes it.
++    var failure = String("")
++    for entry in _names_of(dir):
++        var entry_name = entry.copy()
++        # A file, or a link of any kind, goes as the entry it is.
++        if (
++            external_call["unlinkat", c_int](
++                c_int(fd), entry_name.as_c_string_span(), c_int(0)
++            )
++            == 0
++        ):
++            continue
++        var err = get_errno()
++        if err == ErrNo.EISDIR or err == ErrNo.EPERM:
+             try:
+-                std.os.remove(curr_path)
+-            except e:
+-                if not ignore_errors:
+-                    raise e
++                _rmtree_at(fd, entry_name, ignore_errors, depth + 1)
+                 continue
+-        # recursively unlink all links or file in this directory
+-        if std.os.path.isdir(curr_path):
+-            try:
+-                _rmtree(curr_path, ignore_errors)
+             except e:
+                 if ignore_errors:
+                     continue
+-                raise e^
+-    try:
+-        std.os.rmdir(path)
+-    except e:
+-        if not ignore_errors:
+-            raise e
++                failure = String(e)
++                break
++        if ignore_errors:
++            continue
++        failure = String("Can not remove file: ", entry, " Err: ", String(err))
++        break
++    _ = external_call["closedir", c_int](dir)
++    if failure:
++        raise Error(failure)
++
++    if (
++        external_call["unlinkat", c_int](
++            c_int(parent), name.as_c_string_span(), c_int(_AT_REMOVEDIR)
++        )
++        != 0
++        and not ignore_errors
++    ):
++        raise Error(
++            "Can not remove directory: ", name, " Err: ", String(get_errno())
++        )
+ 
+ 
+ struct TemporaryDirectory:
+@@ -446,66 +564,68 @@ struct NamedTemporaryFile(Movable, _FieldNicheable):
+             If the operation fails.
+         """
+ 
+-        var final_dir: String
+-        if case .some(dir) = dir:
+-            final_dir = dir
+-        else:
+-            final_dir = _get_default_tempdir()
+-
+         self._delete = delete
+         self.name = ""
+ 
++        var access: Int
++        match mode:
++            case "r":
++                access = O_RDONLY
++            case "w":
++                access = O_WRONLY
++            case "rw":
++                access = O_RDWR
++            case "a":
++                access = O_WRONLY | O_APPEND
++            case _:
++                raise Error(
++                    'invalid mode: "',
++                    mode,
++                    '". Can only be one of: {"r", "w", "rw", "a"}',
++                )
++
++        # The file is made here or not at all, for its owner only: it is
++        # opened once, as it is created, and never again by its name. That
++        # holds for a name the caller gives as for one made here: a file or
++        # a symbolic link already at that name is refused, not opened.
+         if case .some(name) = name:
++            var fd = _open_new(name, access)
++            if fd < 0:
++                raise Error(
++                    "Failed to create temporary file: ",
++                    name,
++                    " Err: ",
++                    String(get_errno()),
++                )
+             self.name = name
++            self._file_handle = FileHandle(
++                unsafe_owned_fd=RawFileDescriptor(
++                    unsafe_unchecked_value=c_int(fd)
++                )
++            )
++            return
++
++        var final_dir: String
++        if case .some(dir) = dir:
++            final_dir = dir
+         else:
+-            var access: Int
+-            match mode:
+-                case "r":
+-                    access = O_RDONLY
+-                case "w":
+-                    access = O_WRONLY
+-                case "rw":
+-                    access = O_RDWR
+-                case "a":
+-                    access = O_WRONLY | O_APPEND
+-                case _:
+-                    raise Error(
+-                        'invalid mode: "',
+-                        mode,
+-                        '". Can only be one of: {"r", "w", "rw", "a"}',
++            final_dir = _get_default_tempdir()
++        for _ in range(TMP_MAX):
++            var potential_name = (
++                final_dir + std.os.sep + prefix + _get_random_name() + suffix
++            )
++            var fd = _open_new(potential_name, access)
++            if fd >= 0:
++                self.name = potential_name
++                self._file_handle = FileHandle(
++                    unsafe_owned_fd=RawFileDescriptor(
++                        unsafe_unchecked_value=c_int(fd)
+                     )
+-            # The file is made here or not at all, for its owner only, under
+-            # a name nobody could know: it is opened once, as it is created,
+-            # and never again by its name.
+-            for _ in range(TMP_MAX):
+-                var potential_name = (
+-                    final_dir
+-                    + std.os.sep
+-                    + prefix
+-                    + _get_random_name()
+-                    + suffix
+                 )
+-                var fd = _open_new(potential_name, access)
+-                if fd >= 0:
+-                    self.name = potential_name
+-                    self._file_handle = FileHandle(
+-                        unsafe_owned_fd=RawFileDescriptor(
+-                            unsafe_unchecked_value=c_int(fd)
+-                        )
+-                    )
+-                    return
+-                if get_errno() != ErrNo.EEXIST:
+-                    break
+-            raise Error("Failed to create temporary file")
+-        try:
+-            # TODO for now this name could be relative,
+-            # python implementation expands the path,
+-            # but several functions are not yet implemented in mojo
+-            # i.e. abspath, normpath
+-            self._file_handle = FileHandle(self.name, mode=mode)
+-            return
+-        except:
+-            raise Error("Failed to create temporary file")
++                return
++            if get_errno() != ErrNo.EEXIST:
++                break
++        raise Error("Failed to create temporary file")
+ 
+     def __deinit__(deinit self):
+         """Closes the file and deletes it if `delete` is set, ignoring any

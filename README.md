@@ -224,7 +224,8 @@ independent check of the findings and their fixes.
 - What it found in Mojo's compiler and standard library is repaired
   in this project's [toolchain](toolchain/README.md), which builds
   everything here and every package released from here, and has been
-  passed on to Modular.
+  passed on to Modular: each item is written up, with its program and
+  the patch, in `docs/upstream-reports/` (reports 33 to 42).
 
 [SECURITY.md](SECURITY.md) lists the other checks behind the code and says
 how to report a vulnerability.

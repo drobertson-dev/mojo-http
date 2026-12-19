@@ -1,0 +1,7 @@
+fault = "A loop with no way out that stores a field destroys the replaced values twice (on 1.3.0: never)"
+kind = "compiler"
+patches = ["0069"]
+
+[[check]]
+file = "loop_with_no_way_out.mojo"
+right = ["re:made 102 alive [12] "]

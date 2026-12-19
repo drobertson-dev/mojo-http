@@ -26,6 +26,19 @@ reproduction, since that is what decides whether a report is still of use:
 A report keeps its number and its directory when it moves from one group
 to another, so a link to one stays good.
 
+## Where these came from
+
+Most were met while writing the server: a program that gave a wrong answer
+or would not build, cut down until only the standard library was left.
+Reports 33 to 42, and the second half of the page on issue #7241, came out
+of a security audit of this project, which Anthropic's Claude Mythos model
+ran in an isolated environment under Anthropic's Cyber Verification Program
+from 28 November to 1 December 2026. Nearly everything it found was in this
+project's own code; these are what it found in Mojo's compiler and standard
+library (report 34 turned up in this project's own testing). Modular was
+told of them before they were put here, and they are given as the audit
+reported them.
+
 <!-- index:begin -->
 Checked with Modular's release 1.3.0 on 19 December 2026 and its nightly 1.4.0.dev2026121809 on 19 December 2026, on Linux x86-64.
 
@@ -46,12 +59,17 @@ Each has a reproduction that uses only the standard library, and the patch this 
 | [21](21-comptime-for-continue-in-a-run-time-loops-else/README.md) | A `continue` of a `comptime for`, in the `else` clause of a run-time loop of its body, does nothing at `-O0` and is refused above | present | present | 0061 |
 | [30](30-loop-else-takes-the-outer-loops-variable-and-reads-back-wrong/README.md) | A variable set in a loop's `else` clause from the loop around it reads back wrong after the loops (found on 1.3.0; 1.2.0 has it too) | present | present | 0079 |
 | [32](32-loop-unrolled-by-a-factor-repeats-passes-when-its-test-includes-the-bound/README.md) | A counted loop unrolled by a factor repeats passes when its test includes the bound (reached from IR) | present (by reading) | present (by reading) | 0035 |
+| [33](33-break-in-a-loops-else-destroys-a-value-before-its-last-use/README.md) | A `break` in a loop's `else` clause destroys a value before its last use | present | present | 0056 |
+| [34](34-loop-with-no-way-out-destroys-replaced-values-twice/README.md) | A loop with no way out that stores a field destroys the replaced values twice (on 1.3.0: never) | present | present | 0069 |
 | | **Standard library and runtime** | | | |
 | [07](07-listdir-reads-past-readdir-buffer/README.md) | `os.listdir` copies a whole `struct dirent` out of each record, past the end of readdir's buffer | present (by reading) | present (by reading) | 0055 |
 | [09](09-global-joined-name-allocates-per-lookup/README.md) | A `_Global` named by joining a parameter allocates on every lookup | present | present | 0029 |
 | [14](14-splitroot-aborts-on-a-path-that-begins-with-a-non-ascii-character/README.md) | `os.path.splitroot` ends the process on a path that begins with a character longer than one byte | present | present | 0064 |
 | [22](22-indexed-global-is-gone-while-its-finalizer-runs/README.md) | An indexed `_Global` is taken out of its table before its finalizer is called | present | present | 0030 |
 | [29](29-memcmp-of-four-byte-elements-orders-by-the-last-differing-byte/README.md) | `unsafe_memcmp` of four-byte elements orders by the last differing byte of a word (a case the fix for the closed issue #6859 did not cover) | present | present | 0033 |
+| [36](36-swap-elements-and-copy-from-take-any-index-or-length/README.md) | `swap_elements` and `copy_from` take an index or a length out of range in a default build | present | present | 0058 |
+| [37](37-list-extend-by-a-vector-takes-any-count/README.md) | `List.extend(vector, count=)` takes any count | present | present | 0071 |
+| [38](38-string-repeat-with-a-product-that-wraps/README.md) | `String * n` with a product that wraps writes past an inline string | present | present | 0072 |
 
 ## Present on the nightly, on Modular's tracker
 
@@ -62,7 +80,8 @@ Somebody has reported these. The reproduction and the patch here may still be of
 | [02](02-destructor-runs-twice-in-loop/README.md) | A value reassigned in a `while` loop is destroyed twice | [#7759](https://github.com/modular/modular/issues/7759), closed | fixed | present | none now |
 | [08](08-global-teardown-skips-the-destructor/README.md) | `_Global`'s teardown frees its value without destroying it (the same fault as issue #7109) | [#7109](https://github.com/modular/modular/issues/7109), open | present | present | 0028 |
 | [23](23-atof-reads-past-a-one-character-text/README.md) | `atof` reads one byte past a text that is only a sign, white space or one letter | [#8056](https://github.com/modular/modular/issues/8056), open | present | present | 0054 |
-| [issue-7241](issue-7241-stack-pointer-passed-in-a-tail-call/README.md) | A pointer to a caller's stack slot is passed in a call marked `tail` | [#7241](https://github.com/modular/modular/issues/7241), open | present | fixed | 0020 |
+| [35](35-list-capacity-overflow-and-chr-of-a-negative-number/README.md) | `List` capacity overflow (`reserve`, `List(capacity=)`, `unsafe_alloc`), and `chr` of a negative number | [#7860](https://github.com/modular/modular/issues/7860), open | present | present | 0059, 0073 |
+| [issue-7241](issue-7241-stack-pointer-passed-in-a-tail-call/README.md) | A pointer to a caller's stack slot is passed in a call marked `tail` | [#7241](https://github.com/modular/modular/issues/7241), open | present | present in part | 0020 |
 
 ## Ours by design
 
@@ -77,6 +96,10 @@ What this project changed to build the way it is built. Mojo's async is being re
 | [27](27-child-whose-first-await-is-under-an-if-never-finishes/README.md) | A child coroutine whose first suspension is under an `if` never finishes | none | present | present | 0050 |
 | [28](28-suspension-that-branches-in-a-coroutine-awaited-and-called/README.md) | An awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler | none | present | present | 0062 |
 | [31](31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop/README.md) | A child coroutine that suspends in a loop and once more after it goes back into the loop (found on 1.3.0; 1.2.0 has it too at `-O3`) | none | present | present | 0002 |
+| [39](39-default-hasher-has-one-fixed-key/README.md) | The default hasher has one fixed key: chosen `Dict` keys cost quadratic time | none | present | present | 0075 |
+| [40](40-tempfile-names-repeat-in-every-process/README.md) | `std.tempfile` names repeat in every process, and `gettempdir` probes through a link | [#6849](https://github.com/modular/modular/issues/6849), open | present | present | 0057 |
+| [41](41-named-temporary-file-opens-a-given-name-through-a-link/README.md) | `NamedTemporaryFile(name=...)` opens the name through a link | none | present | present | 0070 |
+| [42](42-temporary-directory-cleanup-walks-the-tree-by-name/README.md) | `TemporaryDirectory` cleanup walks the tree by name | [#7778](https://github.com/modular/modular/issues/7778), closed | present (by reading) | present (by reading) | 0070 |
 | [comment](comments-on-existing-issues.md) | A child coroutine that can return before its first suspension does not build | [#7361](https://github.com/modular/modular/issues/7361), open | present | present | 0012 |
 
 Changes with no report, because nothing in Mojo is at fault:
@@ -86,9 +109,6 @@ Changes with no report, because nothing in Mojo is at fault:
 | 0019 | Calling an async function through a function value (Modular's compiler says "TODO: indirect calls to async functions not yet supported") |
 | 0052 | The tail transfer of an ordinary await, which such calls need |
 | 0024 | Python bindings that work under a free-threaded CPython |
-| 0075 | A key of the process's own for the default hasher (Modular added `HasherBuilder` on 4 December and may key it another way) |
-| 0057 | `std.tempfile` makes new, private files under names from the system (issues #6849 and #6853, both open, are about the names) |
-| 0070 | `std.tempfile` removes a tree by descriptor and makes a given name new |
 | 0077 | The `--align-functions` build option |
 | 0078 | `async` and `await` written plainly, without the experimental warning |
 | linux-0001 | Linux: an external sanitizer runtime is linked first |
@@ -112,20 +132,6 @@ Kept for reference. A patch named here is still in the toolchain because the rel
 | [comment](comments-on-existing-issues.md) | A raising coroutine that awaits a small raising coroutine crashes the compiler (issue #7257, closed) | not run | not run | none now |
 | | At `-O0` an initializer that fills a field from a nested loop frees a pointer that was never allocated (new in 1.3.0) | present | fixed | 0022 |
 | | The same fault's other half: where the storage of an initializer's fields starts | present | fixed | 0023 |
-
-## Written up for Modular separately
-
-Bounds and overflow checks in the standard library, and two faults of the lifetime check. Their patches are in the toolchain. Modular has been told of them directly; they are not written up here.
-
-| Patch | What it changes | Issue |
-|---|---|---|
-| 0056 | The lifetime check finds the loop that a `break` in an `else` clause leaves | none |
-| 0058 | `Span.reverse`, `swap_elements` and `copy_from` check their bounds in every build | none |
-| 0059 | `List` lengths and capacities are checked, and `chr` refuses a value that is no codepoint | [#7860](https://github.com/modular/modular/issues/7860) and [#8021](https://github.com/modular/modular/issues/8021), open |
-| 0069 | The lifetime check's search of a loop ends only on what the loop's body gives back | none |
-| 0071 | `List.extend` by a vector checks its count | none |
-| 0072 | `String` repetition checks its byte count | none |
-| 0073 | `unsafe_alloc` refuses a count below zero | none |
 
 ## Patches with no report
 

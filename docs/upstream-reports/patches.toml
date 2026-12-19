@@ -8,9 +8,6 @@
 "0019" = "Calling an async function through a function value (Modular's compiler says \"TODO: indirect calls to async functions not yet supported\")"
 "0052" = "The tail transfer of an ordinary await, which such calls need"
 "0024" = "Python bindings that work under a free-threaded CPython"
-"0075" = "A key of the process's own for the default hasher (Modular added `HasherBuilder` on 4 December and may key it another way)"
-"0057" = "`std.tempfile` makes new, private files under names from the system (issues #6849 and #6853, both open, are about the names)"
-"0070" = "`std.tempfile` removes a tree by descriptor and makes a given name new"
 "0077" = "The `--align-functions` build option"
 "0078" = "`async` and `await` written plainly, without the experimental warning"
 "linux-0001" = "Linux: an external sanitizer runtime is linked first"
@@ -19,16 +16,6 @@
 [fixed]
 "0022" = "At `-O0` an initializer that fills a field from a nested loop frees a pointer that was never allocated (new in 1.3.0)"
 "0023" = "The same fault's other half: where the storage of an initializer's fields starts"
-
-# Written up for Modular separately.
-[private]
-"0056" = { text = "The lifetime check finds the loop that a `break` in an `else` clause leaves" }
-"0058" = { text = "`Span.reverse`, `swap_elements` and `copy_from` check their bounds in every build" }
-"0059" = { text = "`List` lengths and capacities are checked, and `chr` refuses a value that is no codepoint", issue = "[#7860](https://github.com/modular/modular/issues/7860) and [#8021](https://github.com/modular/modular/issues/8021), open" }
-"0069" = { text = "The lifetime check's search of a loop ends only on what the loop's body gives back" }
-"0071" = { text = "`List.extend` by a vector checks its count" }
-"0072" = { text = "`String` repetition checks its byte count" }
-"0073" = { text = "`unsafe_alloc` refuses a count below zero" }
 
 # No Mojo program shows these on Modular's builds, or they are reached only
 # through another patch here.

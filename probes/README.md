@@ -184,8 +184,8 @@ upstream issue that day: p14/r01, p04, p08, p16, p17, and the two found on
 Modular's 1.3.0 (421b1046), Linux x86-64, every probe and crasher that
 imports only the standard library (`pixi run -e stock probes-stock`; the
 six crashers that import this library are not shown there, since the
-release does not build it). Of the probes' 56 builds (some are built at
-several levels), 39 run, and give the right answer but for the lines
+release does not build it). Of the probes' 58 builds (some are built at
+several levels), 41 run, and give the right answer but for the lines
 below. 1.3.0 worked out anew which
 values a coroutine keeps across a suspension, and most of what the tables
 above say of awaits in loops is repaired there.
@@ -203,6 +203,7 @@ above say of awaits in loops is repaired there.
 | p37 a field stored in a loop and after it | the build never finishes | the build never finishes (report 13) |
 | p39 a suspension that ends in a branch | no build | builds; wrong on two paths |
 | p40 a jump of an outer `comptime for` from an inner one's `else` | the jump does nothing | no build ("use of uninitialized value") |
+| p41 a loop with no way out that stores a field | replaced values destroyed twice | wrong in two of its cases (in six on the nightly; report 34) |
 | p42 a `finally` that always jumps, in another `try` | refused | still refused (report 17) |
 | c01, c04, c05, c06, c07, c12, c16, c20, c23, c25 | no build | build and are right |
 | c02, c08, c10, c17, c19, c21 | no build | no build |

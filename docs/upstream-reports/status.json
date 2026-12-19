@@ -437,6 +437,145 @@
     "checks": [],
     "verdict": "not run"
    },
+   "33": {
+    "checks": [
+     {
+      "file": "break_in_loop_else.mojo",
+      "level": "",
+      "seen": "f 2",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "34": {
+    "checks": [
+     {
+      "file": "loop_with_no_way_out.mojo",
+      "level": "",
+      "seen": "made 102 alive -99 (expect made 102, alive 1 or 2)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "35": {
+    "checks": [
+     {
+      "file": "list_capacity_overflow.mojo",
+      "level": "",
+      "seen": "capacity 1152921504606846976 len 64 l[63].a 63",
+      "verdict": "fault"
+     },
+     {
+      "file": "chr_negative.mojo",
+      "level": "",
+      "seen": "64 64",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "36": {
+    "checks": [
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "swap 8",
+      "seen": "refused: index out of bounds",
+      "verdict": "right"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "swap -1",
+      "seen": "swap -1 0 -> 0 2 3 4 5 6 7 8",
+      "verdict": "fault"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "lswap 8",
+      "seen": "lswap 8 0 -> 0 2 3 4 5 6 7 8",
+      "verdict": "fault"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "copy_from 8",
+      "seen": "copy_from done, x[63] = 0",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "37": {
+    "checks": [
+     {
+      "file": "list_extend_count.mojo",
+      "level": "-1",
+      "seen": "len 1 capacity 2",
+      "verdict": "fault"
+     },
+     {
+      "file": "list_extend_count.mojo",
+      "level": "9",
+      "seen": "len 11 capacity 11",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "38": {
+    "checks": [
+     {
+      "file": "string_repeat_wraps.mojo",
+      "level": "6148914691236517205 3",
+      "seen": "the program dies another way (signal 4): Assert Error: slice end index 33 is out of bounds, valid range is 0 to 31",
+      "verdict": "fault"
+     },
+     {
+      "file": "string_repeat_wraps.mojo",
+      "level": "uninit -5",
+      "seen": "the program dies another way (signal 11)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "39": {
+    "checks": [
+     {
+      "file": "default_hasher_fixed_key.mojo",
+      "level": "-O3",
+      "seen": "the same in two processes: hash('abcdefgh') = 8535989005055392797",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "40": {
+    "checks": [
+     {
+      "file": "tempfile_names.mojo",
+      "level": "{tmp}",
+      "seen": "the same in two processes: /tmphu1xiw5e",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "41": {
+    "checks": [
+     {
+      "file": "named_temporary_file_link.mojo",
+      "level": "",
+      "seen": "the file the link points to now holds: written through name=",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "42": {
+    "checks": [],
+    "verdict": "not run"
+   },
    "issue-7241": {
     "checks": [
      {
@@ -444,9 +583,15 @@
       "level": "",
       "seen": "binders end 46 (expect 46) -> OK",
       "verdict": "right"
+     },
+     {
+      "file": "stack_allocation_tail_call.mojo",
+      "level": "",
+      "seen": "E heap -> untracked callee:             42",
+      "verdict": "fault"
      }
     ],
-    "verdict": "fixed"
+    "verdict": "present in part"
    }
   },
   "version": "1.4.0.dev2026121809"
@@ -889,12 +1034,157 @@
     "checks": [],
     "verdict": "not run"
    },
+   "33": {
+    "checks": [
+     {
+      "file": "break_in_loop_else.mojo",
+      "level": "",
+      "seen": "f 2",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "34": {
+    "checks": [
+     {
+      "file": "loop_with_no_way_out.mojo",
+      "level": "",
+      "seen": "made 102 alive 101 (expect made 102, alive 1 or 2)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "35": {
+    "checks": [
+     {
+      "file": "list_capacity_overflow.mojo",
+      "level": "",
+      "seen": "capacity 1152921504606846976 len 64 l[63].a 63",
+      "verdict": "fault"
+     },
+     {
+      "file": "chr_negative.mojo",
+      "level": "",
+      "seen": "64 64",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "36": {
+    "checks": [
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "swap 8",
+      "seen": "swap 8 0 -> 0 2 3 4 5 6 7 8",
+      "verdict": "fault"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "swap -1",
+      "seen": "swap -1 0 -> 0 2 3 4 5 6 7 8",
+      "verdict": "fault"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "lswap 8",
+      "seen": "lswap 8 0 -> 0 2 3 4 5 6 7 8",
+      "verdict": "fault"
+     },
+     {
+      "file": "swap_and_copy_from.mojo",
+      "level": "copy_from 8",
+      "seen": "copy_from done, x[63] = 0",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "37": {
+    "checks": [
+     {
+      "file": "list_extend_count.mojo",
+      "level": "-1",
+      "seen": "len 1 capacity 2",
+      "verdict": "fault"
+     },
+     {
+      "file": "list_extend_count.mojo",
+      "level": "9",
+      "seen": "len 11 capacity 11",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "38": {
+    "checks": [
+     {
+      "file": "string_repeat_wraps.mojo",
+      "level": "6148914691236517205 3",
+      "seen": "the program dies another way (signal 4): Assert Error: slice end index 33 is out of bounds, valid range is 0 to 31",
+      "verdict": "fault"
+     },
+     {
+      "file": "string_repeat_wraps.mojo",
+      "level": "uninit -5",
+      "seen": "the program dies another way (signal 11)",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "39": {
+    "checks": [
+     {
+      "file": "default_hasher_fixed_key.mojo",
+      "level": "-O3",
+      "seen": "the same in two processes: hash('abcdefgh') = 8535989005055392797",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "40": {
+    "checks": [
+     {
+      "file": "tempfile_names.mojo",
+      "level": "{tmp}",
+      "seen": "the same in two processes: /tmphu1xiw5e",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "41": {
+    "checks": [
+     {
+      "file": "named_temporary_file_link.mojo",
+      "level": "",
+      "seen": "the file the link points to now holds: written through name=",
+      "verdict": "fault"
+     }
+    ],
+    "verdict": "present"
+   },
+   "42": {
+    "checks": [],
+    "verdict": "not run"
+   },
    "issue-7241": {
     "checks": [
      {
       "file": "var_arg_tail_call.mojo",
       "level": "",
       "seen": "binders end 0 (expect 46) -> BROKEN",
+      "verdict": "fault"
+     },
+     {
+      "file": "stack_allocation_tail_call.mojo",
+      "level": "",
+      "seen": "E heap -> untracked callee:             42",
       "verdict": "fault"
      }
     ],

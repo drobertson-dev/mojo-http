@@ -1,0 +1,7 @@
+fault = "A `break` in a loop's `else` clause destroys a value before its last use"
+kind = "compiler"
+patches = ["0056"]
+
+[[check]]
+file = "break_in_loop_else.mojo"
+right = ["f 42"]
