@@ -78,7 +78,8 @@ carries the libraries it loads:
 - The Mojo runtime (libKGENCompilerRTShared and the libraries it loads) of
   $(sed -n 's/^ *"name": "\(.*\)",$/\1/p' "$TOOLCHAIN/share/mojo-http-toolchain/manifest.json" | head -1): built by this project from
   Modular's Apache-2.0 WITH LLVM-exception sources (github.com/modular/modular,
-  tag mojo/v1.2.0: Mojo/lib/CompilerRT, AsyncRT, Support) with mojo-http's
+  tag $(sed -n 's/^ *"tag": "\(.*\)",\{0,1\}$/\1/p' "$TOOLCHAIN/share/mojo-http-toolchain/manifest.json" | head -1): Mojo/lib/CompilerRT, AsyncRT, Support, and LLVM's
+  Support library) with mojo-http's
   patches (its repository's toolchain/patches). It is not a release of
   Modular. Modular's license, notice and third-party notices are in
   modular/.

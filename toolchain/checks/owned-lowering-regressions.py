@@ -4,7 +4,7 @@ import argparse,hashlib,json,os,subprocess,sys
 from pathlib import Path
 root=Path(__file__).resolve().parents[2]
 a=argparse.ArgumentParser();a.add_argument('label');args=a.parse_args()
-source=Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE',root/'build/toolchain/work/modular-1.2'))
+source=Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE',root/'build/toolchain/work/modular-1.3'))
 bins=source/'bazel-bin';opt=bins/'Mojo/tools/kgen-opt/kgen-opt';check=bins/'external/+llvm_configure+llvm-project/llvm/FileCheck'
 out=root/'build/toolchain/results'/args.label;out.mkdir(exist_ok=False)
 argflags=['-allow-unregistered-dialect','-lower-arg-conventions=mem-to-reg-size-limit=256','-verify-parameters']

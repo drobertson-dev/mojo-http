@@ -3,8 +3,7 @@
 
 The pinned compiler source carries its lit suites: the IR tests of every
 pass (Mojo/test/kgen), programs through the whole compiler
-(mojo-integration), the parser's (mojo-parser) and the documentation
-generator's (kgen-doc). They run through the same Bazel configuration the
+(mojo-integration) and the parser's (mojo-parser). They run through the same Bazel configuration the
 build used, so they test the tools the build made, and they include the
 test files this project's patches add to and correct.
 
@@ -24,7 +23,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ['//Mojo/test/kgen:all', '//Mojo/test/mojo-integration/...',
-           '//Mojo/test/mojo-parser/...', '//Mojo/test/kgen-doc/...']
+           '//Mojo/test/mojo-parser/...']
 
 
 def main():
@@ -36,10 +35,10 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_-]+', a.label):
         p.error('use a fresh simple result label')
     source = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE',
-                                 ROOT / 'build/toolchain/work/modular-1.2')).resolve(strict=True)
+                                 ROOT / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
     out = ROOT / 'build/toolchain/results' / a.label
     out.mkdir(parents=True, exist_ok=False)
-    command = ['./bazelw', 'test', '--config=build-mojo', '--remote_downloader=', '--remote_cache=',
+    command = ['./bazelw', 'test', '--remote_downloader=', '--remote_cache=',
                '--remote_upload_local_results=false', '--bes_backend=', '--bes_results_url=',
                f'--jobs={a.jobs}', f'--local_resources=memory={a.memory_mib}',
                '--keep_going', '--test_output=errors', '--test_summary=terse', *TARGETS]

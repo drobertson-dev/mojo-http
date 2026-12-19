@@ -1,0 +1,315 @@
+diff --git a/Mojo/include/Mojo/ToolCommon/CompilationOptions.h b/Mojo/include/Mojo/ToolCommon/CompilationOptions.h
+index b26ed8c337fa585fe291d89bf74bbc0444c97c3c..d25348d54ee395c170c68710cec8870324fa4ed3 100644
+--- a/Mojo/include/Mojo/ToolCommon/CompilationOptions.h
++++ b/Mojo/include/Mojo/ToolCommon/CompilationOptions.h
+@@ -182,6 +182,14 @@ public:
+   std::optional<llvm::DenormalMode::DenormalModeKind> denormalFP32Mode;
+   std::optional<llvm::CodeModel::Model> mcmodel;
+   std::optional<uint64_t> largeDataThreshold;
++  /// The least alignment, in bytes, of every function compiled from the
++  /// program (`--align-functions`): a power of two, or zero to leave each
++  /// function with what its target gives it. Functions otherwise start on the
++  /// target's own boundary (16 bytes on x86-64), so where a function starts
++  /// within a cache line follows the size of everything placed before it, and
++  /// the same machine code runs at a different speed from one build to the
++  /// next. A whole cache line here takes that out.
++  unsigned functionAlignment = 0;
+   int64_t loopUnrollingWarnThreshold = 65536;
+ 
+   std::string targetAccelerator;
+@@ -260,6 +268,14 @@ public:
+   std::string cacheBaseExtra = "mojo";
+ 
+   void setDefaultCPU();
++
++  /// The largest value `--align-functions` takes: a page. The JIT's linker
++  /// places code within pages and refuses a section aligned to more.
++  static constexpr unsigned kMaxFunctionAlignment = 4096;
++
++  /// Read the value of an `--align-functions` option: a power of two no
++  /// greater than `kMaxFunctionAlignment`.
++  static ErrorOr<unsigned> parseFunctionAlignment(StringRef value);
+ };
+ 
+ // Return true if `triple` is a registered GPU target.
+diff --git a/Mojo/include/Mojo/ToolCommon/TargetOptions.h b/Mojo/include/Mojo/ToolCommon/TargetOptions.h
+index 147fade33326f02136e5d2870c083d71b0a30149..14c73de53f9e1977bbc188f882c2b652ba3839e4 100644
+--- a/Mojo/include/Mojo/ToolCommon/TargetOptions.h
++++ b/Mojo/include/Mojo/ToolCommon/TargetOptions.h
+@@ -42,6 +42,7 @@ struct TargetArgs {
+   std::string mcmodel;
+   std::string largeDataThreshold;
+   std::string relocationModel;
++  std::string alignFunctions;
+ };
+ 
+ /// Resolve `targetArgs` into the target fields of `compilationOptions`, filling
+diff --git a/Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp b/Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp
+index ff084043a4afa09468ab16c63de31a33427a5316..fa9aaebf92908c2a8cf0eebf7173d4ae6a25867e 100644
+--- a/Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp
++++ b/Mojo/lib/Compiler/ObjectCompiler/ObjectCompiler.cpp
+@@ -224,6 +224,27 @@ private:
+ 
+ /// Run the default LLVM optimization pipeline based on the select optimization
+ /// level.
++/// Give every function the module defines at least the alignment asked for
++/// with `--align-functions`. A function that already has a greater one keeps
++/// it, and a module for a GPU target is left as it is. Done when the module
++/// is made from the program, and again after the LLVM passes: by then
++/// bitcode libraries have been linked into it and the passes have added
++/// functions of their own (a sanitizer's module constructor).
++static void attachFunctionAlignment(llvm::Module &module,
++                                    const CompilationOptions &options) {
++  if (options.functionAlignment == 0 ||
++      isGPUTriple(llvm::Triple(module.getTargetTriple())))
++    return;
++
++  llvm::Align alignment(options.functionAlignment);
++  for (llvm::Function &f : module.functions()) {
++    if (f.isDeclaration())
++      continue;
++    if (f.getAlign().valueOrOne() < alignment)
++      f.setAlignment(alignment);
++  }
++}
++
+ static LogicalResult runLLVMOptPasses(llvm::Module &module,
+                                       llvm::TargetMachine &targetMachine,
+                                       const CompilationOptions &options,
+@@ -277,6 +298,7 @@ static LogicalResult runLLVMOptPasses(llvm::Module &module,
+ 
+   // Now that we have all of the passes ready, run them.
+   modulePassMgr.run(module, moduleAnalysisMgr);
++  attachFunctionAlignment(module, options);
+   return mlir::success();
+ }
+ 
+@@ -820,6 +842,7 @@ translateModuleToLLVMIR(llvm::LLVMContext &ctx, ModuleOp module,
+ 
+   // Attach any necessary instrumentation to the module.
+   attachInstrumentationAttributes(*llvmModule, options);
++  attachFunctionAlignment(*llvmModule, options);
+   return llvmModule;
+ }
+ 
+diff --git a/Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp b/Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp
+index 7f6bde89c12dad2dc7d5ae66c52d6fa32bd18753..a4c76190e716f96fc7a214f4477304a007d955ae 100644
+--- a/Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp
++++ b/Mojo/lib/ToolCommon/CompilationOptions/CompilationOptions.cpp
+@@ -16,6 +16,7 @@
+ #include "Target/TargetTraits.h"
+ #include "llvm/Support/CodeGen.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/MathExtras.h"
+ #include <string>
+ 
+ using namespace M;
+@@ -136,6 +137,9 @@ void CompilationOptions::print(raw_ostream &os) const {
+ 
+   os << ", relocModel: " << stringifyRelocationModel(relocModel);
+ 
++  if (functionAlignment != 0)
++    os << ", functionAlignment: " << functionAlignment;
++
+   if (!targetAccelerator.empty())
+     os << ", targetAccelerator: " << targetAccelerator;
+ 
+@@ -147,6 +151,16 @@ void CompilationOptions::print(raw_ostream &os) const {
+   os << " }";
+ }
+ 
++ErrorOr<unsigned> CompilationOptions::parseFunctionAlignment(StringRef value) {
++  unsigned alignment;
++  if (!llvm::to_integer(value, alignment, 10) ||
++      !llvm::isPowerOf2_32(alignment) || alignment > kMaxFunctionAlignment)
++    return Error("invalid align-functions '" + value +
++                 "', expected a power of two no greater than " +
++                 Twine(kMaxFunctionAlignment));
++  return alignment;
++}
++
+ void CompilationOptions::setDefaultCPU() {
+   llvm::Triple triple(targetTriple);
+   // A registered target supplies its own default CPU (e.g. the host target's
+diff --git a/Mojo/lib/ToolCommon/TargetOptions/TargetOptions.cpp b/Mojo/lib/ToolCommon/TargetOptions/TargetOptions.cpp
+index edac2d6f61a05a53443a98e166bccf59aacd4622..b599ab084274cf8a74692312340d8fa1b37f55fb 100644
+--- a/Mojo/lib/ToolCommon/TargetOptions/TargetOptions.cpp
++++ b/Mojo/lib/ToolCommon/TargetOptions/TargetOptions.cpp
+@@ -149,6 +149,16 @@ ErrorOrSuccess M::parseTargetOptions(const TargetArgs &targetArgs,
+     compilationOptions.relocModel = *model;
+   }
+ 
++  StringRef alignFunctions = targetArgs.alignFunctions;
++  if (!alignFunctions.empty()) {
++    ErrorOr<unsigned> alignment =
++        KGEN::CompilationOptions::parseFunctionAlignment(alignFunctions);
++    if (alignment.isError())
++      return alignment.takeError();
++
++    compilationOptions.functionAlignment = *alignment;
++  }
++
+   // Initialize targets first - we rely on this for getTargetInfo as well as for
+   // the ExecutionEngine.
+   llvm::InitializeAllTargets();
+diff --git a/Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir b/Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir
+new file mode 100644
+index 0000000000000000000000000000000000000000..9effd9e69eef601a458c17d17a401a9ea8e0eeee
+--- /dev/null
++++ b/Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir
+@@ -0,0 +1,59 @@
++// REQUIRES: x86_64-linux
++
++// COM: every function the module defines starts at a multiple of what
++// COM: --align-functions names, in the LLVM IR and in the assembly.
++// RUN: kgen -emit=llvm --align-functions=64 %s | FileCheck %s --check-prefix=CHECK-LLVM
++// RUN: kgen -emit=asm --align-functions=64 %s | FileCheck %s --check-prefix=CHECK-ASM
++// RUN: kgen -emit=object --align-functions=64 %s -o %t
++// RUN: llvm-objdump %t -t | FileCheck %s --check-prefix=CHECK-OBJ
++
++// COM: without the option a function keeps the target's own alignment, and
++// COM: the second of two small ones follows the first within a cache line.
++// RUN: kgen -emit=llvm %s | FileCheck %s --check-prefix=CHECK-PLAIN
++// RUN: kgen -emit=asm %s | FileCheck %s --check-prefix=CHECK-PLAIN-ASM
++// RUN: kgen -emit=object %s -o %t
++// RUN: llvm-objdump %t -t | FileCheck %s --check-prefix=CHECK-PLAIN-OBJ
++
++// COM: one byte asks for nothing.
++// RUN: kgen -emit=asm --align-functions=1 %s | FileCheck %s --check-prefix=CHECK-PLAIN-ASM
++
++// COM: the greatest value it takes is a page.
++// RUN: kgen -emit=llvm --align-functions=4096 %s | FileCheck %s --check-prefix=CHECK-MOST
++
++// COM: a value that is not a power of two, is too large or is not a number
++// COM: is refused (`mojo build` says why:
++// COM: mojo-integration/mojo_build_align_functions.mojo).
++// RUN: not kgen -emit=llvm --align-functions=48 %s
++// RUN: not kgen -emit=llvm --align-functions=0 %s
++// RUN: not kgen -emit=llvm --align-functions=8192 %s
++// RUN: not kgen -emit=llvm --align-functions=-64 %s
++// RUN: not kgen -emit=llvm --align-functions=cache %s
++
++// CHECK-LLVM: define {{.*}} @first({{.*}}){{.*}} align 64
++// CHECK-LLVM: define {{.*}} @second({{.*}}){{.*}} align 64
++
++// CHECK-ASM: .p2align 6
++// CHECK-ASM-NEXT: .type first,@function
++// CHECK-ASM: .p2align 6
++// CHECK-ASM-NEXT: .type second,@function
++
++// COM: the symbol table gives each function's offset in its section.
++// CHECK-OBJ-DAG: {{^0+ .* F \.text.* first$}}
++// CHECK-OBJ-DAG: {{^0+40 .* F \.text.* second$}}
++
++// CHECK-PLAIN-NOT: align 64
++// CHECK-PLAIN-ASM-NOT: .p2align 6
++// CHECK-PLAIN-ASM: .prefalign
++// CHECK-PLAIN-ASM-NOT: .p2align 6
++// CHECK-PLAIN-OBJ-NOT: {{^0+40 .* F \.text.* second$}}
++
++// CHECK-MOST: define {{.*}} @first({{.*}}){{.*}} align 4096
++// CHECK-MOST: define {{.*}} @second({{.*}}){{.*}} align 4096
++
++kgen.generator export @first(%arg: f32) -> f32 {
++  hlcf.return %arg : f32
++}
++
++kgen.generator export @second(%arg: f64) -> f64 {
++  hlcf.return %arg : f64
++}
+diff --git a/Mojo/test/mojo-integration/mojo_build_align_functions.mojo b/Mojo/test/mojo-integration/mojo_build_align_functions.mojo
+new file mode 100644
+index 0000000000000000000000000000000000000000..235cc89972351d3e78243fc6c1cd14edb4f09b3d
+--- /dev/null
++++ b/Mojo/test/mojo-integration/mojo_build_align_functions.mojo
+@@ -0,0 +1,73 @@
++# ===----------------------------------------------------------------------=== #
++# Copyright (c) 2026, Modular Inc. All rights reserved.
++#
++# Licensed under the Apache License v2.0 with LLVM Exceptions:
++# https://llvm.org/LICENSE.txt
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ===----------------------------------------------------------------------=== #
++
++# REQUIRES: x86_64-linux
++# COM: `--align-functions` starts every function of the program, the library's
++# COM: among them, at a multiple of the bytes it names: in the assembly no
++# COM: function is left with the target's own alignment, and in the LLVM IR
++# COM: no definition is without the one asked for.
++# RUN: %mojo-build %s --emit=asm --align-functions=64 -o - | FileCheck %s
++# RUN: %mojo-build %s --emit=llvm --align-functions=64 -o %t.ll
++# RUN: grep "^define " %t.ll | FileCheck %s --check-prefix=CHECK-LLVM
++# RUN: grep "^define " %t.ll | not grep -v " align 64 "
++
++# COM: so do the functions a sanitizer adds to the program.
++# RUN: %mojo-build-asan %s --emit=asm --align-functions=64 -o - | FileCheck %s
++
++# COM: an object made without the option is not taken from the cache for a
++# COM: build with it, nor the other way about.
++# RUN: %mojo-build %s --emit=asm -o - | FileCheck %s --check-prefix=CHECK-PLAIN
++# RUN: %mojo-build %s --emit=asm --align-functions=64 -o - | FileCheck %s
++# RUN: %mojo-build %s --emit=asm -o - | FileCheck %s --check-prefix=CHECK-PLAIN
++
++# COM: the program runs, built and under the JIT, whose linker takes a page
++# COM: at most: the option's greatest value.
++# RUN: %mojo-build %s --align-functions=64 -o %t
++# RUN: %t | FileCheck %s --check-prefix=CHECK-OUT
++# RUN: %mojo --align-functions=64 %s | FileCheck %s --check-prefix=CHECK-OUT
++# RUN: %mojo --align-functions=4096 %s | FileCheck %s --check-prefix=CHECK-OUT
++
++# COM: a value that is not a power of two, is more than a page or is not a
++# COM: number is refused.
++# RUN: not %mojo-build %s --align-functions=48 -o %t 2>&1 | FileCheck %s --check-prefix=CHECK-BAD -DVALUE=48
++# RUN: not %mojo-build %s --align-functions=0 -o %t 2>&1 | FileCheck %s --check-prefix=CHECK-BAD -DVALUE=0
++# RUN: not %mojo-build %s --align-functions=8192 -o %t 2>&1 | FileCheck %s --check-prefix=CHECK-BAD -DVALUE=8192
++# RUN: not %mojo-build %s --align-functions=cache -o %t 2>&1 | FileCheck %s --check-prefix=CHECK-BAD -DVALUE=cache
++# RUN: not %mojo --align-functions=8192 %s 2>&1 | FileCheck %s --check-prefix=CHECK-BAD -DVALUE=8192
++
++# CHECK-NOT: .prefalign
++# CHECK: .p2align 6
++# CHECK-NEXT: .type {{.*}},@function
++# CHECK-NOT: .prefalign
++
++# CHECK-LLVM: define {{.*}} align 64
++
++# CHECK-PLAIN-NOT: .p2align 6
++# CHECK-PLAIN: .prefalign
++# CHECK-PLAIN-NOT: .p2align 6
++
++# CHECK-OUT: 4950
++
++# CHECK-BAD: invalid align-functions '[[VALUE]]', expected a power of two no greater than 4096
++
++
++@no_inline
++def total(n: Int) -> Int:
++    var sum = 0
++    for i in range(n):
++        sum += i
++    return sum
++
++
++def main():
++    print(total(100))
+diff --git a/Mojo/tools/mojo/Common/TargetOptions.td b/Mojo/tools/mojo/Common/TargetOptions.td
+index 3522ede83731dea6ad60e19964fdf76a03200316..c9255c480bb3e4a3d57dbc72f441e5ebbc921c3b 100644
+--- a/Mojo/tools/mojo/Common/TargetOptions.td
++++ b/Mojo/tools/mojo/Common/TargetOptions.td
+@@ -81,4 +81,12 @@ defm relocation_model: CommandOptionHidden<["--", "-"], "relocation-model",
+            "(default), `dynamic-no-pic`, `ropi`, `rwpi`, `ropi-rwpi`.">>,
+   MarshallingInfoString<TargetArg<"relocationModel">>;
+ 
++defm align_functions : CommandOption<["--", "-"], "align-functions",
++  TargetOptionGroup, MetaVarName<"BYTES">,
++  HelpText<"Starts every function at a multiple of the given number of bytes, "
++           "a power of two no greater than 4096 (like Clang's "
++           "`-falign-functions`). Defaults to the target's own function "
++           "alignment.">>,
++  MarshallingInfoString<TargetArg<"alignFunctions">>;
++
+ #endif // KGEN_TOOLS_MOJO_COMMON_TARGETOPTIONS_TD

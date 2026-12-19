@@ -50,10 +50,10 @@ tests:
         - toolchain-check.sh
 
 about:
-  summary: Mojo 1.2.0 with mojo-http's compiler and standard-library patches (not a release of Modular)
+  summary: Mojo 1.3.0 with mojo-http's compiler and standard-library patches (not a release of Modular)
   description: |
     The Mojo compiler, runtime libraries and standard library built from
-    Modular's source at mojo/v1.2.0 with the patches of mojo-http's
+    Modular's source at mojo/v1.3.0 with the patches of mojo-http's
     toolchain/ applied, as `mojo-patched`. The manifest in
     opt/mojo-http-toolchain/share/mojo-http-toolchain names the revision,
     the patches and the validated build.

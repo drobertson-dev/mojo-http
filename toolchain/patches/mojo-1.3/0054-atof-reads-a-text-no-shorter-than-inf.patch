@@ -1,0 +1,41 @@
+diff --git a/Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo b/Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo
+index bb6f97d24451676e9388d5889e95894cada105d3..7430be80cc9154efa4b831363503ec8158014032 100644
+--- a/Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo
++++ b/Mojo/stdlib/std/collections/string/_parsing_numbers/parsing_floats.mojo
+@@ -816,6 +816,10 @@ def _is_inf(stripped: StringSpan) -> Bool:
+     comptime `f` = Byte(ord("f"))
+     comptime `t` = Byte(ord("t"))
+     comptime `y` = Byte(ord("y"))
++    # "in" (what is left of "inf" once the "f" suffix is stripped) or
++    # "infinity": nothing shorter is read.
++    if stripped.byte_length() != 2 and stripped.byte_length() != 8:
++        return False
+     var ptr = stripped.as_bytes().unsafe_ptr()
+     var in_start = (ptr.unsafe_offset(0)[] | _ascii_lower == `i`) and (
+         ptr.unsafe_offset(1)[] | _ascii_lower == `n`
+diff --git a/Mojo/stdlib/test/collections/string/test_atof.mojo b/Mojo/stdlib/test/collections/string/test_atof.mojo
+index aa210ba3ea98d92ba63cb7d85f9e8a99ce4a4ca2..1c6167b4c71f686a78c3c31ecdef187449a63fe7 100644
+--- a/Mojo/stdlib/test/collections/string/test_atof.mojo
++++ b/Mojo/stdlib/test/collections/string/test_atof.mojo
+@@ -103,6 +103,21 @@ def test_nan_and_inf() raises:
+     assert_true(isinf(atof("-infinity")))
+ 
+ 
++def test_texts_shorter_than_inf() raises:
++    """A sign, a lone letter or white space is no number, and is not read
++    past its end: each text is in an allocation of exactly its length, which
++    a sanitizer build watches."""
++    for text in ["-", "+", "+-", " ", "i", "I", "-i", "n", "f", "F"]:
++        var bytes = List[UInt8](capacity=text.byte_length())
++        for byte in text.as_bytes():
++            bytes.append(byte)
++        var exact = StringSlice(unsafe_from_utf8=Span(bytes))
++        with assert_raises():
++            _ = atof(exact)
++    assert_true(isinf(atof("in")))  # "inf" with its "f" taken for a suffix
++    assert_true(isinf(atof("INFINITY")))
++
++
+ def test_leading_decimal() raises:
+     """Test parsing with leading decimal point."""
+     assert_equal(atof(".123"), 0.123)

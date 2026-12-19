@@ -29,7 +29,7 @@ p.add_argument('--project', type=Path, default=ROOT / 'toolchain/fixtures/server
                help='Read inputs from this project snapshot (default current checkout)')
 p.add_argument('--extra', action='append', default=[],
                help='Additional probe stem (toolchain/probes)')
-p.add_argument('--mojo12-syntax', action='store_true',
+p.add_argument('--async-keywords', action='store_true',
                help='Rename coroutine keywords in copied fixtures, retaining input hashes')
 p.add_argument('--only', action='append', default=[], help='Run only named cases')
 p.add_argument('--run-args', action='append', default=[], metavar='CASE=ARGS',
@@ -61,8 +61,8 @@ shutil.copytree(ROOT / 'toolchain/fixtures/runtime', fixture / 'runtime')
 shutil.copytree(ROOT / 'toolchain/probes', fixture / 'probes')
 shutil.copy2(ROOT / 'toolchain/fixtures/tcp/echo_original.mojo', project / 'echo_original.mojo')
 syntax_migration = {}
-if a.mojo12_syntax:
-    migrate = runpy.run_path(str(ROOT / 'toolchain/checks/mojo12-syntax.py'))['migrate']
+if a.async_keywords:
+    migrate = runpy.run_path(str(ROOT / 'toolchain/checks/async-keywords.py'))['migrate']
     for path in sorted(work.rglob('*.mojo')):
         before = path.read_bytes()
         after = migrate(before.decode()).encode()

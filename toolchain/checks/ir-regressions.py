@@ -10,12 +10,10 @@ import subprocess
 import sys
 
 root = Path(__file__).resolve().parents[2]
-source = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE', root / 'build/toolchain/work/modular-1.2')).resolve(strict=True)
+source = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE', root / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
 p = argparse.ArgumentParser()
 p.add_argument('label')
 p.add_argument('--extra', type=Path, action='append', default=[])
-p.add_argument('--liveness', action='store_true',
-               help='Validate the 1.2 liveness evaluator entry point')
 a = p.parse_args()
 if not re.fullmatch(r'[a-zA-Z0-9_-]+', a.label):
     p.error('invalid result label')
@@ -32,9 +30,7 @@ for name, inp in cases:
     base = root / 'build/toolchain/results' / f'{a.label}-ir-{name}'
     if base.with_suffix('.mlir').exists():
         p.error('result label exists; choose a fresh label')
-    lowering = ('-lower-async-functions=use-liveness-frame-evaluation=true'
-                if a.liveness else '-lower-async-functions')
-    command = [str(opt), lowering, '-split-input-file', str(inp)]
+    command = [str(opt), '-lower-async-functions', '-split-input-file', str(inp)]
     with base.with_suffix('.mlir').open('wb') as out, base.with_suffix('.parse.log').open('wb') as err:
         parsed = subprocess.run(command, stdout=out, stderr=err, timeout=60, check=False)
     check_command = [str(check), str(inp), '--input-file=' + str(base.with_suffix('.mlir'))]

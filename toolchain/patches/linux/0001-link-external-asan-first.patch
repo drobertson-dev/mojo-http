@@ -1,7 +1,8 @@
 diff --git a/Mojo/tools/mojo/Build/mojo-build.cpp b/Mojo/tools/mojo/Build/mojo-build.cpp
+index 863214b39eae10b661af43ca4ee96cab68575c26..af55351366fd552c2d81ecddcc76bc085f70f594 100644
 --- a/Mojo/tools/mojo/Build/mojo-build.cpp
 +++ b/Mojo/tools/mojo/Build/mojo-build.cpp
-@@ -806,7 +806,16 @@
+@@ -544,7 +544,16 @@ static int linkOutput(LinkProduct product, const State &state,
        if (options.sharedLibasan)
          linkerArgs.emplace_back("-shared-libasan");
      } else {

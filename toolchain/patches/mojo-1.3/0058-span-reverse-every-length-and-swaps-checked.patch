@@ -1,0 +1,80 @@
+diff --git a/Mojo/stdlib/std/collections/list.mojo b/Mojo/stdlib/std/collections/list.mojo
+index 14e92b5f8b552a717041330c3db60b1d05e52d44..bdae2190c87bfff2fe9fe874bb0ff4d3e93a6c9e 100644
+--- a/Mojo/stdlib/std/collections/list.mojo
++++ b/Mojo/stdlib/std/collections/list.mojo
+@@ -1729,9 +1729,10 @@ struct List[T: AnyType, /](
+             This is useful because `swap(my_list[i], my_list[j])` cannot be
+             supported by Mojo, because a mutable alias may be formed.
+         """
+-        assert 0 <= elt_idx_1 < len(self) and 0 <= elt_idx_2 < len(self), (
++        debug_assert[assert_mode="safe"](
++            0 <= elt_idx_1 < len(self) and 0 <= elt_idx_2 < len(self),
+             "The indices provided to swap_elements must be within the range"
+-            " [0, len(List)-1]"
++            " [0, len(List)-1]",
+         )
+         Span(self).unsafe_swap_elements(elt_idx_1, elt_idx_2)
+ 
+diff --git a/Mojo/stdlib/std/collections/span.mojo b/Mojo/stdlib/std/collections/span.mojo
+index bd6acd2d8d1a8a1dfc0726b755309e9ed2b6e9bf..62103715a85c37be1975f43048ae40a9e0818cbd 100644
+--- a/Mojo/stdlib/std/collections/span.mojo
++++ b/Mojo/stdlib/std/collections/span.mojo
+@@ -813,7 +813,9 @@ struct Span[
+         Args:
+             other: The `Span` to copy all elements from.
+         """
+-        assert len(self) == len(other), "Spans must be of equal length"
++        debug_assert[assert_mode="safe"](
++            len(self) == len(other), "Spans must be of equal length"
++        )
+         # For trivial types, unsafe_uninit_copy_n is a single memcpy (no destroy
+         # needed). For non-trivial types, we keep the single-pass assignment
+         # loop rather than unsafe_destroy_n + unsafe_uninit_copy_n, which would
+@@ -1003,7 +1005,7 @@ struct Span[
+             If a or b are larger than the length of the span.
+         """
+         var length = len(self)
+-        if a > length or b > length:
++        if a < 0 or a >= length or b < 0 or b >= length:
+             raise Error(
+                 "index out of bounds (length: ",
+                 length,
+diff --git a/Mojo/stdlib/test/collections/test_span.mojo b/Mojo/stdlib/test/collections/test_span.mojo
+index f980678f88f1357748c86adfde8cda48e75ad9cc..6b9fddbbf5008770f9fd1662a9fd551100566ff1 100644
+--- a/Mojo/stdlib/test/collections/test_span.mojo
++++ b/Mojo/stdlib/test/collections/test_span.mojo
+@@ -337,6 +337,34 @@ def test_merge() raises:
+     assert_equal(b, [0, 5, 10])
+ 
+ 
++def test_reverse_every_length() raises:
++    """Every length from none to several vector blocks, between two
++    elements that must stay as they are: a length that leaves one pair
++    after the vector loops, or none, is reversed like any other, and a single
++    element is left alone with its neighbours."""
++
++    def _every_length[D: DType]() raises:
++        for n in range(80):
++            var l = List[Scalar[D]](capacity=n + 2)
++            l.append(Scalar[D](201))
++            for i in range(n):
++                l.append(Scalar[D]((i * 7 + 3) % 200))
++            l.append(Scalar[D](202))
++            Span(l)[1 : n + 1].reverse()
++            assert_equal(l[0], Scalar[D](201))
++            assert_equal(l[n + 1], Scalar[D](202))
++            for i in range(n):
++                assert_equal(l[1 + i], Scalar[D](((n - 1 - i) * 7 + 3) % 200))
++
++    _every_length[DType.uint8]()
++    _every_length[DType.int16]()
++    _every_length[DType.uint32]()
++    _every_length[DType.int64]()
++    _every_length[DType.uint128]()
++    _every_length[DType.float32]()
++    _every_length[DType.float64]()
++
++
+ def test_reverse() raises:
+     def _test_dtype[D: DType]() raises:
+         var forward: Array[Scalar[D], 11] = [

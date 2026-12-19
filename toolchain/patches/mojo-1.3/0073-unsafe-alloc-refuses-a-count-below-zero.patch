@@ -1,0 +1,17 @@
+diff --git a/Mojo/stdlib/std/memory/alloc.mojo b/Mojo/stdlib/std/memory/alloc.mojo
+index e000493cda3101ea9a63f79bf965c7c9d9ad3cb3..9ff9208beabe19aa87bc071316c0d893d33d1cc1 100644
+--- a/Mojo/stdlib/std/memory/alloc.mojo
++++ b/Mojo/stdlib/std/memory/alloc.mojo
+@@ -921,8 +921,11 @@ def unsafe_alloc[
+     )
+     # The byte count is a product. One that passes the largest `Int` wraps,
+     # and the storage would be smaller than `count` elements.
++    # (A count below zero is refused here too, not only by the
++    # `debug_assert` above, which a default build does not keep: its
++    # product can wrap to a small positive byte count.)
+     comptime if size_of_t > 1:
+-        if unlikely(count > Int.max // size_of_t):
++        if unlikely(count < 0 or count > Int.max // size_of_t):
+             abort("alloc: the elements are more bytes than can be allocated")
+     var pointer = _malloc[T](size_of_t * count, alignment=alignment)
+     if unlikely(not pointer):

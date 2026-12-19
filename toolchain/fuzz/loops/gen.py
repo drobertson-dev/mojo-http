@@ -87,7 +87,7 @@ class G:
         w = self.effects(vis, r.randrange(2), depth + 1, False)
         self.emit(f'hlcf.if {r.choice(self.bools)} {{'); self.ind += 1
         w2 = self.effects(vis + w, r.randrange(2), depth + 1, False)
-        self.emit(f'lit.try.raise "{lab}" {r.choice(vis + w + w2)} : {T}'); self.ind -= 1
+        self.emit(f'lit.try.raise "{lab}" handler 0 {r.choice(vis + w + w2)} : {T}'); self.ind -= 1
         self.emit('} else {'); self.ind += 1; self.emit('hlcf.yield'); self.ind -= 1; self.emit('}')
         self.emit(f'lit.try.yield {r.choice(vis + w)} : {T}'); self.ind -= 1
         e = self.fresh('e')
@@ -187,7 +187,7 @@ class G:
         self.emit(f'hlcf.if {done} {{'); self.ind += 1
         lead = self.effects(vis + pre + tpre, r.randrange(3), 1, True)
         c1, c2 = r.choice(vis + pre + tpre + lead), r.choice(vis + pre + tpre + lead)
-        self.emit(f'lit.try.raise "{tl}" {c1}, {c2} : {T}, {T}'); self.ind -= 1
+        self.emit(f'lit.try.raise "{tl}" handler 0 {c1}, {c2} : {T}, {T}'); self.ind -= 1
         self.emit('} else {'); self.ind += 1; self.emit('hlcf.yield'); self.ind -= 1; self.emit('}')
         self.emit(f'lit.try.yield {sel}, {ctr} : {T}, {T}'); self.ind -= 1
         ea, eb = self.fresh('ea'), self.fresh('eb')

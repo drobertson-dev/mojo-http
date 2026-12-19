@@ -1,0 +1,70 @@
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+index 6cc24347355037cee8e631fd32b89bbe74cca83c..1ac675155853f179d0d51eef74b79202595c6a85 100644
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -244,6 +244,8 @@ void LowerAsyncBuildContext::takeSlicedFirstStateFrom(FuncOp hotRamp,
+   };
+   DenseMap<Operation *, VisitedState> visited;
+   DenseSet<Operation *> reachable;
++  // The return that ends the ramp after a suspension, by suspension.
++  SmallVector<std::pair<Operation *, Operation *>> returnsAfterSuspensions;
+   paths.push_back({&hotRamp.getBodyRegion().front().front(), false});
+   while (!paths.empty()) {
+     std::pair<Operation *, bool> c = paths.pop_back_val();
+@@ -276,6 +278,7 @@ void LowerAsyncBuildContext::takeSlicedFirstStateFrom(FuncOp hotRamp,
+             reachable.insert(&op);
+           end = HLCF::ReturnOp::create(builder);
+           reachable.insert(end);
++          returnsAfterSuspensions.push_back({suspendOp, end});
+           if (end->getNextNode())
+             paths.push_back({end->getNextNode(), true});
+         }
+@@ -308,6 +311,15 @@ void LowerAsyncBuildContext::takeSlicedFirstStateFrom(FuncOp hotRamp,
+       }
+     }
+   }
++  // A suspension is given its return the first time a path comes to it,
++  // whether or not that path has suspended before, in case a path that has
++  // not comes later. Where none does, the suspension is not part of the ramp
++  // and is erased below; its return must go with it, or it is left behind
++  // as a second terminator after the return of the suspension before it.
++  for (auto [suspension, end] : returnsAfterSuspensions)
++    if (!reachable.contains(suspension))
++      reachable.erase(end);
++
+   SmallVector<Operation *> deleteMe;
+   SmallVector<Region *> removalRegions;
+   SmallVector<Region *> regions;
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index 1dfbe9b1be1e8c2d6b201e00da5866881824f247..e69d0b54a5fd5deb5f96b5e89c6591ecf8cf2cdf 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1761,3 +1761,28 @@ kgen.func @trigger_trigger_branchy(%arg0: i1, %arg1: index) {
+ }
+ 
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++  // A coroutine that is awaited and also called gets its hot ramp by slicing.
++  // The ramp ends after the first suspension: the second is not part of it,
++  // and neither is the return that was made for it.
++  // CHECK-LABEL: kgen.func @two_suspensions_hot_ramp(
++  // CHECK: hlcf.return
++  // CHECK-NEXT: }
++  kgen.func @two_suspensions(%value: index) async -> index {
++    co.suspend (%hdl) { co.suspend.end }
++    co.suspend (%hdl) { co.suspend.end }
++    hlcf.return %value : index
++  }
++  kgen.func @outer(%value: index) async -> index {
++    %result = co.hot_invoke[(index) async -> index: @two_suspensions](%value)
++    hlcf.return %result : index
++  }
++  kgen.func @entry(%value: index) {
++    %root = co.invoke[(index) async -> index: @outer](%value)
++    %cold = co.invoke[(index) async -> index: @two_suspensions](%value)
++    hlcf.return
++  }
++}

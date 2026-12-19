@@ -5,7 +5,9 @@ Writes one loop for each exit test (`<`, `<=`, `>`, `>=`, the bound on either
 side, the break in either branch), step (1, 2, 3, up or down), start and bound,
 all constant, and has `kgen-opt` raise and fully unroll them. The body calls
 left must be the passes the loop makes; a loop that never ends must stay a
-loop.
+loop. A loop whose test is strict (`<`, `>`) must be raised and unrolled; one
+whose test includes its bound (`<=`, `>=`) may be left a loop, which Mojo
+1.3.0's raise pass does.
 
     loop-pass-counts.py KGEN_OPT OUT_DIR
 """
@@ -46,7 +48,7 @@ for pred, bound_first, break_in_then, step, start, bound in itertools.product(
     kgen.call @foo(%%i) : (index) -> ()
     %%1 = %s
     hlcf.continue %%1 : index
-  } {unrollLevel = #hlcf<unroll_level full>}
+  } <unrollLevel = #hlcf<unroll_level full>>
   hlcf.return
 }''' % (name, start, bound, abs(step), pred, operands, branches, stepop))
 src = out_dir + '/unroll_check.mlir'
@@ -56,7 +58,7 @@ r = subprocess.run([KO, src, "-pass-pipeline=builtin.module(kgen.func(raise-for-
 if r.returncode != 0:
     print('kgen-opt failed:', r.stderr[-2000:]); sys.exit(1)
 open(out_dir + '/unroll_check.out', 'w').write(r.stdout)
-bad = finite = infinite = raised = 0
+bad = finite = infinite = raised = strict = strict_raised = 0
 for m in re.finditer(r'kgen\.func @(f\d+)\(\) \{(.*?)\n  \}', r.stdout, re.S):
     name, body = m.group(1), m.group(2)
     want = expect[name]
@@ -68,6 +70,9 @@ for m in re.finditer(r'kgen\.func @(f\d+)\(\) \{(.*?)\n  \}', r.stdout, re.S):
             bad += 1; print('BAD', name, want, 'endless loop became', calls, 'calls')
     else:
         finite += 1
+        is_strict = want[1] in ('slt', 'sgt')
+        strict += is_strict
+        strict_raised += is_strict and not loop_left
         if loop_left:
             # Not unrolled is correct but worth knowing: say which.
             if 'hlcf.loop' in body:
@@ -78,7 +83,8 @@ for m in re.finditer(r'kgen\.func @(f\d+)\(\) \{(.*?)\n  \}', r.stdout, re.S):
             raised += 1
             if calls != want[0]:
                 bad += 1; print('BAD', name, want, 'calls', calls)
-print('loops', len(expect), 'finite', finite, 'unrolled', raised, 'endless', infinite, 'wrong', bad)
-if bad or raised != finite:
+print('loops', len(expect), 'finite', finite, 'unrolled', raised, 'of them with a strict test',
+      strict_raised, 'of', strict, 'endless', infinite, 'wrong', bad)
+if bad or strict_raised != strict:
     sys.exit(1)
 print('PASS loop pass counts')

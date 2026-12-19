@@ -130,8 +130,8 @@ class G:
             tl = lambda vs: f'({", ".join(vs)} : {", ".join([T] * len(vs))})' if vs else '()'
             self.emit(f'hlcf.for.yield [induction_var ({nx} : {T})] [retvals {tl(rv)}] [iterargs {tl(ov)}]')
         self.ind -= 1
-        attr = r.choice(['', '', '', ' {unrollLevel = #hlcf<unroll_level full>}', ' {unrollLevel = #hlcf<unroll_level full>}',
-                         ' {unrollLevel = #hlcf<unroll_level 2>}', ' {unrollLevel = #hlcf<unroll_level 3>}', ' {unrollLevel = #hlcf<unroll_level 4>}'])
+        attr = r.choice(['', '', '', ' <unrollLevel = #hlcf<unroll_level full>>', ' <unrollLevel = #hlcf<unroll_level full>>',
+                         ' <unrollLevel = #hlcf<unroll_level 2>>', ' <unrollLevel = #hlcf<unroll_level 3>>', ' <unrollLevel = #hlcf<unroll_level 4>>'])
         self.emit('}' + attr)
         self.depth -= 1
         return [res] if nres == 1 else [f'{res}#{i}' for i in range(nres)]

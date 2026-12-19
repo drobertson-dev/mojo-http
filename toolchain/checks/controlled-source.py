@@ -19,7 +19,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-CHECKOUT = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE', ROOT / 'build/toolchain/work/modular-1.2')).resolve(strict=True)
+CHECKOUT = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE', ROOT / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
 BINS = CHECKOUT / 'bazel-bin'
 p = argparse.ArgumentParser()
 p.add_argument('label')
@@ -59,6 +59,14 @@ def fingerprint():
              f'Mojo/libKGENCompilerRTShared.{suffix}',
              f'Support/libMSupportGlobals.{suffix}',
              f'AsyncRT/libAsyncRTRuntimeGlobals.{suffix}',
+             # The shared libraries the compiler and its tools are linked
+             # against (the runtime library loads the first of them too).
+             f'bazel/internal/libLLVMSupport.{suffix}',
+             f'bazel/internal/libMLIR.{suffix}',
+             f'external/+llvm_configure+llvm-project/llvm/libLLVM.{suffix}',
+             f'external/+llvm_configure+llvm-project/clang/libclangBasic.{suffix}',
+             f'Mojo/libKGENPassCLOptions.{suffix}',
+             f'MLRT/libMDriverCompilation.{suffix}',
              'external/+llvm_configure+llvm-project/llvm/FileCheck']
     files = {}
     for relative in fixed:

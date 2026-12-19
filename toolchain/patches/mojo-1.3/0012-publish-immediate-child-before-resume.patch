@@ -1,0 +1,344 @@
+diff --git a/Mojo/include/Mojo/TransformUtils/AsyncUtils.h b/Mojo/include/Mojo/TransformUtils/AsyncUtils.h
+index 750d8c05bb0cb04cb7e129b31a3fc1a4693381c0..651449c12f5a636f29455cd7851657d2171359c5 100644
+--- a/Mojo/include/Mojo/TransformUtils/AsyncUtils.h
++++ b/Mojo/include/Mojo/TransformUtils/AsyncUtils.h
+@@ -14,8 +14,16 @@
+ #ifndef KGEN_TRANSFORMUTILS_ASYNCUTILS_H
+ #define KGEN_TRANSFORMUTILS_ASYNCUTILS_H
+ 
++namespace M::KGEN::CO {
++class AwaitOp;
++}
++
+ namespace M::KGEN {
+ 
++/// Expand await after its child handle exists. A tail transfer is valid when
++/// the enclosing coroutine uses only a cold ramp and a void resume entry.
++void lowerAwait(CO::AwaitOp op, bool tailTransfer = false);
++
+ /// An AsyncContinuationField represents a slot in the continuation data
+ /// structure of a coroutine. Multiple passes depend on the layout of this data
+ /// structure so we store its definition in a shared location.
+diff --git a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+index de3ab194c06c00021145f8bed601f3360e7622b3..4ffa937401d03f2e456ad1b766a9acdad1654fcd 100644
+--- a/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
++++ b/Mojo/lib/Transforms/LowerAsyncFunctions.cpp
+@@ -1251,8 +1251,119 @@ void LowerAsyncBuildContext::preprocessAsyncFunction(
+   });
+ }
+ 
++/// Conservatively identify a return reachable before a direct suspension.
++/// Calls are not barriers here: an awaited callee may complete immediately.
++static bool canReturnBeforeSuspending(FuncOp function) {
++  if (function.getBodyRegion().empty())
++    return true;
++  SmallVector<Operation *> pending;
++  DenseSet<Operation *> visited;
++  pending.push_back(&function.getBodyRegion().front().front());
++  auto addTargets = [&](ArrayRef<HLCF::ControlFlowTarget> targets,
++                        Operation *parent) {
++    for (auto target : targets) {
++      if (target.index.has_value())
++        pending.push_back(&parent->getRegion(*target.index).front().front());
++      else if (Operation *next = parent->getNextNode())
++        pending.push_back(next);
++    }
++  };
++  while (!pending.empty()) {
++    Operation *current = pending.pop_back_val();
++    while (current && visited.insert(current).second) {
++      if (isa<ReturnOp>(current))
++        return true;
++      if (isa<SuspendOp, UnreachableOp>(current))
++        break;
++      SmallVector<HLCF::ControlFlowTarget> targets;
++      SmallVector<Attribute> operands(current->getNumOperands(), Attribute());
++      if (auto node = dyn_cast<HLCF::ControlFlowNode>(current)) {
++        node.getEntryTargets(operands, targets);
++        addTargets(targets, node);
++        break;
++      }
++      if (auto end = dyn_cast<HLCF::ControlFlowTerminator>(current)) {
++        end.getBranchTargets(operands, targets);
++        addTargets(targets, HLCF::getParentNode(end));
++        break;
++      }
++      current = current->getNextNode();
++    }
++  }
++  return false;
++}
++
++/// A hot ramp returns its handle only after executing the first state. That
++/// protocol cannot publish a possibly-immediate child's handle before its
++/// completion callback resumes the parent. Use the existing create-then-resume
++/// protocol for such callees and conservatively for their callers. The latter
++/// prevents an immediate grandchild from reentering an unpublished hot parent.
++static void lowerPossiblyImmediateInvokes(ModuleOp module) {
++  DenseSet<SymbolRefAttr> coldOnly;
++  auto symbolOf = [](FuncOp function) -> SymbolRefAttr {
++    return FlatSymbolRefAttr::get(function.getSymNameAttr());
++  };
++  for (FuncOp function : module.getOps<FuncOp>()) {
++    if (!function.isAsync())
++      continue;
++    bool needsCold = canReturnBeforeSuspending(function);
++    // An existing ordinary await may synchronously transfer to a child whose
++    // creation happened outside this function, so its callee is not known here.
++    function.walk([&](ResumeOp) { needsCold = true; });
++    if (needsCold)
++      coldOnly.insert(symbolOf(function));
++  }
++  bool changed;
++  do {
++    changed = false;
++    for (FuncOp function : module.getOps<FuncOp>()) {
++      SymbolRefAttr symbol = symbolOf(function);
++      if (!function.isAsync() || coldOnly.contains(symbol))
++        continue;
++      function.walk([&](Operation *op) {
++        SymbolRefAttr callee;
++        if (auto hot = dyn_cast<HotInvokeOp>(op))
++          callee = hot.getCalleeSymbol();
++        else if (auto cold = dyn_cast<InvokeOp>(op))
++          callee = cold.getCalleeSymbol();
++        if (callee && coldOnly.contains(callee))
++          changed |= coldOnly.insert(symbol).second;
++      });
++    }
++  } while (changed);
++
++  SmallVector<HotInvokeOp> calls;
++  module.walk([&](HotInvokeOp op) {
++    if (coldOnly.contains(op.getCalleeSymbol()))
++      calls.push_back(op);
++  });
++  for (HotInvokeOp op : calls) {
++    ImplicitLocOpBuilder b(op.getLoc(), OpBuilder(op));
++    auto signature =
++        cast<FuncTypeGeneratorType>(op.getCallee().getType()).getBody();
++    SmallVector<Value> args, slots;
++    for (auto [value, convention] :
++         llvm::zip(op.getCalleeOperands(), signature.getArgConventions())) {
++      if (convention == ArgConvention::ByRefError ||
++          convention == ArgConvention::ByRefResult)
++        slots.push_back(value);
++      else
++        args.push_back(value);
++    }
++    // The function ABI puts error before result; await takes result then error.
++    std::reverse(slots.begin(), slots.end());
++    Value child = InvokeOp::create(b, CO::CoroutineType::get(b.getContext()),
++                                   op.getCallee(), args);
++    auto await = AwaitOp::create(b, op.getResultTypes(), child, slots);
++    op.replaceAllUsesWith(await.getResults());
++    lowerAwait(await, /*tailTransfer=*/true);
++    op.erase();
++  }
++}
++
+ void LowerAsyncFunctionsPass::runOnOperation() {
+   ModuleOp module = getOperation();
++  lowerPossiblyImmediateInvokes(module);
+   TargetInfoAttr targetInfo = lookupTargetInfo(module);
+   if (!targetInfo) {
+     mlir::emitError(module.getLoc(),
+diff --git a/Mojo/lib/Transforms/LowerClosures.cpp b/Mojo/lib/Transforms/LowerClosures.cpp
+index ad59c1d102d4794f6358bc387c6aacf84bf2a853..93127aa226e3026779c97658a4009475f0a83bea 100644
+--- a/Mojo/lib/Transforms/LowerClosures.cpp
++++ b/Mojo/lib/Transforms/LowerClosures.cpp
+@@ -16,6 +16,7 @@
+ #include "Mojo/POPDialect/POPDialect.h"
+ #include "Mojo/POPDialect/POPOps.h"
+ #include "Mojo/POPDialect/POPTypes.h"
++#include "Mojo/TransformUtils/AsyncUtils.h"
+ #include "Support/Compiler/OperationUtils.h"
+ #include "Support/DebugInfoDialect/IR/DebugInfoAttrs.h"
+ #include "Support/Threading/Shared.h"
+@@ -150,7 +151,7 @@ static void lowerAsyncExecute(FuncOp parent, CO::ExecuteOp op,
+ //===----------------------------------------------------------------------===//
+ 
+ /// Codegen `co.await` into its `co` dialect constituents:
+-static void lowerAwait(CO::AwaitOp op) {
++void M::KGEN::lowerAwait(CO::AwaitOp op, bool tailTransfer) {
+   MLIRContext *ctx = op.getContext();
+   ImplicitLocOpBuilder b(op.getLoc(), OpBuilder(op));
+   if (op.getNumOperands() > 1)
+@@ -172,7 +173,10 @@ static void lowerAwait(CO::AwaitOp op) {
+   POP::StoreOp::create(b, resumeFn, resumeFnPtr);
+   POP::StoreOp::create(b, parent, parentPtr);
+   Value curResume = CO::ResumeOp::create(b, signatureType, op.getCoroutine());
+-  CallIndirectOp::create(b, TypeRange(), curResume, op.getCoroutine());
++  auto transfer =
++      CallIndirectOp::create(b, TypeRange(), curResume, op.getCoroutine());
++  if (tailTransfer)
++    transfer.setTailKind(TailKind::MustTail);
+   CO::SuspendEndOp::create(b);
+ 
+   b.setInsertionPointAfter(suspend);
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index 9c36a2a0979b370f97d0b1912a9a840ec6c82e47..1dfbe9b1be1e8c2d6b201e00da5866881824f247 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -1135,92 +1135,32 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
+ 
+ // -----
+ 
+-// COM: Simple Hot Ramp Function Generation, Hot only.
++// COM: A coroutine that may return before it suspends has no hot start.
+ 
+ module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+ 
+-// CHECK-LABEL: kgen.func @conditional_suspoint_hot_ramp
+-// CHECK-SAME: (%arg0: !kgen.generator<(!kgen.pointer<none>) -> ()>, %arg1: !kgen.pointer<none>, %arg2: i1, %arg3: index, %arg4: index, %arg5: !kgen.pointer<index>)
+-// CHECK-SAME:  -> !kgen.pointer<struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>)>> {
+-
+-// FRAME ALLOCATION: Frame space is the same as cold.
+-// CHECK-NEXT:  [[SIZE:%.*]] = kgen.param.constant: scalar<index> = <72>
+-// CHECK-NEXT:  [[ALIGN:%.*]] = kgen.param.constant: scalar<index> = <8>
+-// CHECK-NEXT:  [[CONT:%.*]] = pop.aligned_alloc [[ALIGN]], [[SIZE]] : <struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>, struct<(index)>, index, index)>>
+-
+-// STATE INIT
+-// CHECK-NEXT:  [[V1:%.*]] = kgen.param.constant: i32 = <0>
+-// CHECK-NEXT:  [[V2:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME0:]]]
+-// CHECK-NEXT:  pop.store [[V1]], [[V2]] : !kgen.pointer<i32>
++// One path of @conditional_suspoint returns without suspending. Started hot,
++// it would run to its end, completion callback included, before its caller
++// held its handle. So it gets a cold ramp only: the caller creates it, keeps
++// the handle in its own frame and sets the result slot, and only then
++// transfers to it, by a tail call.
++// CHECK-NOT: @conditional_suspoint_hot_ramp
++// CHECK-LABEL: kgen.func @conditional_suspoint_ramp(%arg0: i1, %arg1: index, %arg2: index)
++// CHECK: pop.aligned_alloc
++// CHECK: kgen.create_func_ptr{{.*}}@conditional_suspoint_resume
++// CHECK: hlcf.return
++// CHECK-NOT: @conditional_suspoint_hot_ramp
++// CHECK-LABEL: kgen.func @conditional_suspoint_resume
++// CHECK-NOT: @conditional_suspoint_hot_ramp
++// CHECK-LABEL: kgen.func @trigger_creation_resume
++// CHECK: [[CHILD:%.*]] = kgen.call @conditional_suspoint_ramp(
++// CHECK: pop.store [[CHILD]],
++// CHECK: co.suspend {
++// CHECK: kgen.call_indirect musttail {{%.*}}([[CHILD]])
++// CHECK-NEXT: co.suspend.end
++// CHECK: pop.aligned_free
++// CHECK-NOT: @conditional_suspoint_hot_ramp
+ 
+-// RESUME FNC INIT
+-// CHECK-NEXT:  [[V3:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME1:]]]
+-// CHECK-NEXT:  [[V4:%.*]] = kgen.create_func_ptr{{.*}}@conditional_suspoint_resume]
+-// CHECK-NEXT:  [[V5:%.*]] = pop.pointer.bitcast [[V4]]
+-// CHECK-NEXT:  pop.store [[V5]], [[V3]] : !kgen.pointer<pointer<none>>
+-
+-// STORE CALLBACK/CLOSURE STATE
+-// CHECK-NEXT:  [[W6:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME1 + 2]]]
+-// CHECK-NEXT:  pop.store %arg1, [[W6]] : !kgen.pointer<pointer<none>>
+-// CHECK-NEXT:  [[W7:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME1 + 1]]]
+-// CHECK-NEXT:  pop.store %arg0, [[W7]] : !kgen.pointer<(!kgen.pointer<none>) -> ()>
+-
+-// STORE ARG1
+-// CHECK-NEXT:  [[V6:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME7:]]]
+-// CHECK-NEXT:  pop.store %arg3, [[V6:%.*]] : !kgen.pointer<index>
+-
+-// STORE BY REF RESULT
+-// CHECK-NEXT:  [[V7:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME5:]]]
+-// CHECK-NEXT:  [[V8:%.*]] = pop.pointer.bitcast [[V7]]
+-// CHECK-NEXT:  pop.store %arg5, [[V8]] : !kgen.pointer<pointer<index>>
+-
+-// Bitcast Cont because ramp returns header type
+-// CHECK-NEXT: [[V13:%.*]] = pop.pointer.bitcast [[CONT]]
+-
+-// FIRST STATE
+-// CHECK-NEXT: [[COND:%.*]] = pop.cast_from_builtin %arg2 : i1 to !kgen.scalar<bool>
+-// CHECK-NEXT: hlcf.if [[COND]] {
+-// CHECK-NEXT:   pop.store %arg3, %arg5 : !kgen.pointer<index>
+-// CHECK-NEXT:   hlcf.yield
+-// CHECK-NEXT: } else {
+-
+-// T1 is Used Across suspension points; put it on frame
+-// CHECK-NEXT:   [[V14:%.*]] = index.add %arg4, %arg4
+-// CHECK-NEXT:   [[V15:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME9:]]]
+-// CHECK-NEXT:   pop.store [[V14]], [[V15]] : !kgen.pointer<index>
+-
+-// Check that the state is updated.
+-// CHECK-NEXT:   [[V18:%.*]] = kgen.param.constant: i32 = <1>
+-// CHECK-NEXT:   [[V19:%.*]] = kgen.struct.gep [[CONT]][0]
+-// CHECK-NEXT:   pop.store [[V18]], [[V19]] : !kgen.pointer<i32>
+-
+-// CHECK-NEXT:   hlcf.return [[V13]]
+-// CHECK-NEXT: }
+-// CHECK-NEXT: [[V9:%.*]] = pop.load %arg5 : !kgen.pointer<index>
+-// CHECK-NEXT: [[V10:%.*]] = index.add [[V9]], %arg3
+-
+-// Check that callback is invoked.
+-// This is needed because in this path a suspension point is not hit.
+-// CHECK-NEXT: kgen.call_indirect musttail %arg0(%arg1) : (!kgen.pointer<none>) -> ()
+-
+-// Direct Result value is stored in frame
+-// CHECK-NEXT: [[V11:%.*]] = kgen.struct.gep [[CONT]][[[#FRAME6:]]]
+-// CHECK-NEXT: [[V12:%.*]] = kgen.struct.gep [[V11]][0] : <struct<(index)>>
+-// CHECK-NEXT: pop.store [[V10]], [[V12]] : !kgen.pointer<index>
+-
+-// Return Coroutine
+-// CHECK-NEXT: hlcf.return [[V13]]
+-
+-// Verify that the hot resume has been stripped of the first state.
+-// CHECK-LABEL:  kgen.func @conditional_suspoint_resume
+-// CHECK-NEXT:   [[ARBITRARY_VALUE:%.*]] = kgen.param.constant: scalar<bool> = <#interp.uninitmem>
+-// CHECK-NEXT:   hlcf.if [[ARBITRARY_VALUE]] {
+-// CHECK-NEXT:   hlcf.yield
+-// CHECK-NEXT:   } else {
+-// CHECK-NEXT:   co.suspend {
+-// CHECK-NEXT:   co.suspend.end
+-// CHECK-NEXT:   }
+-// CHECK-NEXT:   [[V10:%.*]] = kgen.struct.gep %arg0[[[#FRAME9]]]
+ kgen.func @conditional_suspoint(%arg0: i1,
+                      %arg1: index,
+                      %arg2: index,
+@@ -1243,19 +1183,7 @@ kgen.func @conditional_suspoint(%arg0: i1,
+  hlcf.return %final : index
+ }
+ 
+-// CHECK-LABEL: kgen.func @trigger_creation_resume
+ kgen.func @trigger_creation(%arg0: i1, %arg1: index, %arg2: index, %__result__: !kgen.pointer<index> byref_result) async {
+-   // CHECK: co.suspend {
+-   // CHECK: [[V9:%.*]] = kgen.struct.gep %arg0[1]
+-   // CHECK-NEXT: [[V10:%.*]] = pop.load [[V9]] : !kgen.pointer<pointer<none>>
+-   // CHECK-NEXT: [[V11:%.*]] = pop.pointer.bitcast [[V10]] : !kgen.pointer<none> to !kgen.generator<(!kgen.pointer<none>) -> ()>
+-   // CHECK-NEXT: [[V12:%.*]] = pop.pointer.bitcast %arg0 : !kgen.pointer<struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>, struct<()>, pointer<struct<{{.*}}>>, i1, index, index)>> to !kgen.pointer<none>
+-   // CHECK-NEXT: kgen.call @conditional_suspoint_hot_ramp([[V11]], [[V12]], %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) :
+-   // CHECK-SAME: (!kgen.generator<(!kgen.pointer<none>) -> ()>, !kgen.pointer<none>, i1, index, index, !kgen.pointer<index>) -> !kgen.pointer<struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>)>>
+-   // CHECK-NEXT: kgen.struct.gep
+-   // CHECK-NEXT: pop.store
+-   // CHECK-NEXT: co.suspend.end
+-   // CHECK-NEXT: }
+    %coro = co.hot_invoke[(i1, index, index, !kgen.pointer<index> byref_result) async -> index: @conditional_suspoint](%arg0, %arg1, %arg2, %__result__)
+    hlcf.return
+ }
+@@ -1270,13 +1198,13 @@ kgen.func @trigger_trigger_creation(%arg0: i1, %arg1: index, %arg2: index, %__re
+ 
+ // -----
+ 
+-// COM: Reusable Resume Function. Both Starts Share One Layout
++// COM: Both cold and hot users of a possibly-immediate child use its cold frame.
+ 
+ module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
+ 
+-// A hot start stores every argument the cold frame slots, so the resume reads
+-// the same indices from either start and needs no bitcast to a wider type.
+-// CHECK-LABEL: @conditional_suspoint_resume(%arg0: !kgen.pointer<struct<(i32, pointer<none>, (!kgen.pointer<none>) -> (), pointer<none>, pointer<none>, pointer<none>, struct<(index)>, index, index, scalar<bool>)>>)
++// A caller that would have started the child hot creates it cold, so there is
++// one frame type and every state reads its arguments from the same slots.
++// CHECK-LABEL: @conditional_suspoint_resume(
+ kgen.func @conditional_suspoint(%arg0: !kgen.scalar<bool>,
+                      %arg1: index,
+                      %__result__: !kgen.pointer<index> byref_result) async -> index {
+@@ -1289,7 +1217,7 @@ kgen.func @conditional_suspoint(%arg0: !kgen.scalar<bool>,
+  } else {
+     %t1 = index.add %arg1, %arg1
+     // Anything after the first suspension point reads the argument from the
+-    // same slot the hot ramp stores it in.
++    // slot the cold ramp stores it in.
+     // CHECK:      co.suspend {
+     // CHECK-NEXT:   co.suspend.end
+     // CHECK-NEXT: }

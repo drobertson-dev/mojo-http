@@ -19,7 +19,7 @@ def gen(name, f):
     e(f'      %3:2 = lit.try "{lab}" -> {T}, {T} {{')
     e(f'        hlcf.if %1 {{')
     def raise_if(ind, cond, label, a, b):
-        e(f'{ind}hlcf.if {cond} {{'); e(f'{ind}  kgen.call @mark({a}) : ({T}) -> ()'); e(f'{ind}  lit.try.raise "{label}" {a}, {b} : {T}, {T}'); e(f'{ind}}} else {{'); e(f'{ind}  hlcf.yield'); e(f'{ind}}}')
+        e(f'{ind}hlcf.if {cond} {{'); e(f'{ind}  kgen.call @mark({a}) : ({T}) -> ()'); e(f'{ind}  lit.try.raise "{label}" handler 0 {a}, {b} : {T}, {T}'); e(f'{ind}}} else {{'); e(f'{ind}  hlcf.yield'); e(f'{ind}}}')
     def nested_try(ind, cond, a):
         e(f'{ind}%nt{len(L)}:2 = lit.try "{lab}" -> {T}, {T} {{')
         raise_if(ind + '  ', cond, lab, a, '%c9')
@@ -29,7 +29,7 @@ def gen(name, f):
     if f['lead_call']: e(f'          kgen.call @lead(%ctr) : ({T}) -> ()')
     if f['lead_raise']: raise_if('          ', '%g', lab, '%acc', '%c9')
     if f['lead_nested']: nested_try('          ', '%h', '%ctr')
-    e(f'          lit.try.raise "{lab}" %2, %ctr : {T}, {T}')
+    e(f'          lit.try.raise "{lab}" handler 0 %2, %ctr : {T}, {T}')
     e(f'        }} else {{'); e(f'          hlcf.yield'); e(f'        }}')
     e(f'        lit.try.yield %2, %ctr : {T}, {T}')
     e(f'      }} except (%a: {T}, %b: {T}) {{')

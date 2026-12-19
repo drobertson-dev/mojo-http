@@ -66,7 +66,7 @@ class G:
         if k == 'return':
             self.emit(f'hlcf.return {r.choice(vis)} : {T}')
         elif k == 'raise':
-            self.emit(f'lit.try.raise "{r.choice(self.tries)}" {r.choice(vis)} : {T}')
+            self.emit(f'lit.try.raise "{r.choice(self.tries)}" handler 0 {r.choice(vis)} : {T}')
         else:
             L = r.choice(self.loops[:-1])
             if L['label'] is None or any(M['label'] == L['label'] for M in self.loops[self.loops.index(L) + 1:]):
@@ -144,7 +144,7 @@ class G:
         w = self.effects(vis, r.randrange(3), depth + 1, allow_loop)
         self.emit(f'hlcf.if {r.choice(self.bools)} {{'); self.ind += 1
         w2 = self.effects(vis + w, r.randrange(2), depth + 1, False)
-        self.emit(f'lit.try.raise "{lab}" {r.choice(vis + w + w2)} : {T}'); self.ind -= 1
+        self.emit(f'lit.try.raise "{lab}" handler 0 {r.choice(vis + w + w2)} : {T}'); self.ind -= 1
         self.emit('} else {'); self.ind += 1; self.emit('hlcf.yield'); self.ind -= 1; self.emit('}')
         self.emit(f'lit.try.yield {r.choice(vis + w)} : {T}'); self.ind -= 1
         self.tries.pop(); del self.slots[ns:]
@@ -267,7 +267,7 @@ class G:
         n2 = len(self.slots)
         lead = self.effects(vis + pre + tpre, r.randrange(3), 1, True)
         cs = [r.choice(vis + pre + tpre + lead) for _ in range(nt)]
-        self.emit(f'lit.try.raise "{tl}" {", ".join(cs)} : {", ".join([T] * nt)}'); self.ind -= 1
+        self.emit(f'lit.try.raise "{tl}" handler 0 {", ".join(cs)} : {", ".join([T] * nt)}'); self.ind -= 1
         del self.slots[n2:]
         self.emit('} else {'); self.ind += 1
         if r.random() < 0.2: self.emit('debuginfo.line_table_loc')

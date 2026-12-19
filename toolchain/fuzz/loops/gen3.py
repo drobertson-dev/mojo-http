@@ -91,7 +91,7 @@ class G:
         conts = [nxt if k == iv else r.choice(bodyvis + rest) for k in range(nargs)]
         self.emit(f'hlcf.continue {", ".join(conts)} : {", ".join([T] * nargs)}')
         self.ind -= 1
-        attr = r.choice(['', '', ' {unrollLevel = #hlcf<unroll_level full>}', ' {unrollLevel = #hlcf<unroll_level 2>}', ' {unrollLevel = #hlcf<unroll_level 3>}'])
+        attr = r.choice(['', '', ' <unrollLevel = #hlcf<unroll_level full>>', ' <unrollLevel = #hlcf<unroll_level 2>>', ' <unrollLevel = #hlcf<unroll_level 3>>'])
         self.emit('}' + attr)
         self.depth -= 1
         if not nres: return r.choice(outer)

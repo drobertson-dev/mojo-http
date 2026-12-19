@@ -78,7 +78,7 @@ def parse_region_body(lines, pos, region):
                 r = Region(rargs); op.regions.append(r); op.kinds.append(kind)
                 pos = parse_region_body(lines, pos, r)
                 closing = lines[pos].strip()
-                if closing == '}' or re.match(r'^\}\s*\{unrollLevel[^{}]*\}$', closing):
+                if closing == '}' or re.match(r'^\}\s*(\{unrollLevel[^{}]*\}|<unrollLevel = (#hlcf<unroll_level \w+>|\w+)>)$', closing):
                     pos += 1; break
                 mm = re.match(r'\}\s*(else|except|then|finally)\s*(\(.*\))?\s*\{$', closing)
                 assert mm, (pos, closing)

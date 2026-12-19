@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen, gen2, gen3, interp
 GEN = gen
 
-B = os.environ.get('KGEN_OPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../build/toolchain/work/modular-1.2/bazel-bin/Mojo/tools/kgen-opt/kgen-opt'))
+B = os.environ.get('KGEN_OPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../build/toolchain/work/modular-1.3/bazel-bin/Mojo/tools/kgen-opt/kgen-opt'))
 OLD = os.environ.get('KGEN_OPT_OLD', B)
 PIPE = "builtin.module(kgen.func(raise-for-loops, lower-loops))"
 PIPE2 = "builtin.module(kgen.func(raise-for-loops, raise-for-loops, lower-loops))"

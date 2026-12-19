@@ -4,6 +4,98 @@ What each patch repairs and why each check exists
 ([the README](README.md) has the recipe and the checks). Paths are this
 repository's.
 
+## On Mojo 1.3.0
+
+The series moved from Mojo 1.2.0 to 1.3.0 on 18 December 2026. The notes
+below this section were written on 1.2.0 and describe each patch as it was
+made there; this section says what the move changed. A patch keeps its
+number.
+
+**How each patch was judged.** A patch was dropped when Modular's 1.3.0
+does what the patch did: its reproductions (`probes/`, the top-level
+`probes/`, the reports' programs) give the right answer on the release, or
+the code it repaired is no longer there. A patch of several parts was
+judged part by part. Then the fuzzers were run on the new series: the loop
+fuzzers (`fuzz/loops/`, `fuzz/mojo/`) and the generators of coroutine
+shapes. They put back two patches that the reproductions alone had
+dropped (0002, and the unrolling part of 0035) and found the fault that
+0079 repairs: a report's one program can pass where the fault is still
+there.
+
+**Dropped, 28.**
+
+| Patches | Why |
+|---|---|
+| 0005, 0006, 0007, 0008, 0009, 0011, 0015, 0017, 0018, 0047, 0048, 0065, 0066 | 1.3.0 replaced what they repaired: which values a coroutine keeps in its frame is now worked out from liveness (`FrameAnalysis`, `FrameEvaluation`), an allocation without lifetime marks always goes to the frame, and a suspension carries its state's number. Their IR probes pass on it; three were rewritten for its one frame layout and for the lifetime marks it goes by (`lower-multiple-frame-results`, `shared-frame-argument-prefix`, `stack-escape-frame`) |
+| 0001, 0013, 0021, 0026, 0027, 0031, 0034, 0041, 0042, 0076 | fixed in 1.3.0: the error flag's type where the standard library awaits a raising coroutine, three faults of the lifetime check, the float formatter's rounding, the target OS predicates, the alignment of masked loads and stores, two faults of SCCP, and the capacity of a `String` given its own buffer |
+| 0036, 0037 | they widened what 1.2.0's `RaiseForLoops` raised; 1.3.0 rewrote the pass |
+| 0003, 0010, 0046 | tests only: their tests are now in the patches they test (0002, 0020) or went with the patches above |
+
+**Carried, 50.** Most apply to 1.3.0 with the changes its code asks for
+and nothing else. The ones that changed in substance:
+
+- **0002** is rewritten. 1.3.0 stores a coroutine's state before each
+  suspension of its resume function but those the hot ramp can reach first,
+  whose state the ramp has stored. The resume function can reach one of
+  those again with another state's number in the frame (a suspension in a
+  loop and one after it, when the loop may make no pass: both are first),
+  and the coroutine resumed after the loop goes back into it. The patch
+  stores the state before every suspension of the resume function
+  ([report 31](../docs/upstream-reports/31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop.md)).
+- **0035** keeps one part: a loop unrolled by a factor stops before the
+  first value of the passes left over, also when the loop's own test
+  includes its bound
+  ([report 32](../docs/upstream-reports/32-loop-unrolled-by-a-factor-repeats-passes-when-its-test-includes-the-bound.md)).
+  What it repaired in `RaiseForLoops` went with 1.2.0's pass.
+- **0038** keeps its parts in the loop's trip count, its canonicalizer and
+  the unroller; 1.3.0 has its part in `LowerLoops`.
+- **0012, 0019, 0050, 0052, 0060** follow 1.3.0's frame interface and its
+  function addresses (a function's address is a generator keyed by its
+  symbol; the ramp of a function whose address is taken is found by that
+  symbol).
+- **0016** works where 1.3.0 lowers memory operations to LLVM (a pass of
+  its own now).
+- **0020** removes the front end's two tail marks; the tests that expected
+  them are in the patch.
+- **0057, 0070** give `FileHandle` a hidden initializer from a descriptor
+  that is already open (1.3.0's `FileHandle` owns a `FileDescriptor` and
+  had no way in for one made by `mkostemp` or `openat`).
+- **0068** replaces 1.3.0's own handling of the code after a `comptime if`
+  whose arm jumped.
+- **0075** hashes through 1.3.0's `HasherBuilder`: the process's key is in
+  the default hasher, and a table hashed while compiling is rekeyed when
+  the program first uses it.
+- **0077** reads its option where 1.3.0 keeps the target's options.
+
+**New, 1.** **0079**: `RaiseForLoops`, as 1.3.0 rewrote it, takes what a
+loop's `break` carries for arguments of that loop, by number. A value from
+outside the loop (an argument of the loop around it, as a `while` loop's
+`else` clause stores one) became some argument of the loop; two arguments
+carried in another order came back in the loop's order; an exit test whose
+`if` yields values to the rest of the pass was erased while they were in
+use; and a counter stepped from another argument was taken for a counted
+loop. The patch makes the counted loop give what the `break` carried
+([report 30](../docs/upstream-reports/30-loop-else-takes-the-outer-loops-variable-and-reads-back-wrong.md)).
+The loop fuzzer found it: of 120 generated programs, 20 gave different
+answers at different levels on Modular's 1.3.0 and one crashed the
+compiler; with the patch none does.
+
+**Seen and not patched.** `sccp` run over a whole module (not the
+compiler's own pipeline, which runs it function by function) stops at the
+first function whose body leaves on every path, and folds nothing after
+it. This project's tests of the pass that showed it are in a file of their
+own (`sccp-for-loops.mlir`).
+
+**What the library had to follow.** `String.find` returns an `Optional`;
+`guard` and `union` are keywords; `Coroutine`'s parameter is `T`;
+`StringSlice` is `StringSpan`, `Layout(count=)` is `Layout(length=)`,
+`Int.MAX` is `Int.max`; a view of a `List` field takes the origin of its
+span; `Dict` takes a hasher builder. One change is of behaviour:
+`Pointer(unsafe_from_address=0)` ends the program in 1.3.0, so the five
+places that made a pointer of address 0 beside a length of 0 no longer do.
+A built program loads four libraries, not three (`libLLVMSupport.so` is
+the fourth).
+
 The changes repair raising-await representation, hot-resume state, child-frame
 ownership, result spills, owned inputs and captures, projected stack lifetimes,
 pointer aliases, indirect async calls, unsafe tail annotations and partial

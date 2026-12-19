@@ -16,10 +16,10 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-REVISION = '527d069ee11a41ac5320af1f9402db0a66b2b868'
+REVISION = '10bc34d0f7556a865a901890a862fc7d1e4fe06b'
 p = argparse.ArgumentParser()
 p.add_argument('label')
-p.add_argument('--checkout', type=Path, default=ROOT / 'build/toolchain/work/modular-1.2')
+p.add_argument('--checkout', type=Path, default=ROOT / 'build/toolchain/work/modular-1.3')
 p.add_argument('--revision', default=REVISION, help='Exact expected source commit')
 p.add_argument('--sdk', type=Path, default=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk'))
 p.add_argument('--jobs', type=int, default=4)
@@ -77,11 +77,11 @@ if sdk is not None:
     write_if_changed(sysroot / 'BUILD.bazel', build_text)
     platform_flags.append(f'--override_repository=sysroot-macos={override}')
 
-command = ['./bazelw', 'build', '--config=build-mojo',
+command = ['./bazelw', 'build',
            '--remote_upload_local_results=false', '--bes_backend=', '--bes_results_url=',
            f'--jobs={a.jobs}', f'--local_resources=memory={a.memory_mib}',
            *platform_flags, a.target]
-command[3:3] = (['--config=public-cache'] if a.cache == 'public' else
+command[2:2] = (['--config=public-cache'] if a.cache == 'public' else
                 ['--remote_downloader=', '--remote_cache='])
 output = ROOT / 'build/toolchain/results'
 output.mkdir(parents=True, exist_ok=True)

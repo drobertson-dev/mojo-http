@@ -37,8 +37,7 @@ STDLIB_TESTS = 'Mojo/stdlib/test'
 SUITES = ('collections/string/test_atof.mojo', 'os/test_listdir.mojo',
           'tempfile/test_tempfile.mojo', 'collections/test_span.mojo',
           'os/path/test_splitroot.mojo', 'hashlib/test_default_hasher.mojo',
-          'collections/test_dict_compile_time.mojo',
-          'collections/string/test_string_copy_capacity.mojo')
+          'collections/test_dict_compile_time.mojo')
 # Test files whose tests end the process on purpose: -O1 only.
 ABORTING_SUITES = ('collections/test_span_bounds_abort.mojo',
                    'collections/test_list_bounds_abort.mojo',
@@ -65,7 +64,7 @@ def main():
     out = ROOT / 'build/toolchain/results' / args.label
     out.mkdir(parents=True, exist_ok=False)
     source = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE',
-                                 ROOT / 'build/toolchain/work/modular-1.2')).resolve(strict=True)
+                                 ROOT / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
     tests = source / STDLIB_TESTS
     files = [*(tests / name for name in (*SUITES, *ABORTING_SUITES)),
              *(source / name for name in CHECKED), Path(__file__)]

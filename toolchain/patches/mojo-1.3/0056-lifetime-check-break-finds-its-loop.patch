@@ -1,0 +1,136 @@
+diff --git a/Mojo/lib/LowerLIT/CheckLifetimes.cpp b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+index fecc456cf1e1ab85d92d23ba53f3e3936006fd27..35fe88dcc10c3c3198ca1fa38c529bded159ce34 100644
+--- a/Mojo/lib/LowerLIT/CheckLifetimes.cpp
++++ b/Mojo/lib/LowerLIT/CheckLifetimes.cpp
+@@ -2649,6 +2649,30 @@ private:
+   /// When analyzing the body of a loop, this bitset indicates what a 'break'
+   /// should intersect with.
+   TrackedAndInteriorLiveness *breakSet = nullptr;
++  /// The loops being scanned, innermost first, each with the sets its own
++  /// 'break' and 'continue' use. A 'break' or a 'continue' need not belong to
++  /// the innermost loop: the 'else' clause of a loop is lowered into that
++  /// loop's body, and a 'break' written there leaves the loop around it (its
++  /// label says so). Such a jump takes the sets of the loop it goes to.
++  struct LoopFrame {
++    Operation *loop;
++    TrackedAndInteriorLiveness *breakSet;
++    TrackedAndInteriorLiveness *continueSet;
++    const LoopFrame *outer;
++  };
++  const LoopFrame *loopFrame = nullptr;
++
++  /// The frame of the loop that `op`, a break or a continue, goes to, or null
++  /// if that loop is not one being scanned.
++  const LoopFrame *frameOfTargetLoop(Operation &op) const {
++    Operation *target =
++        HLCF::getParentNode(cast<HLCF::ControlFlowTerminator>(op));
++    for (const LoopFrame *frame = loopFrame; frame; frame = frame->outer) {
++      if (frame->loop == target)
++        return frame;
++    }
++    return nullptr;
++  }
+   /// When analyzing the body of a try, this stack indicates what a
+   /// 'raise' should intersect with. It is indexed with a raise label.
+   RaiseSetEntry<TrackedAndInteriorLiveness> *raiseEntryInfo = nullptr;
+@@ -3512,10 +3536,12 @@ void UninitializedValueScan::checkTerminatorOp(Operation &op) {
+ void UninitializedValueScan::checkLocalControlFlowOp(Operation &op) {
+   if (isa<HLCF::BreakOp, HLCF::ComptimeForBreakOp>(op)) {
+     assert(breakSet && "Not in a loop?");
+-    breakSet->mergeWith(liveness);
++    const LoopFrame *frame = frameOfTargetLoop(op);
++    (frame ? frame->breakSet : breakSet)->mergeWith(liveness);
+   } else if (isa<HLCF::ContinueOp, HLCF::ComptimeForContinueOp>(op)) {
+     assert(continueSet && "Not in a loop?");
+-    continueSet->mergeWith(liveness);
++    const LoopFrame *frame = frameOfTargetLoop(op);
++    (frame ? frame->continueSet : continueSet)->mergeWith(liveness);
+   } else if (isa<HLCF::MatchNextOp, HLCF::MatchCompleteOp>(op)) {
+     auto *match = HLCF::getParentNode(cast<HLCF::ControlFlowTerminator>(op));
+     assert(match && "match next/complete without enclosing match?");
+@@ -3661,6 +3687,10 @@ void UninitializedValueScan::checkLoopOp(Operation &loopOp) {
+       TrackedAndInteriorLiveness::getEmptyWithMatchingSize(liveness);
+   bodySets.breakSet = &breakSet;
+ 
++  // A jump inside the body may go to a loop around this one.
++  LoopFrame frame{&loopOp, &breakSet, &continueSet, loopFrame};
++  bodySets.loopFrame = &frame;
++
+   // Iteratively scan the loop body until the live-in set converges.  This is
+   // a trivial lattice with each bit converging to "not live in", so we know
+   // this will terminate.
+@@ -3696,6 +3726,7 @@ void UninitializedValueScan::checkTryOp(LIT::TryOp tryOp) {
+   // Try is transparent to break/continue/match.
+   bodySets.continueSet = continueSet;
+   bodySets.breakSet = breakSet;
++  bodySets.loopFrame = loopFrame;
+   bodySets.matchEntryInfo = matchEntryInfo;
+ 
+   // Capture the common values live at raises targeting each except block.
+@@ -4899,6 +4930,7 @@ struct DestructorInsertion {
+     result.matchEntryInfo = existing.matchEntryInfo;
+     result.breakSet = existing.breakSet;
+     result.continueSet = existing.continueSet;
++    result.loopFrame = existing.loopFrame;
+     result.dryRun = existing.dryRun;
+     return result;
+   }
+@@ -4959,6 +4991,30 @@ private:
+   /// surrounding loop.
+   BitVector *breakSet = nullptr;
+   BitVector *continueSet = nullptr;
++  /// The loops being scanned, innermost first, each with the sets its own
++  /// 'break' and 'continue' use. A 'break' or a 'continue' need not belong to
++  /// the innermost loop: the 'else' clause of a loop is lowered into that
++  /// loop's body, and a 'break' written there leaves the loop around it (its
++  /// label says so). Such a jump takes the sets of the loop it goes to.
++  struct LoopFrame {
++    Operation *loop;
++    BitVector *breakSet;
++    BitVector *continueSet;
++    const LoopFrame *outer;
++  };
++  const LoopFrame *loopFrame = nullptr;
++
++  /// The frame of the loop that `op`, a break or a continue, goes to, or null
++  /// if that loop is not one being scanned.
++  const LoopFrame *frameOfTargetLoop(Operation &op) const {
++    Operation *target =
++        HLCF::getParentNode(cast<HLCF::ControlFlowTerminator>(op));
++    for (const LoopFrame *frame = loopFrame; frame; frame = frame->outer) {
++      if (frame->loop == target)
++        return frame;
++    }
++    return nullptr;
++  }
+ 
+   /// When analyzing cases of a match, this stack indicates what
+   /// `match.next` / `match.complete` should produce.
+@@ -5290,12 +5346,14 @@ void DestructorInsertion::checkTerminatorOp(Operation &op) {
+ void DestructorInsertion::checkLocalControlFlowOp(Operation &op) {
+   if (isa<HLCF::BreakOp, HLCF::ComptimeForBreakOp>(op)) {
+     assert(breakSet && "Not in a loop?");
+-    consumedValues = *breakSet;
++    const LoopFrame *frame = frameOfTargetLoop(op);
++    consumedValues = frame ? *frame->breakSet : *breakSet;
+     return;
+   }
+   if (isa<HLCF::ContinueOp, HLCF::ComptimeForContinueOp>(op)) {
+     assert(continueSet && "Not in a loop?");
+-    consumedValues = *continueSet;
++    const LoopFrame *frame = frameOfTargetLoop(op);
++    consumedValues = frame ? *frame->continueSet : *continueSet;
+     return;
+   }
+   if (isa<HLCF::MatchNextOp, HLCF::MatchCompleteOp>(op)) {
+@@ -5647,6 +5705,10 @@ void DestructorInsertion::checkLoopOp(Operation &loopOp) {
+   BitVector continueSet(breakSet.size());
+   loopBodySets.continueSet = &continueSet;
+ 
++  // A jump inside the body may go to a loop around this one.
++  LoopFrame frame{&loopOp, &breakSet, &continueSet, loopFrame};
++  loopBodySets.loopFrame = &frame;
++
+   // We need to dry run the body evaluation until we get to a stable
+   // continue set.
+   loopBodySets.dryRun = true;

@@ -19,7 +19,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 RECIPE = ROOT / "toolchain/toolchain.lock.json"
 BUILD = ROOT / "build/toolchain"
-SOURCE = ROOT / "build/toolchain/work/modular-1.2"
+SOURCE = ROOT / "build/toolchain/work/modular-1.3"
 
 
 def sha(path: Path) -> str:
@@ -243,7 +243,7 @@ def bootstrap(args: argparse.Namespace) -> None:
             run([sys.executable, "-B", scripts + "controlled-source.py", label + "-asan-link",
                  "--timeout", "600", "--", sys.executable, "-B", scripts + "asan-link-regressions.py",
                  label + "-asan-link", compiler], env)
-        run([sys.executable, "-B", scripts + "validate-mojo12.py", label, compiler], env)
+        run([sys.executable, "-B", scripts + "validate-compiler.py", label, compiler], env)
         run([sys.executable, "-B", scripts + "controlled-source.py", label + "-parser",
              "--timeout", "900", "--", sys.executable, "-B", scripts + "tail-parser-regressions.py",
              label + "-parser"], env)

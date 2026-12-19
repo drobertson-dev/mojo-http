@@ -1,12 +1,14 @@
 # The toolchain
 
-mojo-http is built with one compiler, and this is it: Mojo 1.2.0's source
-with this project's compiler and standard-library fixes applied (76
-patches, one that adds a build option, and one to the Linux driver). Modular's own 1.2.0 release
+mojo-http is built with one compiler, and this is it: Mojo 1.3.0's source
+with this project's compiler and standard-library fixes applied (49
+patches, one that adds a build option, one that lets two keywords be
+written plainly, and one to the Linux driver). Modular's own 1.3.0 release
 miscompiles or rejects what this code is written in
-([the record](../docs/ASYNC-ENVELOPE.md)); it was the project's default
-compiler up to 0.0.3, with every fault worked around in the code, and is
-now used only to show the faults (`pixi run -e stock probes-stock`).
+([the record](../docs/ASYNC-ENVELOPE.md)); Modular's release was the
+project's default compiler up to 0.0.3 (1.2.0 then), with every fault
+worked around in the code, and is now used only to show the faults
+(`pixi run -e stock probes-stock`).
 
 This directory is the recipe for the toolchain and everything that checks
 it, and its launcher for the checkout (`bin/mojo`, which the pixi
@@ -38,7 +40,12 @@ followed in this code (`probes/README.md` has the last look at a nightly).
 Which patches a release has made unnecessary is not a matter of opinion:
 every patch has a reproduction, and the reproductions run on Modular's own
 compiler (`pixi run -e stock probes-stock`), where one that gives the
-right answer has no more need of its patch.
+right answer has no more need of its patch. A patch with several parts is
+judged part by part, and the fuzzers (`fuzz/`) are run on the new compiler
+before any patch is called unnecessary: a report's one program can pass
+where the fault is still there. The move from 1.2.0 to 1.3.0 (18 December
+2026) dropped 28 of 78 patches, carried 50, and added one for a fault in a
+pass 1.3.0 rewrote ([the notes](NOTES.md#on-mojo-130) say which and why).
 A new compiler also has to be shown the test runner's rule for what a
 program is built from before any build is kept
 (`pixi run python3 tests/buildkey.py prove`).
@@ -60,7 +67,7 @@ program, so the patch holds nothing to this toolchain: it is carried while
 Modular's compiler has no equivalent, and dropped with the rest.
 
 **Nor is another.** `async` and `await` compile without the warning Mojo
-1.2 gives those spellings (patch 0078). They are the same keywords as
+gives those spellings (patch 0078). They are the same keywords as
 `__async` and `__await`, which never warned, and they are what this
 project's documentation writes. The patch changes no generated code.
 
@@ -73,8 +80,8 @@ worked around in the server's code.
 
 | | |
 |---|---|
-| Upstream | `https://github.com/modular/modular.git`, tag `mojo/v1.2.0`, revision `527d069ee11a41ac5320af1f9402db0a66b2b868` (Apache-2.0 WITH LLVM-exception) |
-| `patches/mojo-1.2/` | 78 patches to the compiler and the standard library, applied in `series` order |
+| Upstream | `https://github.com/modular/modular.git`, tag `mojo/v1.3.0`, revision `10bc34d0f7556a865a901890a862fc7d1e4fe06b` (Apache-2.0 WITH LLVM-exception) |
+| `patches/mojo-1.3/` | 51 patches to the compiler and the standard library, applied in `series` order (a patch keeps the number it had on 1.2.0) |
 | `patches/linux/` | one patch to the Linux driver (an external ASAN runtime is linked first) |
 | `toolchain.lock.json` | the pin: the revision, each patch's hash, and the hash every patched source file must have afterwards, per platform |
 | `sanitizer.toml`, `sanitizer.lock` | the compiler-rt the ASAN checks link (a pixi environment of its own) |
@@ -110,25 +117,25 @@ refuses to run if any of those bytes, or the recipe, has changed since.
 Building the toolchain takes a C++ toolchain, Bazel and most of an hour.
 Using it should take neither: `pixi run toolchain-pack` turns the selected
 toolchain into `build/toolchain/dist/mojo-http-toolchain-<mojo
-version>-<recipe>-<platform>.tar.xz` (43 MiB for linux-64), which is used
+version>-<recipe>-<platform>.tar.xz` (69 MiB for linux-64), which is used
 by unpacking it anywhere and running its `bin/mojo`.
 
 ```sh
-tar -xJf mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64.tar.xz
-mojo-http-toolchain-1.2.0-74cc16e4e197-linux-64/bin/mojo build -I . app.mojo -o app
+tar -xJf mojo-http-toolchain-1.3.0-e10e10a37877-linux-64.tar.xz
+mojo-http-toolchain-1.3.0-e10e10a37877-linux-64/bin/mojo build -I . app.mojo -o app
 ```
 
 | In it | |
 |---|---|
 | `bin/mojo` | a shell script that sets the compiler's paths from where it is itself, so the directory can be moved, mounted read-only or reached through a symbolic link; it also clears the settings of any other Mojo installation (an activated pixi environment's `MODULAR_HOME`), turns telemetry and crash reporting off (this is not Modular's build), and keeps the compiler's cache in `~/.cache/mojo-http-toolchain`, so that nothing ever writes in the directory. It refuses a path with a comma or a colon in it (the compiler's path lists and a built program's run path are split there), and an environment with no home directory and no cache directory named |
-| `libexec/mojo-full`, `lib/` | the compiler, the three runtime libraries and `lib/mojo/std.mojoc` of the validated build |
+| `libexec/mojo-full`, `lib/` | the compiler, the shared libraries it is linked against (LLVM, MLIR and four smaller ones, as in Modular's release), the four libraries a built program loads, and `lib/mojo/std.mojoc`, all of the validated build |
 | `share/mojo-http-toolchain/` | `manifest.json` (the upstream revision, the recipe's hash, each patch's hash, the validated build's label and file hashes, what the binaries need of the system), `SHA256SUMS` (`sha256sum -c` checks an installation), the patches and the lock they were applied from, and a README for whoever has only the archive |
 | `share/licenses/mojo/` | Modular's `LICENSE` and `Third-Party-Notices` as they are at the pinned revision, and a notice of what was changed |
 
 Nothing is rebuilt to make it. The standard library is the validated file.
-The four binaries are the validated ones without their debug sections,
-which are half of the compiler's 366 MiB and, being compressed already,
-four fifths of what there would be to download. `strip --strip-debug`
+The ten binaries are the validated ones without their debug sections,
+which are 272 of their 633 MiB and, being compressed already, most of what
+there would be to download. `strip --strip-debug`
 removes them (and the static symbols that describe them), and `dist.py`
 then compares each packed binary with the validated one in the two ways it
 is used. As the system loads it: the same program headers, the same entry
@@ -137,8 +144,9 @@ section-table fields aside, which nothing reads at run time). As a linker
 reads it (`cc` reads a library's sections when it links a program against
 it): every allocated section under the same name, with the same type,
 flags, address, offset, size, links and contents (`strip` writes an init
-array's entry size as 8 where the linker left 0, and that is let through).
-The comparison is first shown to fail: four copies of each library, with
+array's entry size as 8 where the linker left 0, and may move the nominal
+offset of a section that has no bytes in the file; both are let through).
+The comparison is first shown to fail: four copies of each runtime library, with
 one loaded bit, the entry point, a program header's flags or the dynamic
 symbols' size changed, must each be refused. The manifest records the
 check and both sets of hashes. `--keep-debug` packs the validated bytes
@@ -202,7 +210,7 @@ environment of its own. Nothing is uploaded.
 
 | Package | |
 |---|---|
-| `mojo-http-toolchain` (`recipe/toolchain/`) | the pinned archive's tree under `opt/mojo-http-toolchain`, and `bin/mojo-patched`, a link to its launcher. Version: Mojo's with the pin's revision (`1.2.0.1`); the build string carries the recipe's hash. rattler-build is told to relocate nothing, and the package's test holds the installed files to the archive's own `SHA256SUMS` |
+| `mojo-http-toolchain` (`recipe/toolchain/`) | the pinned archive's tree under `opt/mojo-http-toolchain`, and `bin/mojo-patched`, a link to its launcher. Version: Mojo's with the pin's revision (`1.3.0.5`); the build string carries the recipe's hash. rattler-build is told to relocate nothing, and the package's test holds the installed files to the archive's own `SHA256SUMS` |
 | `mojo-http` (`recipe/recipe.yaml`) | `mojo_http`, `http_client` and `http_app` precompiled by that compiler, in the toolchain's own `lib/mojo`, beside its standard library; and `mojo-http-lint`. It depends on exactly that toolchain (a `.mojoc` works only with the compiler that built it). Its test builds two examples with `mojo-patched` and no `-I`, serves a request, and runs the lint |
 
 So a project gets the library and its compiler with one dependency:
@@ -230,15 +238,15 @@ In order (`setup.py`), each writing its record under
 | Check | What it shows |
 |---|---|
 | `asan-link-regressions` | Linux: a program links against the locked compiler-rt and ASAN catches a planted overflow |
-| `validate-mojo12` | the IR tests of the async lowering (`probes/*.mlir`, twice: with and without liveness), owned arguments and origins, indirect async calls; a matrix of reproducers and of the server corpus's tests (`fixtures/server-corpus/`: its runtime, TCP, HTTP/1.1 and application layers) at `-O3` and under ASAN; memory growth of repeated awaits; the echo server and client under load. Then freezes the build |
-| `tail-parser-regressions` | the parser tests of patch 0020 |
+| `validate-compiler` | the IR tests of the async lowering (`probes/*.mlir`), owned arguments and origins, indirect async calls; a matrix of reproducers and of the server corpus's tests (`fixtures/server-corpus/`: its runtime, TCP, HTTP/1.1 and application layers) at `-O3` and under ASAN; memory growth of repeated awaits; the echo server and client under load. Then freezes the build |
+| `tail-parser-regressions` | the parser tests that patch 0020 changes, each by its own RUN lines (the few that need more than the tools, lit itself, are left to `upstream-tests`) |
 | `suspension-lifetime`, `argument-lifetime`, `aggregate-lifetime`, `field-store` probes | suspension, argument, aggregate and field-store lifetimes: each reproducer at several levels, with ASAN, and its IR scanned |
 | `server-ir` | this project's servers (`examples/`, the WebSocket server, the BoGo shim) at `-O0` and `-O3`: no tail call receives a stack address, no stack slot is used after its lifetime ends |
 | `owned-debug`, `capture`, `float-format`, `associated-field`, `global-drop`, `global-key`, `global-indexed`, `target-os`, `contextual-conditional` regressions | one compiler or standard-library fix each, at `-O0`, `-O3` and under ASAN |
-| `loop-exit-regressions` | the loop passes (patches 0035 to 0046): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
-| `coroutine-shape-regressions` | the coroutine lowering, `simplify-cf`, the lifetime check's loops, the jumps of `comptime for` and a `finally` clause that always jumps (patches 0047 to 0053, 0060, 0062, 0063, 0065 to 0069 and 0074): probes p32 to p42 and crashers c17 to c25, each at the levels it names and under ASAN |
-| `library-regressions` | the standard library, the lifetime check and the expansion of `comptime for` (patches 0054 to 0059, 0061, 0063, 0064 and 0067 to 0076): the source tree's test files that those patches add or that test what they change, at `-O1` and under ASAN (`os.listdir`'s read past its buffer shows there only) |
-| `upstream-tests` | Linux: upstream's own lit suites from the source tree (911 tests, among them the ones this recipe's patches add: patch 0077's two are checked nowhere else). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
+| `loop-exit-regressions` | the loop passes (patches 0035 to 0045 and 0079): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
+| `coroutine-shape-regressions` | the coroutine lowering, `simplify-cf`, the lifetime check's loops, the jumps of `comptime for` and a `finally` clause that always jumps (patches 0049 to 0053, 0060, 0062, 0063, 0067 to 0069 and 0074): probes p32 to p42 and crashers c17 to c25, each at the levels it names and under ASAN |
+| `library-regressions` | the standard library, the lifetime check and the expansion of `comptime for` (patches 0054 to 0059, 0061, 0063, 0064 and 0067 to 0075): the source tree's test files that those patches add or that test what they change, at `-O1` and under ASAN (`os.listdir`'s read past its buffer shows there only) |
+| `upstream-tests` | Linux: upstream's own lit suites from the source tree (1,228 tests, among them the ones this recipe's patches add: patch 0077's two are checked nowhere else). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
 | `validate-application` | this project on the frozen build: every test, every probe and crasher (`scripts/candidate.sh`); every test under ASAN |
 
 ## Layout
@@ -259,7 +267,7 @@ In order (`setup.py`), each writing its record under
 ## The validated build and the server corpus
 
 The pinned compiler was validated with the checks above as
-`bootstrap-linux-64-20261122T064526729514Z`. The application gate is this
+`bootstrap-linux-64-20261219T050509379185Z`. The application gate is this
 project's suite, and the servers whose IR is scanned are this project's.
 
 The compiler matrix also builds and runs a second body of code, kept in
@@ -269,7 +277,8 @@ examples, with what those import (161 files, 1.9 MB). It is this project's
 own code, written in the style only the patched compiler builds (an await
 anywhere, raising async functions, async calls through a value). The files
 in `fixtures/server-corpus/` are compiler test inputs, not part of the
-mojo-http library, and are not to be edited: a change to them changes what
-the compiler is tested against.
+mojo-http library, and are edited only to follow the standard library when
+the pin moves to a new Mojo (as on the move to 1.3.0): any other change to
+them changes what the compiler is tested against.
 
 `m2` and `m4` in some file names are stage labels of the compiler work.

@@ -4,7 +4,7 @@ attribute) and compare the loop with what the pipelines make of it, pass for pas
 import sys, os, itertools, subprocess, collections
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import interp
-B = os.environ.get('KGEN_OPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../build/toolchain/work/modular-1.2/bazel-bin/Mojo/tools/kgen-opt/kgen-opt'))
+B = os.environ.get('KGEN_OPT', os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../../build/toolchain/work/modular-1.3/bazel-bin/Mojo/tools/kgen-opt/kgen-opt'))
 PIPES = {
   'raise+lower': 'builtin.module(kgen.func(raise-for-loops, lower-loops))',
   'raise+unroll+canon+lower': 'builtin.module(kgen.func(raise-for-loops, loop-unrolling, canonicalize, lower-loops))',
@@ -15,7 +15,7 @@ INITS = [-2, 0, 1, 5, 7]
 BOUNDS = [-2, 0, 1, 2, 5, 6, 7, 'n']
 STEPS = [1, 2, 3, -1, -2, 0]
 OPS = ['add', 'sub']
-ATTRS = ['', ' {unrollLevel = #hlcf<unroll_level full>}', ' {unrollLevel = #hlcf<unroll_level 2>}', ' {unrollLevel = #hlcf<unroll_level 3>}']
+ATTRS = ['', ' <unrollLevel = #hlcf<unroll_level full>>', ' <unrollLevel = #hlcf<unroll_level 2>>', ' <unrollLevel = #hlcf<unroll_level 3>>']
 NVALS = [-2, 0, 1, 2, 5, 6, 7]
 
 def func_index(name, init, bound, step, op, pred, order, brk, attr):

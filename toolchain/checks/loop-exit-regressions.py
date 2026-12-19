@@ -54,7 +54,7 @@ def main():
     mojo_fuzz = ROOT / 'toolchain/fuzz/mojo'
     fuzz_files = [*sorted(fuzz.glob('*.py')), *sorted(mojo_fuzz.glob('*.py'))]
     source = Path(os.environ.get('MOJO_HTTP_TOOLCHAIN_SOURCE',
-                                 ROOT / 'build/toolchain/work/modular-1.2')).resolve(strict=True)
+                                 ROOT / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
     opt = source / 'bazel-bin/Mojo/tools/kgen-opt/kgen-opt'
     check = source / 'bazel-bin/external/+llvm_configure+llvm-project/llvm/FileCheck'
     ir = source / 'Mojo/test/kgen/transforms/raise-for-loops.mlir'

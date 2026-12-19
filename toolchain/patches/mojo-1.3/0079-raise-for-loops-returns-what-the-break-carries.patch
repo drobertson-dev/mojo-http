@@ -1,0 +1,402 @@
+diff --git a/Mojo/lib/Transforms/RaiseForLoops.cpp b/Mojo/lib/Transforms/RaiseForLoops.cpp
+index d1123d9dd34c25cbe075961c35393567df2c383c..bbf6ba7c41c37c2ce40b6598aecf7328a210d487 100644
+--- a/Mojo/lib/Transforms/RaiseForLoops.cpp
++++ b/Mojo/lib/Transforms/RaiseForLoops.cpp
+@@ -444,7 +444,11 @@ inferLoopCount(LoopOp loop, ContinueOp continueOp, BreakOp breakOp,
+                       POP::SubOp>(nextIterOp)) {
+     Value input0 = nextIterOp->getOperand(0);
+     Value input1 = nextIterOp->getOperand(1);
+-    if (auto blockArg = dyn_cast<BlockArgument>(stripIndexCasts(input0))) {
++    // The step is what the induction variable itself moves by. Another
++    // argument of the loop in its place gives a next value that the step does
++    // not describe.
++    if (stripIndexCasts(input0) ==
++        loop.getBody().front().getArgument(inductionVarArgNumber.value())) {
+       stride = getValueIfLoopInvariant(input1, loop, continueOp, domInfo);
+       indVarCompute = isa<mlir::index::AddOp, POP::AddOp>(nextIterOp)
+                           ? HLCF::ForLoopIndVarCompute::ADD
+@@ -482,44 +486,36 @@ inferLoopCount(LoopOp loop, ContinueOp continueOp, BreakOp breakOp,
+ 
+ // Reorder values in the following order:
+ // 1. Value at inductionVarArgNumber.
+-// 2. Elements with indices in firstPartIndices.
+-// 3. Everything else in between.
+-static SmallVector<Value>
+-reorderValues(ValueRange values,
+-              const llvm::SetVector<int64_t> &firstPartIndices,
+-              int64_t inductionVarArgNumber) {
++// 2. Elements at returnArgNumbers, in that order: one for each value the loop
++//    returns, so an element the loop returns twice is there twice.
++// 3. Everything else, in its own order.
++static SmallVector<Value> reorderValues(ValueRange values,
++                                        ArrayRef<int64_t> returnArgNumbers,
++                                        int64_t inductionVarArgNumber) {
+   SmallVector<Value> result;
+-  SmallVector<Value> secondPart;
+   result.push_back(values[inductionVarArgNumber]);
++  for (int64_t i : returnArgNumbers)
++    result.push_back(values[i]);
+   for (int64_t i : llvm::seq<int64_t>(0, values.size())) {
+-    if (!firstPartIndices.contains(i) && i != inductionVarArgNumber)
+-      secondPart.push_back(values[i]);
+-    else if (firstPartIndices.contains(i))
++    if (i != inductionVarArgNumber && !llvm::is_contained(returnArgNumbers, i))
+       result.push_back(values[i]);
+   }
+-
+-  llvm::append_range(result, secondPart);
+   return result;
+ }
+ 
+-// Reorder values in the following order:
+-// 1. Value at inductionVarArgNumber.
+-// 2. Elements with indices in firstPartIndices.
+-// 3. Everything else in between.
+-// Each segment is a SmallVector so the hlcf.for.yield can use to create the
+-// operation.
++// The same order, in three groups: the hlcf.for.yield takes the next
++// induction value, the values returned and the other loop-carried values
++// apart.
+ static SmallVector<SmallVector<Value>>
+-reorderValueIntoGroups(ValueRange values,
+-                       const llvm::SetVector<int64_t> &firstPartIndices,
++reorderValueIntoGroups(ValueRange values, ArrayRef<int64_t> returnArgNumbers,
+                        int64_t inductionVarArgNumber) {
+   SmallVector<SmallVector<Value>> result(3);
+   result[0].push_back(values[inductionVarArgNumber]);
+-
++  for (int64_t i : returnArgNumbers)
++    result[1].push_back(values[i]);
+   for (int64_t i = 0, e = values.size(); i != e; ++i) {
+-    if (!firstPartIndices.contains(i) && i != inductionVarArgNumber)
++    if (i != inductionVarArgNumber && !llvm::is_contained(returnArgNumbers, i))
+       result[2].push_back(values[i]);
+-    else if (firstPartIndices.contains(i))
+-      result[1].push_back(values[i]);
+   }
+   return result;
+ }
+@@ -542,12 +538,17 @@ static bool effectsPrecedeTest(LoopOp loop, Operation *ifOp) {
+ /// Return whether the if/elif exit test has complex logic that is not supported
+ /// for raising.
+ template <typename IfLikeOp>
+-static bool hasComplexExitLogic(LoopOp loop, IfLikeOp ifOp) {
+-  // The if op is known to have one yield and one break.
+-  Block *breakBlock = &ifOp.getThenRegion().getBlocks().front();
+-  Block *yieldBlock = &ifOp.getElseRegion().getBlocks().front();
+-  if (!isa<BreakOp>(breakBlock->getTerminator()))
+-    std::swap(breakBlock, yieldBlock);
++static bool hasComplexExitLogic(LoopOp loop, IfLikeOp ifOp, BreakOp breakOp) {
++  // One branch ends with the loop's break. The other must do nothing but
++  // yield the test's results: one that returns, or jumps to an enclosing
++  // loop, is another way out, and raising the loop would drop it.
++  Block *breakBlock = breakOp->getBlock();
++  Block *yieldBlock = &ifOp.getThenRegion().getBlocks().front();
++  if (yieldBlock == breakBlock)
++    yieldBlock = &ifOp.getElseRegion().getBlocks().front();
++  if (!isa<YieldOp>(yieldBlock->getTerminator()) ||
++      yieldBlock->getTerminator()->getNumOperands() != ifOp->getNumResults())
++    return true;
+ 
+   // Currently do not support complex yield block.
+   if (!yieldBlock->without_terminator().empty())
+@@ -657,7 +658,10 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   Block &body = loop.getBody().front();
+   Operation *term = body.getTerminator();
+ 
+-  if (!isa<ContinueOp>(term)) {
++  // The body must end with this loop's own continue. A body can also end
++  // with the continue of an enclosing loop, this loop's continue being under
++  // some other operation; that is not a loop that goes round once a pass.
++  if (term != continueOp.getOperation()) {
+     return diag.attachNote(loop->getLoc())
+            << "cannot infer loop bounds and steps";
+   }
+@@ -669,7 +673,27 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+            << "cannot infer loop bounds and steps";
+   }
+ 
+-  if (hasComplexExitLogic(loop, ifOp)) {
++  // What the loop returns. For each value the break carries: the number of
++  // the loop argument it is, in the break's order, or the value itself when
++  // it comes from outside the loop. Every pass would return that same value,
++  // so the for-loop need not carry it. A value the loop computes on its way
++  // out is not one the for-loop can return.
++  SmallVector<int64_t> returnValueArgNumbers;
++  SmallVector<Value> outsideResults(breakOp->getNumOperands());
++  for (auto [k, operand] : llvm::enumerate(breakOp.getOperands())) {
++    auto arg = dyn_cast<BlockArgument>(operand);
++    if (arg && arg.getOwner() == &body) {
++      returnValueArgNumbers.push_back(arg.getArgNumber());
++      continue;
++    }
++    if (loop->isAncestor(operand.getParentBlock()->getParentOp())) {
++      return diag.attachNote(loop->getLoc())
++             << "complex loop structure, cannot infer loop bounds and steps";
++    }
++    outsideResults[k] = operand;
++  }
++
++  if (hasComplexExitLogic(loop, ifOp, breakOp)) {
+     // TODO: handle exit logic in loop unrolling and lower loops, which requires
+     // raise ForOp to keep track of the exit block.
+     return diag.attachNote(loop->getLoc()) << "loop has complex exit logic";
+@@ -691,6 +715,16 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+               "unroll";
+   }
+ 
++  // The exit test goes away with the loop. Where the loop goes on, a value
++  // the test gives the body is what its other branch yields, and that branch
++  // has no operation of its own: the body can use those values as they are.
++  Block *goOnBlock = &ifOp.getThenRegion().front();
++  if (goOnBlock == breakOp->getBlock())
++    goOnBlock = &ifOp.getElseRegion().front();
++  for (auto [result, value] :
++       llvm::zip(ifOp->getResults(), goOnBlock->getTerminator()->getOperands()))
++    result.replaceAllUsesWith(value);
++
+   IRRewriter rewriter{OpBuilder(loop)};
+ 
+   mlir::IndexType indexTy = rewriter.getIndexType();
+@@ -737,19 +771,6 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   loopInfo->upperBound = castToControlTy(loopInfo->upperBound);
+   loopInfo->step = castToControlTy(loopInfo->step);
+ 
+-  // Collect return value arg numbers (indices).
+-  llvm::SetVector<int64_t> returnValueArgNumbers;
+-  for (auto op : breakOp.getOperands()) {
+-    if (auto arg = dyn_cast<BlockArgument>(op)) {
+-      returnValueArgNumbers.insert(arg.getArgNumber());
+-    } else {
+-      // Assuming that we only handle break has operands that are all
+-      // BlockArguments.
+-      return diag.attachNote(loop->getLoc())
+-             << "complex loop structure, cannot infer loop bounds and steps";
+-    }
+-  }
+-
+   // Reorder loop operands to put return values first, and iterator last.
+   SmallVector<Value> forOperands =
+       reorderValues(loop->getOperands(), returnValueArgNumbers,
+@@ -766,8 +787,13 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   }
+ 
+   // Create the new ForOp with reordered operands.
++  SmallVector<Type> forResultTypes;
++  for (auto [k, type] : llvm::enumerate(loop->getResultTypes())) {
++    if (!outsideResults[k])
++      forResultTypes.push_back(type);
++  }
+   auto forOp = HLCF::ForOp::create(
+-      rewriter, loop->getLoc(), loop->getResultTypes(), loopInfo->lowerBound,
++      rewriter, loop->getLoc(), forResultTypes, loopInfo->lowerBound,
+       loopInfo->upperBound, loopInfo->step, forOperands,
+       loop.getUnrollLevelValue(), loopInfo->cmpPredicate,
+       loopInfo->indVarCompute);
+@@ -852,7 +878,15 @@ LogicalResult RaiseForLoops::raiseForLoops(LoopOp loop,
+   rewriter.inlineBlockBefore(breakOp->getBlock(), forOp->getNextNode());
+   breakOp->erase();
+ 
+-  loop->replaceAllUsesWith(forOp.getResults());
++  // Each result of the loop is one of the for-loop's, in the break's order,
++  // or the value from outside the loop that the break carried.
++  unsigned nextForResult = 0;
++  for (auto [k, result] : llvm::enumerate(loop->getResults())) {
++    if (outsideResults[k])
++      result.replaceAllUsesWith(outsideResults[k]);
++    else
++      result.replaceAllUsesWith(forOp->getResult(nextForResult++));
++  }
+ 
+   // Erase the original loop.
+   rewriter.eraseOp(loop);
+diff --git a/Mojo/test/kgen/transforms/raise-for-loops.mlir b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+index f511551b572119d43a86e1bdacb325b50eeb828c..419607b7256633a47f165fd5496c15505bdc2767 100644
+--- a/Mojo/test/kgen/transforms/raise-for-loops.mlir
++++ b/Mojo/test/kgen/transforms/raise-for-loops.mlir
+@@ -1310,3 +1310,185 @@ kgen.func @break_carries_a_rotated_value(%p: !kgen.pointer<index>,
+   }
+   hlcf.return %r : index
+ }
++
++// -----
++
++// What the loop gives is what its `break` carries, whatever that is and in
++// the order the `break` has it.
++
++// A value from outside the loop: the counted loop has no result of its own,
++// and what read the loop's result reads that value.
++// CHECK-LABEL: @break_carries_a_value_from_outside
++kgen.func @break_carries_a_value_from_outside(%n: index, %m: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK:      hlcf.for [%idx0 to %idx10 step %idx1 slt add] (%arg2 = %idx0 : index, %arg3 = %arg1 : index) {
++  // CHECK:        hlcf.for.yield [induction_var ({{%.*}} : index)] [retvals ()] [iterargs ({{%.*}} : index)]
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return %arg0 : index
++  %r = hlcf.loop (%i = %idx0 : index, %a = %m : index) -> index {
++    %k = index.cmp slt(%i, %idx10)
++    %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    hlcf.if %c {
++      hlcf.yield
++    } else {
++      hlcf.break %n : index
++    }
++    %next = index.add %i, %idx1
++    %sum = index.add %a, %i
++    hlcf.continue %next, %sum : index, index
++  }
++  hlcf.return %r : index
++}
++
++// An argument of the loop around it is such a value too.
++// CHECK-LABEL: @break_carries_an_outer_loops_argument
++kgen.func @break_carries_an_outer_loops_argument(%n: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK:      hlcf.loop (%arg1 = %arg0 : index) -> index {
++  // CHECK-NEXT:   hlcf.for [%idx0 to %idx10 step %idx1 slt add] (%arg2 = %idx0 : index, %arg3 = %idx1 : index) {
++  // CHECK:          hlcf.for.yield [induction_var ({{%.*}} : index)] [retvals ()] [iterargs ({{%.*}} : index)]
++  // CHECK-NEXT:   }
++  // CHECK-NEXT:   hlcf.break %arg1 : index
++  %o = hlcf.loop (%outer = %n : index) -> index {
++    %r = hlcf.loop (%i = %idx0 : index, %a = %idx1 : index) -> index {
++      %k = index.cmp slt(%i, %idx10)
++      %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++      hlcf.if %c {
++        hlcf.yield
++      } else {
++        hlcf.break %outer : index
++      }
++      %next = index.add %i, %idx1
++      %sum = index.add %a, %i
++      hlcf.continue %next, %sum : index, index
++    }
++    hlcf.break %r : index
++  }
++  hlcf.return %o : index
++}
++
++// Two of the loop's arguments, the later one first: the results come in the
++// order of the `break`, so the difference below is still the second argument
++// less the first.
++// CHECK-LABEL: @break_carries_arguments_in_another_order
++kgen.func @break_carries_arguments_in_another_order(%m: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK:      [[R:%.*]]:2 = hlcf.for [%idx0 to %idx10 step %idx1 slt add] (%arg1 = %idx0 : index, %arg2 = %idx1 : index, %arg3 = %arg0 : index) -> (index, index) {
++  // CHECK:        [[SUM:%.*]] = index.add %arg3, %arg1
++  // CHECK-NEXT:   [[TWICE:%.*]] = index.add %arg2, %arg2
++  // CHECK-NEXT:   hlcf.for.yield [induction_var ({{%.*}} : index)] [retvals ([[TWICE]], [[SUM]] : index, index)] [iterargs ()]
++  // CHECK-NEXT: }
++  // CHECK-NEXT: [[D:%.*]] = index.sub [[R]]#0, [[R]]#1
++  // CHECK-NEXT: hlcf.return [[D]] : index
++  %r:2 = hlcf.loop (%i = %idx0 : index, %a = %m : index, %b = %idx1 : index) -> (index, index) {
++    %k = index.cmp slt(%i, %idx10)
++    %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    hlcf.if %c {
++      hlcf.yield
++    } else {
++      hlcf.break %b, %a : index, index
++    }
++    %next = index.add %i, %idx1
++    %sum = index.add %a, %i
++    %twice = index.add %b, %b
++    hlcf.continue %next, %sum, %twice : index, index, index
++  }
++  %d = index.sub %r#0, %r#1
++  hlcf.return %d : index
++}
++
++// A value made in the pass that leaves is not there once the test is the
++// counted loop's own: the loop is left as it is.
++// CHECK-LABEL: @break_carries_a_value_made_in_the_pass
++kgen.func @break_carries_a_value_made_in_the_pass(%m: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK-NOT: hlcf.for
++  // CHECK:     hlcf.loop
++  // CHECK:     hlcf.break {{%.*}} : index
++  %r = hlcf.loop (%i = %idx0 : index, %a = %m : index) -> index {
++    %made = index.add %a, %i
++    %k = index.cmp slt(%i, %idx10)
++    %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    hlcf.if %c {
++      hlcf.yield
++    } else {
++      hlcf.break %made : index
++    }
++    %next = index.add %i, %idx1
++    hlcf.continue %next, %made : index, index
++  }
++  hlcf.return %r : index
++}
++
++// -----
++
++// The exit test hands values to the rest of the pass (the branch that goes
++// on yields them). The test goes away with the `if`, and the pass reads
++// what that branch yielded.
++// CHECK-LABEL: @exit_test_gives_values_to_the_pass
++kgen.func @exit_test_gives_values_to_the_pass(%n: index, %m: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK:      [[R:%.*]] = hlcf.for [%idx0 to %idx10 step %idx1 slt add] (%arg2 = %idx0 : index, %arg3 = %arg1 : index) -> index {
++  // CHECK-NOT:    hlcf.if
++  // CHECK:        kgen.call @foo(%arg1) : (index) -> ()
++  // CHECK:        [[SUM:%.*]] = index.add %arg3, %arg0
++  // CHECK-NEXT:   hlcf.for.yield [induction_var ({{%.*}} : index)] [retvals ([[SUM]] : index)] [iterargs ()]
++  // CHECK-NEXT: }
++  // CHECK-NEXT: hlcf.return [[R]] : index
++  %r = hlcf.loop (%i = %idx0 : index, %a = %m : index) -> index {
++    %k = index.cmp slt(%i, %idx10)
++    %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    %y:2 = hlcf.if %c -> index, index {
++      hlcf.yield %n, %m : index, index
++    } else {
++      hlcf.break %a : index
++    }
++    kgen.call @foo(%y#1) : (index) -> ()
++    %next = index.add %i, %idx1
++    %sum = index.add %a, %y#0
++    hlcf.continue %next, %sum : index, index
++  }
++  hlcf.return %r : index
++}
++
++// -----
++
++// The tested argument is not counted: what it becomes is another argument
++// plus one. This is no counted loop, and it is left as it is.
++// CHECK-LABEL: @step_is_another_arguments
++kgen.func @step_is_another_arguments(%m: index) -> index {
++  %idx0 = index.constant 0
++  %idx1 = index.constant 1
++  %idx10 = index.constant 10
++
++  // CHECK-NOT: hlcf.for
++  // CHECK:     hlcf.loop
++  // CHECK:     hlcf.continue
++  %r = hlcf.loop (%i = %idx0 : index, %a = %m : index) -> index {
++    %k = index.cmp slt(%i, %idx10)
++    %c = pop.cast_from_builtin %k : i1 to !kgen.scalar<bool>
++    hlcf.if %c {
++      hlcf.yield
++    } else {
++      hlcf.break %a : index
++    }
++    %next = index.add %a, %idx1
++    hlcf.continue %next, %i : index, index
++  }
++  hlcf.return %r : index
++}

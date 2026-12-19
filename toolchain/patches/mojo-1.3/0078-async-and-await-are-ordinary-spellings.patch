@@ -1,0 +1,135 @@
+diff --git a/Mojo/lib/MojoParser/DeclResolution.cpp b/Mojo/lib/MojoParser/DeclResolution.cpp
+index d6bbfba61d5bb8b87e5b624057117b737977eae1..47521a4da6c3bcdd3bad681888395bed8fbe6a96 100644
+--- a/Mojo/lib/MojoParser/DeclResolution.cpp
++++ b/Mojo/lib/MojoParser/DeclResolution.cpp
+@@ -2401,7 +2401,7 @@ LogicalResult DefASTDecl::resolveSignature(Lexer &lexer) {
+       // TODO(MOCO-2287): Support async defaulted trait methods
+       shared.emitError(funcOp.getLoc())
+           << "async defaulted trait methods are not supported; remove the "
+-             "method or remove '__async'";
++             "method or remove 'async'";
+       return failure();
+     }
+   }
+diff --git a/Mojo/lib/MojoParser/ParserBase.cpp b/Mojo/lib/MojoParser/ParserBase.cpp
+index d0d653de9f93f886935352e0e53e832187601fba..6dc1be727db53b75b59679970f1214bec1e6675b 100644
+--- a/Mojo/lib/MojoParser/ParserBase.cpp
++++ b/Mojo/lib/MojoParser/ParserBase.cpp
+@@ -31,19 +31,6 @@ MojoInflightDiag ParserBase::emitError(SMLoc loc, const Twine &message) {
+   return diag;
+ }
+ 
+-void ParserBase::warnIfUnprefixedAsyncSpelling(const Token &tok) {
+-  StringRef spelling = tok.getSpelling();
+-  if (spelling != "async" && spelling != "await")
+-    return;
+-  emitWarning(tok.getLoc(),
+-              "async/await support in Mojo is experimental and unstable, "
+-              "there are many known issues. Please do not use it in "
+-              "production and do not expect correctness. To suppress this "
+-              "warning, use '__async' and '__await' keywords. That does not "
+-              "make the feature stable, it merely suppresses the warning.")
+-      << FixIt::replaceToken(tok.getLoc(), ("__" + spelling).str());
+-}
+-
+ ParseResult ParserBase::rejectTokenAtStartOfLine(const Twine &what) const {
+   return rejectTokenAtStartOfLine(getToken(), what);
+ }
+diff --git a/Mojo/lib/MojoParser/ParserBase.h b/Mojo/lib/MojoParser/ParserBase.h
+index f0b11515fbd82aa99d786370bee22aa153255edf..5faa369223cd19c56bd9a11fcc0da68d9ff49fd9 100644
+--- a/Mojo/lib/MojoParser/ParserBase.h
++++ b/Mojo/lib/MojoParser/ParserBase.h
+@@ -57,10 +57,6 @@ public:
+     return emitError(getToken().getLoc(), message);
+   }
+ 
+-  /// Warn if `tok` is the unprefixed `async` or `await` spelling of the
+-  /// unstable `__async` or `__await` keyword.
+-  void warnIfUnprefixedAsyncSpelling(const Token &tok);
+-
+   //===--------------------------------------------------------------------===//
+   // Location Handling
+   //===--------------------------------------------------------------------===//
+diff --git a/Mojo/lib/MojoParser/ParserExprs.cpp b/Mojo/lib/MojoParser/ParserExprs.cpp
+index 2cdd065ef7f4eed2f4fe88b7478ffc0d2c1b1792..b16bf879e0c61c36490d5b3420e0f75466e5b8b3 100644
+--- a/Mojo/lib/MojoParser/ParserExprs.cpp
++++ b/Mojo/lib/MojoParser/ParserExprs.cpp
+@@ -531,7 +531,6 @@ ParseResult ExprParser::parsePrimaryExpr(ExprNode *&result) {
+   case Token::equal_equal:
+   case Token::kw_comptime:
+   case Token::kw_not: { // u_expr
+-    warnIfUnprefixedAsyncSpelling(startTok);
+     consumeToken();
+     // Get the kind enum and the precedence of the subexpression.
+     auto [unaryKind, subExprPrec] = getUnaryOpInfo(startTok.getKind());
+@@ -1419,7 +1418,6 @@ ParseResult ExprParser::parseFunctionType(ExprNode *&result) {
+   ParsedArgumentList fnSignature;
+ 
+   // Parse the function effects from the leading keyword.
+-  warnIfUnprefixedAsyncSpelling(getToken());
+   fnSignature.effects.setAsync(consumeIf(Token::kw___async));
+   // TODO(26.5): Remove support for 'fn' entirely.
+   if (getToken().is(Token::kw_fn)) {
+diff --git a/Mojo/lib/MojoParser/ParserStmts.cpp b/Mojo/lib/MojoParser/ParserStmts.cpp
+index 59d32c065755ef2b87bba521ab8de6425209e0de..429f2f6af73534da24e57e0fe1d80a8fcd4f88b8 100644
+--- a/Mojo/lib/MojoParser/ParserStmts.cpp
++++ b/Mojo/lib/MojoParser/ParserStmts.cpp
+@@ -826,9 +826,9 @@ static void diagnoseIgnoredResult(const ExprNode *expr, CValue value,
+   // TODO: This should be handled with linear types.
+   if (shared.typeHasMember(valueType, "__await__", expr->getLoc())) {
+     shared.emitWarning(expr->getLoc())
+-        << valueType << " value is not awaited; use '__await' to get its result"
++        << valueType << " value is not awaited; use 'await' to get its result"
+         << expr->getRange()
+-        << FixIt::insertBeforeToken(expr->getRangeStart(), "__await ");
++        << FixIt::insertBeforeToken(expr->getRangeStart(), "await ");
+     return;
+   }
+ 
+@@ -5552,7 +5552,6 @@ StmtParser::parseImportModuleName(SharedState::ImportPath &parsedName,
+ 
+ ParseResult StmtParser::parseDefFnStmt(LexerCursor startCursor,
+                                        size_t curIndent) {
+-  warnIfUnprefixedAsyncSpelling(getToken());
+   if (consumeIf(Token::kw___async) && rejectTokenAtStartOfLine("'def' keyword"))
+     return failure();
+   consumeToken(); // Consume either 'def' or 'fn'.
+diff --git a/Mojo/test/mojo-parser/decls/decls_diags.mojo b/Mojo/test/mojo-parser/decls/decls_diags.mojo
+index 9a8b901c5b1df59a9ced3ec90ab3cc984becb523..f0994101b2e1071d890437bb552133d47d7b4611 100644
+--- a/Mojo/test/mojo-parser/decls/decls_diags.mojo
++++ b/Mojo/test/mojo-parser/decls/decls_diags.mojo
+@@ -49,17 +49,16 @@ __async def testAsyncVoid(): pass
+ __async def testAsyncInt() -> Int: return 42
+ 
+ def callsWith():
+-  testAsyncVoid() # expected-warning {{'Coroutine[None, {}]' value is not awaited; use '__await' to get its result}}
+-  testAsyncInt() # expected-warning {{'Coroutine[Int, {}]' value is not awaited; use '__await' to get its result}}
++  testAsyncVoid() # expected-warning {{'Coroutine[None, {}]' value is not awaited; use 'await' to get its result}}
++  testAsyncInt() # expected-warning {{'Coroutine[Int, {}]' value is not awaited; use 'await' to get its result}}
+ 
+-# expected-warning @+1 {{async/await support in Mojo is experimental and unstable, there are many known issues. Please do not use it in production and do not expect correctness. To suppress this warning, use '__async' and '__await' keywords. That does not make the feature stable, it merely suppresses the warning.}}
++# `async` and `await` are the same keywords as `__async` and `__await`: no
++# diagnostic for either spelling.
+ async def testUnprefixedAsync() -> Int: return 1
+ 
+ __async def testUnprefixedAwait() -> Int:
+-  # expected-warning @+1 {{async/await support in Mojo is experimental and unstable}}
+   return await testUnprefixedAsync()
+ 
+-# expected-warning @+1 {{async/await support in Mojo is experimental and unstable}}
+ def testUnprefixedAsyncFnType(f: async def() thin -> Int): pass
+ 
+ 
+diff --git a/Mojo/test/mojo-parser/default_trait_method_diags.mojo b/Mojo/test/mojo-parser/default_trait_method_diags.mojo
+index 754d566f0f07e995896053a9de5f4ccd445a8213..f82dc9d45f7c79504b3fb6fde88218ed5c9095c2 100644
+--- a/Mojo/test/mojo-parser/default_trait_method_diags.mojo
++++ b/Mojo/test/mojo-parser/default_trait_method_diags.mojo
+@@ -65,7 +65,7 @@ struct Bar(AA1, AA2, Movable where False):
+ 
+ 
+ trait WithAsyncMethod:
+-    # expected-error @+1 {{async defaulted trait methods are not supported; remove the method or remove '__async'}}
++    # expected-error @+1 {{async defaulted trait methods are not supported; remove the method or remove 'async'}}
+     __async def async_default_method(self) -> Int:
+         return 42
+ 

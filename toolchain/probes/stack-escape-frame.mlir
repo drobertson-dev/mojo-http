@@ -1,6 +1,8 @@
 // A pointer to a stack allocation is stored in another local before a
-// suspension. The holder is live across the suspension; the pointee must be
-// backed by the coroutine frame too.
+// suspension, and after it the pointee is reached only through the holder.
+// The pointee's lifetime ends after the suspension (as the front end marks
+// it: an origin in use keeps its storage), so it must be backed by the
+// coroutine frame too.
 module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
   // CHECK-LABEL: kgen.func @escape_resume
   // CHECK-NOT: pop.stack_allocation
@@ -19,7 +21,7 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
     co.suspend (%hdl) { co.suspend.end }
     %pointer = pop.load %holder : !kgen.pointer<!kgen.pointer<index>>
     %result = pop.load %pointer : !kgen.pointer<index>
-    pop.stack_alloc.lifetime.end(%holder) : !kgen.pointer<!kgen.pointer<index>>
+    pop.stack_alloc.lifetime.end(%slot, %holder) : !kgen.pointer<index>, !kgen.pointer<!kgen.pointer<index>>
     hlcf.return %result : index
   }
   kgen.func @entry(%value: index) {

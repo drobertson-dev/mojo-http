@@ -151,16 +151,19 @@ its files:
   links with it, as Modular's releases do.
 
 A program built with it loads `libKGENCompilerRTShared.so`, which loads
-the other two libraries of `lib/`, and finds them through a run path that
-names this directory's `lib/`. To run the program on another machine, take
-the three libraries with it and say where they are (`LD_LIBRARY_PATH`, or
-a run path of your own: `-Xlinker -rpath -Xlinker DIR`).
+`libAsyncRTRuntimeGlobals.so`, `libMSupportGlobals.so` and
+`libLLVMSupport.so` from beside itself, and finds it through a run path
+that names this directory's `lib/`. To run the program on another machine,
+take the four libraries with it, in one directory, and say where they are
+(`LD_LIBRARY_PATH`, or a run path of your own: `-Xlinker -rpath -Xlinker
+DIR`). The other libraries of `lib/` are the compiler's own.
 
 ## What is in it
 
     bin/mojo            the launcher (a shell script: it sets the paths)
     libexec/mojo-full   the compiler
-    lib/                the runtime libraries and `mojo/std.mojoc`
+    lib/                the runtime libraries, the compiler's libraries (LLVM,
+                        MLIR) and `mojo/std.mojoc`
     share/licenses/     Modular's license and third-party notices
     {share}/   this file, the manifest, the patches
 
@@ -188,6 +191,27 @@ It was changed: the {patches} patches in ../../mojo-http-toolchain/patches/
 were applied before it was built. They come from the mojo-http project and
 are under the same license. This is not a release of Modular Inc.
 """
+
+# The archive's binaries, and where the build has each. The compiler is linked
+# against LLVM, MLIR and its own pieces as shared libraries, which it finds
+# in `lib/` (its run path names `../lib` from where it is); a program it
+# builds loads the runtime library, which loads the three it needs from
+# beside itself.
+LLVM = "external/+llvm_configure+llvm-project/"
+WANTED = {"libexec/mojo-full": "Mojo/tools/mojo/mojo-full",
+          "lib/libKGENCompilerRTShared.so": "Mojo/libKGENCompilerRTShared.so",
+          "lib/libMSupportGlobals.so": "Support/libMSupportGlobals.so",
+          "lib/libAsyncRTRuntimeGlobals.so": "AsyncRT/libAsyncRTRuntimeGlobals.so",
+          "lib/libLLVMSupport.so": "bazel/internal/libLLVMSupport.so",
+          "lib/libLLVM.so": LLVM + "llvm/libLLVM.so",
+          "lib/libMLIR.so": "bazel/internal/libMLIR.so",
+          "lib/libclangBasic.so": LLVM + "clang/libclangBasic.so",
+          "lib/libKGENPassCLOptions.so": "Mojo/libKGENPassCLOptions.so",
+          "lib/libMDriverCompilation.so": "MLRT/libMDriverCompilation.so"}
+# The libraries a program built with the compiler loads; the rest of `lib/`
+# is the compiler's own.
+RUNTIME = ("lib/libKGENCompilerRTShared.so", "lib/libMSupportGlobals.so",
+           "lib/libAsyncRTRuntimeGlobals.so", "lib/libLLVMSupport.so")
 
 PLAIN = 'def main():\n    print("ok")\n'
 ASYNC = '__async def _f() -> Int:\n    return 1\n\n\ndef main():\n    _ = _f\n    print("ok")\n'
@@ -266,9 +290,12 @@ def same_in_use(original: Path, changed: Path) -> dict:
     To a linker (`cc` reads a library's sections when a program is linked
     against it): every allocated section is there under the same name, with
     the same type, flags, address, offset, size, alignment and contents, and
-    points at the same sections. One difference is let through: `strip`
+    points at the same sections. Two differences are let through: `strip`
     writes the entry size of an init or fini array as 8 where the linker
-    left 0."""
+    left 0, and it may give a section that has no bytes in the file (`.bss`,
+    `.tbss`) another offset (it rounds `.tbss`'s up to the section's
+    alignment): such an offset names no bytes, and what places the section
+    in memory, its address and the program headers, is compared."""
     a, b = original.read_bytes(), changed.read_bytes()
     pa, pb = segments(a, original.name), segments(b, changed.name)
     if pa != pb:
@@ -304,7 +331,8 @@ def same_in_use(original: Path, changed: Path) -> dict:
         raise Stop(f"{changed.name}: its allocated sections changed: {sorted(sa.keys() ^ sb.keys())[:5]}")
     for name, x in sa.items():
         y = sb[name]
-        for field in ("type", "flags", "addr", "offset", "size", "link", "info", "align"):
+        fields = ("type", "flags", "addr", "size", "link", "info", "align")
+        for field in fields if x["type"] == 8 else (*fields, "offset"):
             if x[field] != y[field]:
                 raise Stop(f"{changed.name}: section {name} changed ({field})")
         array = x["type"] in (14, 15, 16) and x["entsize"] == 0 and y["entsize"] == 8
@@ -512,10 +540,7 @@ def pack(args: argparse.Namespace) -> None:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("The toolchain is being rebuilt or re-frozen; try again after it.")
-        wanted = {"libexec/mojo-full": "Mojo/tools/mojo/mojo-full",
-                  "lib/libKGENCompilerRTShared.so": "Mojo/libKGENCompilerRTShared.so",
-                  "lib/libMSupportGlobals.so": "Support/libMSupportGlobals.so",
-                  "lib/libAsyncRTRuntimeGlobals.so": "AsyncRT/libAsyncRTRuntimeGlobals.so"}
+        wanted = WANTED
         stage = DIST / name
         if stage.exists():
             shutil.rmtree(stage)
@@ -533,7 +558,7 @@ def pack(args: argparse.Namespace) -> None:
             if not args.keep_debug:
                 subprocess.run(["strip", "--strip-debug", str(stage / target)], check=True)
                 binaries[target] = same_in_use(source, stage / target)
-                if target.startswith("lib/"):  # (the compiler is 190 MB: the libraries are enough)
+                if target in RUNTIME:  # (the small ones are enough to show the comparison refuses)
                     comparison_control(source, stage / target)
             for family, value in needs(stage / target).items():
                 if tuple(map(int, value.split("."))) > tuple(map(int, required.get(family, "0").split("."))):
@@ -602,7 +627,8 @@ def pack(args: argparse.Namespace) -> None:
             "checked": "every segment of each file below has the validated file's bytes, with the same "
                        "program headers and entry point (the ELF header's section-table fields aside), and "
                        "every allocated section is the validated file's: name, type, flags, address, offset, "
-                       "size, links and contents (an init or fini array's entry size is written as 8 for 0). "
+                       "size, links and contents (an init or fini array's entry size is written as 8 for 0, "
+                       "and a section with no bytes in the file may have another offset). "
                        "The comparison first refused four copies of each library with one change each: a "
                        "loaded bit, the entry point, a program header's flags, the dynamic symbols' size",
             "files": binaries,

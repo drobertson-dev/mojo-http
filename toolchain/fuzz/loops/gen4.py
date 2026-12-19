@@ -27,7 +27,7 @@ class G(gen2.G):
         if k == 'return':
             self.emit(f'hlcf.return {r.choice(vis)} : {T}')
         elif k == 'raise':
-            self.emit(f'lit.try.raise "{r.choice(self.tries)}" {r.choice(vis)} : {T}')
+            self.emit(f'lit.try.raise "{r.choice(self.tries)}" handler 0 {r.choice(vis)} : {T}')
         elif k == 'scope':
             self.emit(f'hlcf.break "{self.SCOPE}" {r.choice(vis)} : {T}')
         else:
