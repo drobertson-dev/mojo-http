@@ -25,10 +25,10 @@ def require_destroyed(dropped: IntPtr):
 
 @no_inline
 async def child(x: Int, state: StatePtr, dropped: IntPtr) -> Int:
-    var guard = Guard(dropped)
+    var sentry = Guard(dropped)
     var text = String("a") + String(x)
     var n = text.byte_length()
-    _ = guard^
+    _ = sentry^
     require_destroyed(dropped)
     if not await Checkpoint(state):
         return -n

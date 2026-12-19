@@ -107,22 +107,22 @@ struct TokenLog(Copyable):
         while self._size < size:
             self._size *= 2
         var words = 2 + self._size // 64
-        var mem = alloc(Layout[Atomic[Int]](count=words))
+        var mem = alloc(Layout[Atomic[Int]](length=words))
         self._words = Int(mem^.unsafe_leak())
         var p = _Words(unsafe_from_address=self._words)
         for i in range(words):
             p.unsafe_offset(i).unsafe_write(Atomic[Int](0))
-        p[].store[ordering=Ordering.RELEASE](1)
+        p[].store[ordering=Ordering.release](1)
 
     def __init__(out self, *, copy: Self):
         self._words = copy._words
         self._size = copy._size
-        _ = _Words(unsafe_from_address=self._words)[].fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _Words(unsafe_from_address=self._words)[].fetch_add[ordering=Ordering.acquire_release](1)
 
     def __deinit__(deinit self):
         var p = _Words(unsafe_from_address=self._words)
-        if p[].fetch_add[ordering=Ordering.ACQUIRE_RELEASE](-1) == 1:
-            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Atomic[Int]](count=2 + self._size // 64)))
+        if p[].fetch_add[ordering=Ordering.acquire_release](-1) == 1:
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Atomic[Int]](length=2 + self._size // 64)))
 
     def size(self) -> Int:
         return self._size
@@ -131,7 +131,7 @@ struct TokenLog(Copyable):
         """The number for a new token. Its bit was that of the token `size`
         before it, which from now on is too old to be taken."""
         var p = _Words(unsafe_from_address=self._words)
-        var n = p[unsafe_offset=1].fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        var n = p[unsafe_offset=1].fetch_add[ordering=Ordering.acquire_release](1)
         _ = self._bit(n, False)
         return n
 
@@ -147,18 +147,18 @@ struct TokenLog(Copyable):
         return self._kept(number)
 
     def _kept(self, number: Int) -> Bool:
-        var next = _Words(unsafe_from_address=self._words)[unsafe_offset=1].load[ordering=Ordering.ACQUIRE]()
+        var next = _Words(unsafe_from_address=self._words)[unsafe_offset=1].load[ordering=Ordering.acquire]()
         return number >= 0 and number < next and next - number <= self._size
 
     def _bit(self, number: Int, on: Bool) -> Bool:
         """Set or clear the number's bit; whether it was set."""
         var word = _Words(unsafe_from_address=self._words).unsafe_offset(2 + (number & (self._size - 1)) // 64)
         var bit = 1 << (number & 63)
-        var has = word[].load[ordering=Ordering.ACQUIRE]()
+        var has = word[].load[ordering=Ordering.acquire]()
         while True:
             var want = (has | bit) if on else (has & ~bit)
             if want == has or word[].compare_exchange[
-                success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+                success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
             ](has, want):
                 return (has & bit) != 0
 

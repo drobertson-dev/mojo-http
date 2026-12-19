@@ -89,7 +89,7 @@ def summary(s: Int) raises -> String:
         out += String(p.name, "|", p.file, "|", p.filename, "|")
         if p.file:
             var u = _upload_of(sp, p)  # what a route is given
-            out += String(u.size, "|", StringSlice(unsafe_from_utf8=Span(u.read())))
+            out += String(u.size, "|", StringSpan(unsafe_from_utf8=Span(u.read())))
         else:
             out += p.text
         out += ";"
@@ -195,7 +195,7 @@ def test_past_a_mebibyte_to_disk() raises:
     assert_false(u.closed())
     var back = u.read()
     assert_equal(len(back), big.byte_length())
-    assert_true(StringSlice(unsafe_from_utf8=Span(back)) == big)
+    assert_true(StringSpan(unsafe_from_utf8=Span(back)) == big)
     # One made without the descriptor reads the file by its name.
     var named = UploadFile("big.txt", None, sp.files[0].size, List[UInt8](), path)
     assert_equal(len(named.read()), big.byte_length())
@@ -452,7 +452,7 @@ def test_a_spool_file_whose_name_becomes_a_link_takes_the_rest() raises:
             back = u.read()
         except:
             pass
-        whole = StringSlice(unsafe_from_utf8=Span(back)) == big
+        whole = StringSpan(unsafe_from_utf8=Span(back)) == big
     _close_spool(s)
     var left = len(listdir(dir))  # the name went with the spool, link or not
     if exists(target):
@@ -674,7 +674,7 @@ def run(port: Int, req: String, piece: Int = 1 << 30, stop: Int = -1) -> String:
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 
@@ -710,7 +710,7 @@ def test_a_large_upload_over_http() raises:
     _ = server.join()
     assert_true(r.startswith("HTTP/1.1 200 "), String(r[byte = 0 : min(200, r.byte_length())]))
     assert_equal(body(r), String('{"title":"big","size":', content.byte_length(), ',"in_memory":false,"sum":', total, "}"))
-    assert_true(seen.find("mojo-http-upload-") >= 0, seen)  # it was spooled...
+    assert_true("mojo-http-upload-" in seen, seen)  # it was spooled...
     assert_equal(spooled_files(), before)  # ...and removed after
 
 

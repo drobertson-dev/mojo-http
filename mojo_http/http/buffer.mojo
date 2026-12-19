@@ -70,7 +70,7 @@ def _put_pair(at: Int, r: Int):
 
 
 comptime _INT_ROOM = 20
-"""The most bytes an Int's decimal takes: Int.MIN's sign and 19 digits."""
+"""The most bytes an Int's decimal takes: Int.min's sign and 19 digits."""
 
 
 @no_inline
@@ -83,7 +83,7 @@ def _write_int(at: Int, v: Int) -> Int:
     if v < 0:
         Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = UInt8(0x2D)  # "-"
         sign = 1
-        x = UInt64(0) - UInt64(v)  # the magnitude, Int.MIN included
+        x = UInt64(0) - UInt64(v)  # the magnitude, Int.min included
     else:
         x = UInt64(v)
     var n = _digits(x)
@@ -137,7 +137,7 @@ struct ByteBuf(Movable):
 
     def __init__(out self, capacity: Int = 4096):
         if capacity > 0:
-            self._data = alloc(Layout[UInt8](count=capacity)).into_thin()
+            self._data = alloc(Layout[UInt8](length=capacity)).into_thin()
         else:
             self._data = ThinAllocation(unsafe_owned_ptr=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=_NO_STORAGE))
         self.cap = max(capacity, 0)
@@ -146,7 +146,7 @@ struct ByteBuf(Movable):
 
     def __deinit__(deinit self):
         if self.cap > 0:
-            dealloc(self._data^.unsafe_with_layout(Layout[UInt8](count=self.cap)))
+            dealloc(self._data^.unsafe_with_layout(Layout[UInt8](length=self.cap)))
         else:
             _ = self._data^.unsafe_leak()
 
@@ -220,12 +220,12 @@ struct ByteBuf(Movable):
         var new_cap = max(self.cap * 2, 64)
         while new_cap < need:
             new_cap *= 2
-        var nd = alloc(Layout[UInt8](count=new_cap)).into_thin()
+        var nd = alloc(Layout[UInt8](length=new_cap)).into_thin()
         if self.end > 0:
             copy_bytes(Int(nd.unsafe_ptr()), Int(self._data.unsafe_ptr()), self.end)
         var old = self._data^
         if self.cap > 0:
-            dealloc(old^.unsafe_with_layout(Layout[UInt8](count=self.cap)))
+            dealloc(old^.unsafe_with_layout(Layout[UInt8](length=self.cap)))
         else:
             _ = old^.unsafe_leak()
         self._data = nd^

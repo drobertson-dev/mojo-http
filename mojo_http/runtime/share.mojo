@@ -121,7 +121,7 @@ struct CoreShare(Movable):
         var since = self.wall_at
         self.wall_at = now
         self.cpu_at = cpu
-        if self.shared.load[ordering=Ordering.RELAXED]() != 0:
+        if self.shared.load[ordering=Ordering.relaxed]() != 0:
             return SHARE_SPREAD if load > _SPREAD_ABOVE else SHARE_KEEP
         if load >= _SHARE_BELOW:
             self.quiet_since = 0
@@ -144,7 +144,7 @@ struct CoreShare(Movable):
         else:
             self.hold_ns = min(max(2 * self.hold_ns, _HOLD_NS), _HOLD_MAX_NS)
             self.hold_until = now + self.hold_ns
-        self.shared.store[ordering=Ordering.RELEASE](1 if share else 0)
+        self.shared.store[ordering=Ordering.release](1 if share else 0)
 
     def place(self, tid: Int, worker: Int, share: Bool):
         """Keep the thread `tid` (0: the caller), which is `worker`, where the
@@ -163,11 +163,11 @@ struct CoreShare(Movable):
     @always_inline
     def _try_lock(mut self) -> Bool:
         var free = 0
-        return self.lock.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](free, 1)
+        return self.lock.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](free, 1)
 
     @always_inline
     def _unlock(mut self):
-        self.lock.store[ordering=Ordering.RELEASE](0)
+        self.lock.store[ordering=Ordering.release](0)
 
     def _lock(mut self):
         """For a worker joining or leaving: the holder may be on this very core,
@@ -197,7 +197,7 @@ def core_share_join(addr: Int, worker: Int):
     var p = SharePtr(unsafe_from_address=addr)
     p[]._lock()
     p[].tids[worker] = thread_id()
-    p[].place(0, worker, p[].shared.load[ordering=Ordering.RELAXED]() != 0)
+    p[].place(0, worker, p[].shared.load[ordering=Ordering.relaxed]() != 0)
     p[]._unlock()
 
 
@@ -215,7 +215,7 @@ def core_share_leave(addr: Int, worker: Int):
 def core_share_turn(addr: Int, now: Int):
     """Once a turn of a worker's loop: the look, when it's due."""
     var p = SharePtr(unsafe_from_address=addr)
-    if now >= p[].next_look.load[ordering=Ordering.RELAXED]():
+    if now >= p[].next_look.load[ordering=Ordering.relaxed]():
         _look(addr, now)
 
 
@@ -227,14 +227,14 @@ def _look(addr: Int, now: Int):
     var what = p[].judge(now, process_cpu_ns())
     if what != SHARE_KEEP:
         p[]._move(what == SHARE_SHARE, now)
-    var sharing = p[].shared.load[ordering=Ordering.RELAXED]() != 0
-    p[].next_look.store[ordering=Ordering.RELEASE](now + (_SHARED_EVERY_NS if sharing else _EVERY_NS))
+    var sharing = p[].shared.load[ordering=Ordering.relaxed]() != 0
+    p[].next_look.store[ordering=Ordering.release](now + (_SHARED_EVERY_NS if sharing else _EVERY_NS))
     p[]._unlock()
 
 
 @always_inline
 def core_share_sharing(addr: Int) -> Bool:
-    return SharePtr(unsafe_from_address=addr)[].shared.load[ordering=Ordering.RELAXED]() != 0
+    return SharePtr(unsafe_from_address=addr)[].shared.load[ordering=Ordering.relaxed]() != 0
 
 
 def crowded(tasks: Int, took_ns: Int) -> Bool:
@@ -253,15 +253,15 @@ def _spread(addr: Int, now: Int):
     var p = SharePtr(unsafe_from_address=addr)
     if not p[]._try_lock():
         return  # being looked at or moved: the next crowded wait tries again
-    if p[].shared.load[ordering=Ordering.RELAXED]() != 0:
+    if p[].shared.load[ordering=Ordering.relaxed]() != 0:
         # The CPU time used while sharing isn't the next look's to judge by.
         p[].wall_at = 0
         p[]._move(False, now)
-        p[].next_look.store[ordering=Ordering.RELEASE](now + _EVERY_NS)
+        p[].next_look.store[ordering=Ordering.release](now + _EVERY_NS)
     p[]._unlock()
 
 
 def core_share_state(addr: Int) -> Int:
     """For tests and reports: 2 * switches + (1 if sharing)."""
     var p = SharePtr(unsafe_from_address=addr)
-    return 2 * p[].switches + p[].shared.load[ordering=Ordering.ACQUIRE]()
+    return 2 * p[].switches + p[].shared.load[ordering=Ordering.acquire]()

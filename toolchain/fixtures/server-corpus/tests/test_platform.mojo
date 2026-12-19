@@ -407,7 +407,7 @@ def test_poller_errors_and_coalesced_wake() raises:
     _ = poller^
 
 
-comptime VoidPtr = OptionalPointer[NoneType, MutUntrackedOrigin]
+comptime VoidPtr = Optional[Pointer[NoneType, MutUntrackedOrigin]]
 
 
 struct WakeData:

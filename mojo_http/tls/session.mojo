@@ -245,7 +245,7 @@ def tls_cert_new(cert_pem: StringSpan, key_pem: StringSpan) raises -> Int:
 
 
 def tls_cert_retain(addr: Int):
-    _ = CertPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = CertPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def tls_cert_release(addr: Int):
@@ -253,7 +253,7 @@ def tls_cert_release(addr: Int):
     if addr == 0:
         return
     var c = CertPtr(unsafe_from_address=addr)
-    if c[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if c[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         c.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[TlsCert].single()))
 
@@ -262,13 +262,13 @@ def tls_cert_release(addr: Int):
 def _lock(mut a: Atomic[Int]):
     while True:
         var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
 
 
 @always_inline
 def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.RELEASE](0)
+    a.store[ordering=Ordering.release](0)
 
 
 struct TlsConfig(Movable):

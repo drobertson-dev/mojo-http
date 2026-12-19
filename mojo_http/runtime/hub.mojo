@@ -58,13 +58,13 @@ comptime DEFAULT_MAX_PENDING = 1024
 def _lock(mut a: Atomic[Int]):
     while True:
         var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
 
 
 @always_inline
 def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.RELEASE](0)
+    a.store[ordering=Ordering.release](0)
 
 
 # ------------------------------------------------------------- a message
@@ -89,7 +89,7 @@ comptime _MsgPtr = Pointer[_Msg, MutUntrackedOrigin]
 
 def _msg_unref(addr: Int):
     var m = _MsgPtr(unsafe_from_address=addr)
-    if m[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if m[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         m.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=m).unsafe_with_layout(Layout[_Msg].single()))
 
@@ -133,7 +133,7 @@ comptime _BoxPtr = Pointer[_Box, MutUntrackedOrigin]
 
 def _box_unref(addr: Int):
     var b = _BoxPtr(unsafe_from_address=addr)
-    if b[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if b[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         # Nobody else can reach it now: what it still holds goes with it.
         var i = b[].head
         while i < len(b[].queue):
@@ -167,7 +167,7 @@ def _box_put(addr: Int, msg: Int) -> Bool:
             i += 1
         swap(kept, b[].queue)
         b[].head = 0
-    _ = _MsgPtr(unsafe_from_address=msg)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = _MsgPtr(unsafe_from_address=msg)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
     b[].queue.append(msg)
     _unlock(b[].lock)
     if old != 0:
@@ -275,7 +275,7 @@ comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
 
 def _release(shared: Int):
     var s = _SharedPtr(unsafe_from_address=shared)
-    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if s[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         s.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))
 
@@ -311,7 +311,7 @@ def _subscribe(shared: Int, topics: List[String], max_pending: Int) -> Int:
     if refused:
         _box_unref(addr)
         return 0
-    _ = s[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)  # the mailbox's hold on the hub
+    _ = s[].refs.fetch_add[ordering=Ordering.acquire_release](1)  # the mailbox's hold on the hub
     return addr
 
 
@@ -355,7 +355,7 @@ def _unsubscribe(shared: Int, addr: Int):
 def _hold_all(list: List[Int], mut targets: List[Int]):
     """A topic's mailboxes, each held (a reference) for a delivery."""
     for i in range(len(list)):
-        _ = _BoxPtr(unsafe_from_address=list[i])[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _BoxPtr(unsafe_from_address=list[i])[].refs.fetch_add[ordering=Ordering.acquire_release](1)
         targets.append(list[i])
 
 
@@ -397,7 +397,7 @@ def _close(shared: Int):
         for i in range(len(entry.value)):
             var addr = entry.value[i]
             if addr not in all:
-                _ = _BoxPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+                _ = _BoxPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
                 all.append(addr)
     s[].topics = Dict[String, List[Int]]()
     _unlock(s[].lock)
@@ -491,7 +491,7 @@ struct Hub(ImplicitlyCopyable):
 
     def __init__(out self, *, copy: Self):
         self._shared = copy._shared
-        _ = _SharedPtr(unsafe_from_address=self._shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _SharedPtr(unsafe_from_address=self._shared)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
     def __deinit__(deinit self):
         _release(self._shared)

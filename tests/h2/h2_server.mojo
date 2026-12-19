@@ -23,7 +23,7 @@ def query_int(req: Request, key: StringSpan, default: Int) -> Int:
     var q = String(req.query())
     for part in q.split("&"):
         var kv = String(part)
-        var eq = kv.find("=")
+        var eq = kv.find("=").or_else(-1)
         if eq > 0 and String(kv[byte=:eq]) == key:
             try:
                 return Int(String(kv[byte = eq + 1 :]))
@@ -36,7 +36,7 @@ def query_str(req: Request, key: StringSpan) -> String:
     var q = String(req.query())
     for part in q.split("&"):
         var kv = String(part)
-        var eq = kv.find("=")
+        var eq = kv.find("=").or_else(-1)
         if eq > 0 and String(kv[byte=:eq]) == key:
             return String(kv[byte = eq + 1 :])
     return String()
@@ -193,7 +193,7 @@ def handle(req: Request, res: Response):
 
 @no_inline
 def new_acc() -> Int:
-    var p = alloc(Layout[Int](count=2))
+    var p = alloc(Layout[Int](length=2))
     p.unsafe_ptr()[unsafe_offset=0] = 0
     p.unsafe_ptr()[unsafe_offset=1] = 0
     return Int(p^.unsafe_leak())
@@ -215,7 +215,7 @@ def acc_add(acc: Int, p: Int, n: Int):
 def finish_count(res: Response, acc: Int, code: Int):
     var a = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=acc)
     res.text(String(a[], " ", a[unsafe_offset=1], " ", code))
-    dealloc(ThinAllocation(unsafe_owned_ptr=a).unsafe_with_layout(Layout[Int](count=2)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=a).unsafe_with_layout(Layout[Int](length=2)))
 
 
 __async def count_body(req: Request, res: Response) -> Int:

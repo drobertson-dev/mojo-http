@@ -239,12 +239,12 @@ struct RedisConfig(Copyable, Movable):
         elif not text.startswith("redis://"):
             raise Error("redis URL: expected redis:// or rediss://")
         var rest = String(text[byte=skip:])
-        var q = rest.find("?")
+        var q = rest.find("?").or_else(-1)
         if q >= 0:
             var query = String(rest[byte = q + 1 :])
             rest = String(text[byte=skip : skip + q])
             for part in query.split("&"):
-                var eq = part.find("=")
+                var eq = part.find("=").or_else(-1)
                 var key = String(part[byte=:eq]) if eq >= 0 else String(part)
                 var value = _unescape(part[byte = eq + 1 :]) if eq >= 0 else String()
                 if key == "ca_file":
@@ -269,26 +269,26 @@ struct RedisConfig(Copyable, Movable):
                 raise Error("redis URL: ca_file, verify, cert_file and key_file are for rediss://")
             if client_cert and (c.cert_file.byte_length() == 0 or c.key_file.byte_length() == 0):
                 raise Error("redis URL: cert_file and key_file go together")
-        var slash = rest.find("/")
+        var slash = rest.find("/").or_else(-1)
         var authority = rest.copy()
         if slash >= 0:
             var db = String(rest[byte = slash + 1 :])
             if db.byte_length() > 0:
                 c.db = Int(db)
             authority = String(rest[byte=:slash])
-        var at = authority.rfind("@")
+        var at = authority.rfind("@").or_else(-1)
         var hostport = authority.copy()
         if at >= 0:
             var userinfo = String(authority[byte=:at])
             hostport = String(authority[byte = at + 1 :])
-            var colon = userinfo.find(":")
+            var colon = userinfo.find(":").or_else(-1)
             if colon >= 0:
                 c.user = _unescape(userinfo[byte=:colon])
                 c.password = _unescape(userinfo[byte = colon + 1 :])
             else:
                 c.password = _unescape(userinfo)
         if hostport.startswith("["):
-            var close = hostport.find("]")
+            var close = hostport.find("]").or_else(-1)
             if close < 0:
                 raise Error("redis URL: an unclosed [ in the host")
             c.host = String(hostport[byte=1:close])
@@ -296,7 +296,7 @@ struct RedisConfig(Copyable, Movable):
             if after.startswith(":"):
                 c.port = Int(after[byte=1:])
         else:
-            var colon = hostport.rfind(":")
+            var colon = hostport.rfind(":").or_else(-1)
             if colon >= 0:
                 c.host = String(hostport[byte=:colon])
                 c.port = Int(hostport[byte = colon + 1 :])
@@ -337,12 +337,12 @@ comptime _GONE = 1
 
 
 def _hold(shared: Int):
-    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def _release_shared(shared: Int):
     var s = _SharedPtr(unsafe_from_address=shared)
-    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if s[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         _ = external_call["pthread_key_delete", c_int](s[].key)
         s.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))

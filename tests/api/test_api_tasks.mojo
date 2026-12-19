@@ -158,7 +158,7 @@ def count(mut client: TestClient, path: StringSpan) raises -> Int:
     var r = client.get(path)
     assert_equal(r.status, 200, r.text())
     var text = r.text()  # {"spawned":N}
-    return Int(String(text[byte = text.find(":") + 1 : text.byte_length() - 1]))
+    return Int(String(text[byte = text.find(":").or_else(-1) + 1 : text.byte_length() - 1]))
 
 
 def tasks_a_request(mut client: TestClient, path: StringSpan) raises -> Int:

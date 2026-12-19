@@ -204,7 +204,7 @@ def _file_schema[V: AnyType]() -> String:
     """A File input's schema: binary, a list of it, or an optional one."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return String('{"anyOf":[', _file_schema[V.IteratorType[ImmutAnyOrigin].Element](), ',{"type":"null"}]}')
+        return String('{"anyOf":[', _file_schema[V.IteratorType[ImmAnyOrigin].Element](), ',{"type":"null"}]}')
     elif K == K_LIST and conforms_to(V, Iterable) and reflect[V].name() != reflect[List[UInt8]].name():
         return String('{"items":', _BINARY, ',"type":"array"}')
     return _BINARY

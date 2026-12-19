@@ -447,7 +447,7 @@ struct PrivateKey(Movable):
         _free_bio(bio)
         if self._pkey == 0:
             external_call["ERR_clear_error", NoneType]()
-            if pem.find("ENCRYPTED") != -1:
+            if "ENCRYPTED" in pem:
                 raise Error("the private key is encrypted: give it decrypted (`openssl pkey -in key.pem -out plain.pem`)")
             raise Error("not a PEM private key")
 

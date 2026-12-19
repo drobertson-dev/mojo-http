@@ -202,11 +202,11 @@ def zero[T: AnyType](addr: Int):
     elif K == K_NONE:
         put(addr, None)
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             put(addr, List[E]())
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             put(addr, Optional[E](None))
     elif K == K_FIELD and conforms_to(T, ModelField):
@@ -301,7 +301,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
     elif K == K_NONE:
         out += "null"
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var lst = Pointer[List[E], ImmUntrackedOrigin](
                 unsafe_from_address=a
@@ -313,7 +313,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
                 encode(lst[][i], out)
             out += "]"
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var o = Pointer[Optional[E], ImmUntrackedOrigin](
                 unsafe_from_address=a
@@ -532,7 +532,7 @@ def _check_field[
     from the input at `start`."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref o = Pointer[Optional[E], ImmUntrackedOrigin](
                 unsafe_from_address=addr
@@ -821,7 +821,7 @@ def _rust_float(t: StringSpan) -> Optional[Float64]:
         i = 1
     var word = String(t[byte=i:]).lower()
     if word == "inf" or word == "infinity":
-        return -Float64.MAX * 10 if neg else Float64.MAX * 10
+        return -Float64.max * 10 if neg else Float64.max * 10
     if word == "nan":
         return Float64(0) / Float64(0)
     var digits = 0
@@ -863,8 +863,8 @@ def float_text(s: StringSpan) -> Optional[Float64]:
         len(b) == 0
         or b[0] == 0x5F
         or b[len(b) - 1] == 0x5F
-        or s.find("_") < 0
-        or s.find("__") >= 0
+        or s.find("_").or_else(-1) < 0
+        or s.find("__").or_else(-1) >= 0
     ):
         return None
     return _rust_float(String(s).replace("_", ""))
@@ -1644,7 +1644,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             r.error("none_required", "Input should be None", start)
         put(addr, None)
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var lst = List[E]()
             if c != 0x5B:
@@ -1673,7 +1673,7 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             slot.unsafe_free()
             put(addr, lst^)
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if r.word("null"):
                 put(addr, Optional[E](None))
@@ -1697,9 +1697,9 @@ def decode[T: AnyType](mut r: JsonReader, addr: Int):
             and r.errors[len(r.errors) - 1].startswith(
                 '{"type":"int_parsing_size"'
             )
-            and raw.find(".") < 0
-            and raw.find("e") < 0
-            and raw.find("E") < 0
+            and raw.find(".").or_else(-1) < 0
+            and raw.find("e").or_else(-1) < 0
+            and raw.find("E").or_else(-1) < 0
         )
         if (
             not r.fatal

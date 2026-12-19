@@ -10,8 +10,8 @@ comptime STOP_BITS = (UInt64(1) << (SIGINT - 1)) | (UInt64(1) << (SIGTERM - 1))
 
 
 def exercise() raises:
-    var guard = StopSignals()
-    assert_true(not guard.requested())
+    var sentry = StopSignals()
+    assert_true(not sentry.requested())
     var rejected = False
     try:
         var duplicate = StopSignals()
@@ -19,12 +19,12 @@ def exercise() raises:
     except:
         rejected = True
     assert_true(rejected)
-    assert_true(not guard.requested())
+    assert_true(not sentry.requested())
     set_errno(ErrNo(11))
     assert_equal(external_call["raise", Int32](Int32(SIGINT)), 0)
     assert_equal(Int(get_errno().value), 11)
-    assert_true(guard.requested())
-    _ = guard^
+    assert_true(sentry.requested())
+    _ = sentry^
 
 
 def main() raises:

@@ -344,10 +344,10 @@ def test_openapi() raises:
     assert_true('"201":{"description":"Successful Response"' in doc)
     assert_true('"title":"Response Create Tags Tags Post"' in doc)
     # Components sorted by name; Item's Optional field not required.
-    var comps = doc[byte = doc.find('"components"') :]
-    assert_true(comps.find('"HTTPValidationError"') < comps.find('"Item"'))
-    assert_true(comps.find('"Item"') < comps.find('"Tag"'))
-    assert_true(comps.find('"Tag"') < comps.find('"ValidationError"'))
+    var comps = doc[byte = doc.find('"components"').or_else(-1) :]
+    assert_true(comps.find('"HTTPValidationError"').or_else(-1) < comps.find('"Item"').or_else(-1))
+    assert_true(comps.find('"Item"').or_else(-1) < comps.find('"Tag"').or_else(-1))
+    assert_true(comps.find('"Tag"').or_else(-1) < comps.find('"ValidationError"').or_else(-1))
     assert_true('"required":["name","price","tags","ok"],"title":"Item"' in doc)
 
 
@@ -531,9 +531,9 @@ def test_map_repeated_keys_like_fastapi() raises:
         _ = from_json[Scored]('{"priority":1,"level":1,"scores":{"a":1,"b":"y","a":"z","c":"w"}}')
     except e:
         raised = String(e)
-    var za = raised.find('"input":"z"')
-    var yb = raised.find('"input":"y"')
-    var wc = raised.find('"input":"w"')
+    var za = raised.find('"input":"z"').or_else(-1)
+    var yb = raised.find('"input":"y"').or_else(-1)
+    var wc = raised.find('"input":"w"').or_else(-1)
     assert_true(za >= 0 and yb > za and wc > yb, raised)  # a's place, then b, c
 
 
@@ -621,18 +621,18 @@ def test_a_repeated_key_costs_what_it_forgets() raises:
     _ = slot.unsafe_take_pointee()
     slot.unsafe_free()
     assert_equal(len(r.errors), 3)
-    assert_true(r.errors[0].find('"loc":["tags",1]') >= 0, r.errors[0])
-    assert_true(r.errors[1].find('"loc":["notes",0]') >= 0, r.errors[1])
-    assert_true(r.errors[2].find('"loc":["notes",2]') >= 0, r.errors[2])
+    assert_true('"loc":["tags",1]' in r.errors[0], r.errors[0])
+    assert_true('"loc":["notes",0]' in r.errors[1], r.errors[1])
+    assert_true('"loc":["notes",2]' in r.errors[2], r.errors[2])
     # The same whichever way the earlier errors lie: last, under another
     # field's, forgotten twice, and with a field missing.
     assert_equal(_raised[Lists]('{"notes":[[]],"tags":[[]],"tags":[1,{}]}').count('"loc":'), 2)
     var both = _raised[Lists]('{"notes":[[]],"tags":[[]],"notes":[1,{},{}],"tags":[1,1,1,"x"],"notes":[2,{}]}')
     assert_equal(both.count('"loc":'), 2)
-    assert_true(both.find('"loc":["tags",3]') >= 0 and both.find('"loc":["notes",1]') > both.find('"loc":["tags",3]'), both)
+    assert_true('"loc":["tags",3]' in both and both.find('"loc":["notes",1]').or_else(-1) > both.find('"loc":["tags",3]').or_else(-1), both)
     var gone = _raised[Lists]('{"notes":[[]],"notes":[[],[]],"notes":3}')
     assert_equal(gone.count('"loc":'), 2)
-    assert_true(gone.find('"type":"missing","loc":["tags"]') >= 0 and gone.find('"loc":["notes"]') > gone.find('"loc":["tags"]'), gone)
+    assert_true('"type":"missing","loc":["tags"]' in gone and gone.find('"loc":["notes"]').or_else(-1) > gone.find('"loc":["tags"]').or_else(-1), gone)
     assert_equal(_raised[Lists]('{"notes":[[]],"tags":[[]],"notes":[],"tags":[]}'), "")
 
 
@@ -659,7 +659,7 @@ def test_an_error_leaves_out_a_long_input() raises:
     assert_equal(raised, '{"detail":[{"type":"float_parsing","loc":["price"],"msg":"Input should be a valid number, unable to parse string as a number"}]}')
     raised = _raised[Scored](String('{"priority":1,"level":"', String("q") * 5000, '","scores":{}}'))
     assert_equal(raised.count('"input"'), 0)
-    assert_true(raised.find('"ctx":{') > 0 and raised.byte_length() < 1000, String(raised.byte_length()))
+    assert_true(raised.find('"ctx":{').or_else(-1) > 0 and raised.byte_length() < 1000, String(raised.byte_length()))
     # MAX_ECHO bytes are still repeated; one more are not.
     var most = String('"', String("b") * (MAX_ECHO - 2), '"')
     assert_equal(error_json("int_type", '"n"', "m", most), String('{"type":"int_type","loc":["n"],"msg":"m","input":', most, "}"))

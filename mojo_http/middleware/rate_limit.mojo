@@ -89,7 +89,7 @@ def _forwarded_client(text: String) -> UInt64:
     IPv4 address (an IPv4-mapped one too), or an IPv6 address's first 64
     bits, however it is written."""
     var v6 = Ipv6(0, 0)
-    if text.find(":") >= 0 and parse_ipv6(text, v6):
+    if ":" in text and parse_ipv6(text, v6):
         var mapped = v6.mapped_ipv4()
         if mapped >= 0:
             return _mix(UInt64(mapped) | (UInt64(1) << 40))
@@ -149,12 +149,12 @@ struct RateLimit(Copyable, Middleware):
         self._seed = seed[0]
         _ = seed^
         var words = 1 + 2 * self._slots
-        var mem = alloc(Layout[Atomic[Int]](count=words))
+        var mem = alloc(Layout[Atomic[Int]](length=words))
         self._table = Int(mem^.unsafe_leak())
         var p = _Words(unsafe_from_address=self._table)
         for i in range(words):
             p.unsafe_offset(i).unsafe_write(Atomic[Int](0))
-        p[].store[ordering=Ordering.RELEASE](1)
+        p[].store[ordering=Ordering.release](1)
 
     def __init__(out self, *, copy: Self):
         self._table = copy._table
@@ -167,12 +167,12 @@ struct RateLimit(Copyable, Middleware):
         self._exempt = copy._exempt.copy()
         self._fields = copy._fields
         self._seed = copy._seed
-        _ = _Words(unsafe_from_address=self._table)[].fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _Words(unsafe_from_address=self._table)[].fetch_add[ordering=Ordering.acquire_release](1)
 
     def __deinit__(deinit self):
         var p = _Words(unsafe_from_address=self._table)
-        if p[].fetch_add[ordering=Ordering.ACQUIRE_RELEASE](-1) == 1:
-            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Atomic[Int]](count=1 + 2 * self._slots)))
+        if p[].fetch_add[ordering=Ordering.acquire_release](-1) == 1:
+            dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Atomic[Int]](length=1 + 2 * self._slots)))
 
     def _client(self, req: Request) -> UInt64:
         """Who is asking, as a number (never 0) that can't be foreseen
@@ -211,17 +211,17 @@ struct RateLimit(Copyable, Middleware):
         var least_whole = 0
         for _ in range(_PROBES):
             var i = 1 + 2 * at
-            var has = table[unsafe_offset=i].load[ordering=Ordering.ACQUIRE]()
+            var has = table[unsafe_offset=i].load[ordering=Ordering.acquire]()
             if has == want:
                 return i
             if has == 0:
                 var empty = 0
                 if table[unsafe_offset=i].compare_exchange[
-                    success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+                    success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
                 ](empty, want) or empty == want:
                     return i
             else:
-                var whole = table[unsafe_offset=i + 1].load[ordering=Ordering.ACQUIRE]()
+                var whole = table[unsafe_offset=i + 1].load[ordering=Ordering.acquire]()
                 if whole <= now:
                     if idle < 0:
                         idle = i
@@ -236,10 +236,10 @@ struct RateLimit(Copyable, Middleware):
         # The place is this client's from here on. If another worker gives
         # it to a third client at the same moment, the two are counted
         # together there: still counted.
-        var other = table[unsafe_offset=take].load[ordering=Ordering.ACQUIRE]()
+        var other = table[unsafe_offset=take].load[ordering=Ordering.acquire]()
         if other != want:
             _ = table[unsafe_offset=take].compare_exchange[
-                success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+                success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
             ](other, want)
         return take
 
@@ -251,7 +251,7 @@ struct RateLimit(Copyable, Middleware):
         var now = req.context().now_ns()
         var i = self._slot(self._client(req), now)
         var table = _Words(unsafe_from_address=self._table)
-        var whole = table[unsafe_offset=i + 1].load[ordering=Ordering.ACQUIRE]()
+        var whole = table[unsafe_offset=i + 1].load[ordering=Ordering.acquire]()
         while True:
             var base = max(whole, now)
             if base - now > self._tolerance:
@@ -270,7 +270,7 @@ struct RateLimit(Copyable, Middleware):
                 return False
             var next = deadline_after(base, self._interval)
             if table[unsafe_offset=i + 1].compare_exchange[
-                success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+                success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
             ](whole, next):
                 if self._fields:
                     var left = (self._tolerance + self._interval - (next - now)) // self._interval

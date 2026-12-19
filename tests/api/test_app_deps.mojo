@@ -295,7 +295,7 @@ def finish(mut server: HttpServer):
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 
@@ -332,7 +332,7 @@ def test_errors_first_and_the_others_still_run() raises:
     finish(server)
     assert_equal(status(r), "422")
     var b = body(r)
-    assert_true(b.find('"loc":["header","x-app"]') >= 0 and b.find('"loc":["header","x-app"]') < b.find('"loc":["query","q"]'), b)
+    assert_true('"loc":["header","x-app"]' in b and b.find('"loc":["header","x-app"]').or_else(-1) < b.find('"loc":["query","q"]').or_else(-1), b)
     assert_equal(take_log(), "shared|include|router|route")
 
 
@@ -340,13 +340,13 @@ def test_the_document() raises:
     var server = serve(shop())
     var doc = body(get(server.port(), "/openapi.json"))
     finish(server)
-    var op = String(doc[byte = doc.find('"/inc/r/x"') :])
+    var op = String(doc[byte = doc.find('"/inc/r/x"').or_else(-1) :])
     assert_true('"tags":["inc","r","x"]' in op and '"operationId":"read_x_inc_r_x_get"' in op, op)
-    var q = op.find('"name":"q"')
-    var app = op.find('"name":"x-app"')
-    var router = op.find('"name":"x-router"')
+    var q = op.find('"name":"q"').or_else(-1)
+    var app = op.find('"name":"x-app"').or_else(-1)
+    var router = op.find('"name":"x-router"').or_else(-1)
     assert_true(q >= 0 and q < app and app < router, op)
-    var before = String(doc[byte = doc.find('"/before"') : doc.find('"/inc/r/x"')])
+    var before = String(doc[byte = doc.find('"/before"').or_else(-1) : doc.find('"/inc/r/x"').or_else(-1)])
     assert_true('"parameters"' not in before, before)
 
 
@@ -422,9 +422,9 @@ def test_a_body_in_an_app_dependency() raises:
     assert_equal(body(both), '{"text":"i"}')
     assert_equal(body(alone), '{"text":"posted"}')
     assert_equal(take_log(), "audit:n|audit:n2")
-    var schema = String(doc[byte = doc.find('"Body_post_item_items_post"') :])
-    var item = schema.find('"item"')
-    var note = schema.find('"note"')
+    var schema = String(doc[byte = doc.find('"Body_post_item_items_post"').or_else(-1) :])
+    var item = schema.find('"item"').or_else(-1)
+    var note = schema.find('"note"').or_else(-1)
     assert_true(item >= 0 and item < note, schema)
 
 

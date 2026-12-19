@@ -217,7 +217,7 @@ def test_create_read_and_delete() raises:
     assert_equal(made.header("location"), "/items/1")
     var got = client.get("/items/1")
     assert_equal(got.status, 200)
-    assert_true(got.text().find('"name":"pen"') >= 0, got.text())
+    assert_true('"name":"pen"' in got.text(), got.text())
     assert_equal(client.get("/items/2").status, 404)
     # Deleting needs the token: without it, 401.
     assert_equal(client.delete("/items/1").status, 401)
@@ -234,7 +234,7 @@ def test_validation() raises:
     assert_equal(bad_query.status, 422)
     var bad_body = client.post("/items", '{"name":"pen"}', content_type="application/json")
     assert_equal(bad_body.status, 422)
-    assert_true(bad_body.text().find("price") >= 0, bad_body.text())
+    assert_true("price" in bad_body.text(), bad_body.text())
     assert_equal(client.get("/items/abc").status, 422)
 
 

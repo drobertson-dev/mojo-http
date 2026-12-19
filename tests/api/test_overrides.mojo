@@ -395,7 +395,7 @@ def finish(mut server: HttpServer):
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 

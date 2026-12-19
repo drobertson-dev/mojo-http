@@ -269,7 +269,7 @@ def not_text(req: ServerRequest, res: ServerResponse):
     var where = List[UInt8]("http://".as_bytes())
     where.append(0x80)
     where.append(0x2F)
-    go(res, 302, StringSlice(unsafe_from_utf8=Span(where)))
+    go(res, 302, StringSpan(unsafe_from_utf8=Span(where)))
 
 
 def numbered(req: ServerRequest, res: ServerResponse):
@@ -423,7 +423,7 @@ def whole(var o: TaskOutcome[Response]) -> String:
     if not o.is_success():
         return failure(o)
     var r = o.take_value()
-    return String(r.status, "|", StringSlice(unsafe_from_utf8=Span(r.body)), "|", r.reused)
+    return String(r.status, "|", StringSpan(unsafe_from_utf8=Span(r.body)), "|", r.reused)
 
 
 @no_inline
@@ -827,7 +827,7 @@ def test_event_stream_parsing() raises:
     assert_equal(events_of("data: unfinished\n", 5), "-1")
     var p = SseParser(8)
     var at = 0
-    assert_false(p.feed(StringSlice("data: 0123456789\n\n").as_bytes(), at))
+    assert_false(p.feed(StringSpan("data: 0123456789\n\n").as_bytes(), at))
     assert_true(p.too_large)
 
 
@@ -1191,7 +1191,7 @@ def test_a_streamed_request_head() raises:
     var e = encode_request(r, 1 << 20, out, True)
     assert_equal(e[0], 0)
     assert_equal(
-        String(StringSlice(unsafe_from_utf8=Span(out))),
+        String(StringSpan(unsafe_from_utf8=Span(out))),
         "POST /up HTTP/1.1\r\nHost: example.test\r\ncontent-type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
     )
     var given = Request("http://example.test/up", "POST", "whole")
@@ -1207,7 +1207,7 @@ def test_a_streamed_request_head() raises:
     var out3 = List[UInt8]()
     assert_equal(encode_request(sized, 1 << 20, out3, True, 12345)[0], 0)
     assert_equal(
-        String(StringSlice(unsafe_from_utf8=Span(out3))),
+        String(StringSpan(unsafe_from_utf8=Span(out3))),
         "PUT /up HTTP/1.1\r\nHost: files.example.test\r\nContent-Length: 12345\r\n\r\n",
     )
     sized.host = "bad\r\nhost"
@@ -1216,7 +1216,7 @@ def test_a_streamed_request_head() raises:
     var out4 = List[UInt8]()
     assert_equal(encode_request(ws, 1 << 20, out4, upgrade="websocket")[0], 0)
     assert_equal(
-        String(StringSlice(unsafe_from_utf8=Span(out4))),
+        String(StringSpan(unsafe_from_utf8=Span(out4))),
         "GET /feed HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
     )
     assert_equal(encode_request(ws, 1 << 20, out4, upgrade="not a token")[0], ERR_HTTP_CLIENT)

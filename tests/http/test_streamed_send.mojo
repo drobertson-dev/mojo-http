@@ -126,7 +126,7 @@ def test_a_piece_is_what_was_sent_however_late_it_is_read() raises:
     _ = rt^
     server.stop()
     _ = server.join()
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     assert_true(at > 0, String(resp[byte = 0 : min(resp.byte_length(), 80)]))
     var body = resp.as_bytes()[at + 4 :]
     assert_equal(len(body), PIECES * PIECE)

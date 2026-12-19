@@ -163,7 +163,7 @@ def constraint_keys[FT: Checked, V: AnyType]() -> String:
     varies between parameters and form bodies, which means nothing)."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return constraint_keys[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+        return constraint_keys[FT, V.IteratorType[ImmAnyOrigin].Element]()
     var out = String()
     comptime if K == K_STRING:
         comptime if FT.matching != NO_PATTERN:
@@ -197,7 +197,7 @@ def default_json[FT: Checked, V: AnyType]() -> String:
         return field_default_json[FT]()
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+        return default_json[FT, V.IteratorType[ImmAnyOrigin].Element]()
     elif K == K_STRING or K == K_CHOICE or K == K_DATE or K == K_DATETIME or K == K_UUID:
         return quote(FT.fallback)
     elif K == K_INT:
@@ -217,7 +217,7 @@ def inject(schema: String, keys: String) -> String:
     if keys.byte_length() == 0:
         return schema
     if schema.startswith('{"anyOf":['):
-        var close = schema.find("}")
+        var close = schema.find("}").or_else(-1)
         return String(schema[byte=:close], ",", keys, schema[byte=close:])
     return String(schema[byte = 0 : schema.byte_length() - 1], ",", keys, "}")
 
@@ -251,10 +251,10 @@ def schema[T: AnyType](mut s: Schemas) -> String:
     elif K == K_NONE:
         return '{"type":"null"}'
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         return String('{"items":', schema[E](s), ',"type":"array"}')
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         return String('{"anyOf":[', schema[E](s), ',{"type":"null"}]}')
     elif K == K_CHOICE and conforms_to(T, Choice):
         var values = String()

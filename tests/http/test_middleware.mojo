@@ -448,7 +448,7 @@ def raw_commit(addr: Int, n: Int):
 
 @no_inline
 def raw_has(addr: Int, text: StringSpan) -> Bool:
-    return Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)[].to_string().find(text) != -1
+    return text in Pointer[ByteBuf, MutUntrackedOrigin](unsafe_from_address=addr)[].to_string()
 
 
 @no_inline
@@ -540,7 +540,7 @@ def test_a_head_the_server_refuses_is_not_the_request_before_it() raises:
     assert_equal(code, 0)
     assert_equal(len(out), 3)
     assert_true(out[0].startswith("HTTP/1.1 200 OK"), out[0])
-    assert_true(out[0].find("HTTP/1.1 400 Bad Request") != -1, out[0])
+    assert_true("HTTP/1.1 400 Bad Request" in out[0], out[0])
     # Each of the two is answered by its own handler.
     assert_true(out[1].startswith("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK"), out[1])
     assert_true(out[1].endswith("\r\n\r\nabcde"), out[1])
@@ -586,7 +586,7 @@ def note(dest: Int, var text: String):
 
 @no_inline
 def gather(s: Int, mut body: String):
-    body += StringSlice(
+    body += StringSpan(
         unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
             unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=h2_piece(s)), length=h2_piece_len(s)
         )

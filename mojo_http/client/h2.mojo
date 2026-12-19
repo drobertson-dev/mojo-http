@@ -256,13 +256,13 @@ struct H2Fields(Copyable, Movable):
         return len(self.spans) // 4
 
     def name(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
-        return StringSlice(unsafe_from_utf8=_span(Int(self.data.unsafe_ptr()) + self.spans[4 * i], self.spans[4 * i + 1]))
+        return StringSpan(unsafe_from_utf8=_span(Int(self.data.unsafe_ptr()) + self.spans[4 * i], self.spans[4 * i + 1]))
 
     def value_bytes(self, i: Int) -> Span[UInt8, ImmUntrackedOrigin]:
         return _span(Int(self.data.unsafe_ptr()) + self.spans[4 * i + 2], self.spans[4 * i + 3])
 
     def value(self, i: Int) -> StringSpan[ImmUntrackedOrigin]:
-        return StringSlice(unsafe_from_utf8=self.value_bytes(i))
+        return StringSpan(unsafe_from_utf8=self.value_bytes(i))
 
     def find(self, name: StringSpan) -> Int:
         """The first field of that name (lower case), or -1."""
@@ -275,7 +275,7 @@ struct H2Fields(Copyable, Movable):
         """The first field of that name's value, or ""."""
         var i = self.find(name)
         if i < 0:
-            return StringSlice(unsafe_from_utf8=_span(Int(self.data.unsafe_ptr()), 0))
+            return StringSpan(unsafe_from_utf8=_span(Int(self.data.unsafe_ptr()), 0))
         return self.value(i)
 
     def clear(mut self):

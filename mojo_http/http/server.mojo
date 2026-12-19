@@ -438,7 +438,7 @@ comptime _StatsPtr = Pointer[_Stats, MutUntrackedOrigin]
 def _bump(mut a: Atomic[Int], n: Int):
     """Add to one of the worker's own counters. Only that worker writes
     them, so a relaxed load and store suffice: no read-modify-write."""
-    a.store[ordering=Ordering.RELAXED](a.load[ordering=Ordering.RELAXED]() + n)
+    a.store[ordering=Ordering.relaxed](a.load[ordering=Ordering.relaxed]() + n)
 
 
 @fieldwise_init
@@ -2797,7 +2797,7 @@ def worker_drain_deadline(ctx: Int) -> Int:
     var cx = _ctx(ctx)
     if not cx[].draining:
         return 0
-    return _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+    return _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.acquire]()
 
 
 @no_inline

@@ -73,7 +73,7 @@ struct Notice(Movable):
 
     def posted(self) -> Bool:
         """Posted, and the poster is done with the executor."""
-        return self.state.load[ordering=Ordering.ACQUIRE]() == _POSTED
+        return self.state.load[ordering=Ordering.acquire]() == _POSTED
 
 
 comptime _NoticePtr = Pointer[Notice, MutUntrackedOrigin]
@@ -88,21 +88,21 @@ def post_notice(addr: Int):
     # docs: a waiter that rearms reads it after making the notice idle).
     fence()
     while True:
-        var cur = n[].state.load[ordering=Ordering.ACQUIRE]()
+        var cur = n[].state.load[ordering=Ordering.acquire]()
         if cur == _POSTED or cur == _WAKING:
             return
         var expected = cur
         var next = _WAKING if cur == _WAITING else _POSTED
         if n[].state.compare_exchange[
-            success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+            success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
         ](expected, next):
             if cur == _WAITING:
                 var ex = ExecPtr(unsafe_from_address=n[].executor)
                 var token = n[].token
-                _ = ex[].remote_users.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
-                n[].state.store[ordering=Ordering.RELEASE](_POSTED)
+                _ = ex[].remote_users.fetch_add[ordering=Ordering.acquire_release](1)
+                n[].state.store[ordering=Ordering.release](_POSTED)
                 remote_wake(ex, token)
-                _ = ex[].remote_users.fetch_sub[ordering=Ordering.RELEASE](1)
+                _ = ex[].remote_users.fetch_sub[ordering=Ordering.release](1)
             return
 
 
@@ -110,7 +110,7 @@ def _settle(n: _NoticePtr):
     """Wait out a post's claim (`_WAKING`): a couple of atomic operations,
     unless the poster's thread is preempted right there."""
     var spins = 0
-    while n[].state.load[ordering=Ordering.ACQUIRE]() == _WAKING:
+    while n[].state.load[ordering=Ordering.acquire]() == _WAKING:
         spins += 1
         if spins > 64:
             _ = external_call["sched_yield", c_int]()
@@ -123,10 +123,10 @@ def post_notice_here(addr: Int):
     directly: no inbox, no system call. The caller then drives the
     executor."""
     var n = _NoticePtr(unsafe_from_address=addr)
-    var cur = n[].state.load[ordering=Ordering.ACQUIRE]()
+    var cur = n[].state.load[ordering=Ordering.acquire]()
     if cur == _POSTED or cur == _WAKING:
         return
-    n[].state.store[ordering=Ordering.RELEASE](_POSTED)
+    n[].state.store[ordering=Ordering.release](_POSTED)
     if cur == _WAITING:
         _ = ExecPtr(unsafe_from_address=n[].executor)[].wake(n[].token, WAKE_NOTIFY)
 
@@ -148,7 +148,7 @@ def _notice_step(addr: Int, resumed: Bool, deadline: Int) -> Int:
         # first, it is a post after all.
         var waiting = _WAITING
         if n[].state.compare_exchange[
-            success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+            success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
         ](waiting, _IDLE):
             return 3 if rec_at(ex[].current)[].wake_reason == WAKE_TIMER else 1
         _settle(n)
@@ -162,7 +162,7 @@ def _notice_step(addr: Int, resumed: Bool, deadline: Int) -> Int:
     n[].executor = ex[].addr()
     var expected = _IDLE
     if not n[].state.compare_exchange[
-        success_ordering=Ordering.RELEASE, failure_ordering=Ordering.ACQUIRE
+        success_ordering=Ordering.release, failure_ordering=Ordering.acquire
     ](expected, _WAITING):
         # Posted between the check and here: resume at once.
         _ = ex[].wake(tok, WAKE_NOTIFY)
@@ -194,7 +194,7 @@ def rearm_notice(addr: Int):
     posts signal after rearming: a post that comes later is a new one, and
     the next wait returns at once."""
     var n = _NoticePtr(unsafe_from_address=addr)
-    n[].state.store[ordering=Ordering.RELEASE](_IDLE)
+    n[].state.store[ordering=Ordering.release](_IDLE)
     # The notice is idle in memory before the caller reads what the posts
     # signal (module docs): a poster from here on sees it idle, and posts.
     fence()

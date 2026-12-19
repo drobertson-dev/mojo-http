@@ -257,13 +257,13 @@ def find_word(s: String, word: StringSpan, start: Int = 0) -> Int:
     (-1 if nowhere)."""
     var b = s.as_bytes()
     var n = word.byte_length()
-    var i = s.find(word, start)
+    var i = s.find(word, start).or_else(-1)
     while i != -1:
         var before_ok = i == 0 or not is_ident(b[i - 1])
         var after_ok = i + n >= len(b) or not is_ident(b[i + n])
         if before_ok and after_ok:
             return i
-        i = s.find(word, i + 1)
+        i = s.find(word, i + 1).or_else(-1)
     return -1
 
 
@@ -328,7 +328,7 @@ def names_an_owner(type: String) -> Bool:
     var first = name.as_bytes()[0]
     if first < 65 or first > 90:
         return False
-    if name == "Span" or name == "StringSpan" or name == "StringSlice" or name == "StaticString" or name == "StringLiteral":
+    if name == "Span" or name == "StringSpan" or name == "StringSpan" or name == "StaticString" or name == "StringLiteral":
         return False
     if name == "Int" or name == "Bool" or name == "Self" or name == "None" or name == "NoneType" or name.startswith("UInt") or name.startswith("Int") or name.startswith("Float"):
         return False
@@ -395,7 +395,7 @@ def owner_built(rhs: String) -> Bool:
     constructor call of a type that is not a view or a pointer
     (`String(...)`, `List[UInt8](...)`, `ByteBuf()`), a list literal, or a
     `.copy()`."""
-    if rhs.find(".copy()") != -1 or rhs.startswith("["):
+    if ".copy()" in rhs or rhs.startswith("["):
         return True
     var name = ident_starting_at(rhs, 0)
     var n = name.byte_length()
@@ -519,7 +519,7 @@ struct Source(Movable):
             var stripped = String(code.strip())
             self.ind.append(indent_of(line))
             self.blank.append(texty or stripped.byte_length() == 0)
-            self.quiet.append(line.find("# lint: ok") != -1)
+            self.quiet.append("# lint: ok" in line)
             self.code.append(code^)
             self.text.append(stripped^)
         # Statements: a line that leaves a bracket open is continued by the
@@ -678,7 +678,7 @@ def is_name(s: String) -> Bool:
 
 def parameters(sig: String) -> List[String]:
     """The parameters of a signature, each as it is written."""
-    var open = sig.find("(")
+    var open = sig.find("(").or_else(-1)
     if open == -1:
         return List[String]()
     var close = matching_close(sig, open)
@@ -722,7 +722,7 @@ struct Known(Movable):
                 continue
             var sig = src.signature(i)
             var type = String()
-            var arrow = sig.rfind("->")
+            var arrow = sig.rfind("->").or_else(-1)
             if arrow != -1:
                 type = String(sig[byte=arrow + 2:].strip())
             var kind = 1 if names_an_owner(type) else 2
@@ -840,7 +840,7 @@ def addresses_taken(code: String, pointers: List[String], here: Known, all: Know
     """Every address a statement takes as an `Int`."""
     var out = List[Taken]()
     var b = code.as_bytes()
-    var at = code.find(".unsafe_ptr())")
+    var at = code.find(".unsafe_ptr())").or_else(-1)
     while at != -1:
         var open = matching_open(code, at + 13)
         if has_at(code, open - 3, "Int") and (open == 3 or not is_ident(b[open - 4])):
@@ -859,14 +859,14 @@ def addresses_taken(code: String, pointers: List[String], here: Known, all: Know
                 var root = ident_starting_at(of, 0)
                 if members and is_name(root):
                     out.append(Taken(root, _MEMBER, open - 3, at + 13))
-        at = code.find(".unsafe_ptr())", at + 14)
-    var to = code.find("Int(Pointer(to=")
+        at = code.find(".unsafe_ptr())", at + 14).or_else(-1)
+    var to = code.find("Int(Pointer(to=").or_else(-1)
     while to != -1:
         var name = ident_starting_at(code, to + 15)
         var end = to + 15 + name.byte_length()
         if name.byte_length() > 0 and has_at(code, end, "))"):
             out.append(Taken(name, _OWN, to, end + 1))
-        to = code.find("Int(Pointer(to=", to + 15)
+        to = code.find("Int(Pointer(to=", to + 15).or_else(-1)
     for p in pointers:
         var i = find_word(code, p)
         while i != -1:
@@ -875,7 +875,7 @@ def addresses_taken(code: String, pointers: List[String], here: Known, all: Know
                 if close != -1:
                     out.append(Taken(p, _POINTER, i - 4, close))
             i = find_word(code, p, i + 1)
-    var paren = code.find("(")
+    var paren = code.find("(").or_else(-1)
     while paren != -1:
         var callee = ident_ending_at(code, paren)
         var place = here.helper_place(callee, all) if callee.byte_length() > 0 else -2
@@ -885,7 +885,7 @@ def addresses_taken(code: String, pointers: List[String], here: Known, all: Know
                 var args = split_top(String(code[byte=paren + 1:close]), ",")
                 if place < len(args) and is_name(args[place]):
                     out.append(Taken(args[place], _HELPER, paren - callee.byte_length(), close))
-        paren = code.find("(", paren + 1)
+        paren = code.find("(", paren + 1).or_else(-1)
     return out^
 
 
@@ -907,7 +907,7 @@ def lint_addresses(src: Source, sig: String, a: Int, b: Int, here: Known, all: K
     for p in parameters(sig):
         var taken = False
         var name = parameter_name(p, taken)
-        var colon = p.find(":")
+        var colon = p.find(":").or_else(-1)
         if taken and name != "self" and colon != -1 and names_an_owner(String(p[byte=colon + 1:].strip())):
             locals.append(name.copy())
             owners.append(name^)
@@ -915,7 +915,7 @@ def lint_addresses(src: Source, sig: String, a: Int, b: Int, here: Known, all: K
         if src.blank[j] or src.last[j] == -1:
             continue
         ref t = src.stmt[j]
-        var eq = t.find("=")
+        var eq = t.find("=").or_else(-1)
         var value = String(t[byte=eq + 1:].strip()) if eq != -1 else String()
         if t.startswith("ref "):
             # A reference into a local is a view of it.
@@ -931,7 +931,7 @@ def lint_addresses(src: Source, sig: String, a: Int, b: Int, here: Known, all: K
             if d not in locals:
                 locals.append(d.copy())
             var head = String(t[byte=4 + d.byte_length():eq]) if eq != -1 else String(t[byte=4 + d.byte_length():])
-            var colon = head.find(":")
+            var colon = head.find(":").or_else(-1)
             if colon != -1:
                 # A declared type says it.
                 if names_an_owner(String(head[byte=colon + 1:].strip())):
@@ -952,9 +952,9 @@ def lint_addresses(src: Source, sig: String, a: Int, b: Int, here: Known, all: K
                 elif rest.startswith(".unsafe_ptr()"):
                     pointers.append(d.copy())
                     views[d^] = root^
-                elif rest.startswith("[") and matching_close(rest, 0) == rest.byte_length() - 1 and rest.find(":") != -1:
+                elif rest.startswith("[") and matching_close(rest, 0) == rest.byte_length() - 1 and ":" in rest:
                     views[d^] = root^
-                elif (root == "Span" or root == "StringSlice" or root == "StringSpan") and rest.endswith(")"):
+                elif (root == "Span" or root == "StringSpan" or root == "StringSpan") and rest.endswith(")"):
                     # `Span(x)`, `Span[UInt8, _](x)`
                     var open = matching_close(rest, 0) + 1 if rest.startswith("[") else 0
                     if has_at(rest, open, "("):
@@ -981,8 +981,8 @@ def lint_addresses(src: Source, sig: String, a: Int, b: Int, here: Known, all: K
         # What the statement gives a name to, if it is one that does.
         var value = String()
         if assigned_name(code).byte_length() > 0 or declared_name(code).byte_length() > 0:
-            value = String(code[byte=code.find("=") + 1:].strip())
-        var spawned = code.find("spawn(") != -1
+            value = String(code[byte=code.find("=").or_else(-1) + 1:].strip())
+        var spawned = "spawn(" in code
         for taken in addresses_taken(code, pointers, here, all):
             ref name = taken.name
             if taken.form == _TEMPORARY:

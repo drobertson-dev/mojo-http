@@ -92,7 +92,7 @@ def _line_end(p: Int, n: Int) -> Int:
 
 
 comptime _MIN_TENTH = -922337203685477580
-"""Int.MIN // 10, rounded toward zero: past it another digit overflows."""
+"""Int.min // 10, rounded toward zero: past it another digit overflows."""
 comptime MAX_BULK = 512 * 1024 * 1024
 """Redis's own limit on a bulk string (proto-max-bulk-len's default)."""
 
@@ -295,7 +295,7 @@ struct Reply(Movable):
     def is_error(self, part: Int = 0) -> Bool:
         return self.kinds[part] == R_ERROR
 
-    def bytes(ref self, part: Int = 0) -> Span[UInt8, origin_of(self.data)]:
+    def bytes(ref self, part: Int = 0) -> type_of(Span(self.data)):
         """A string's bytes (a status, an error, a bulk string); empty for
         the others."""
         var k = self.kinds[part]
@@ -303,9 +303,9 @@ struct Reply(Movable):
         var at = self.starts[part]
         return Span(self.data)[at : at + n]
 
-    def text(ref self, part: Int = 0) -> StringSpan[origin_of(self.data)]:
+    def text(ref self, part: Int = 0) -> StringSpan[type_of(Span(self.data)).origin]:
         """A string as text (UTF-8, the server's word)."""
-        return StringSpan[origin_of(self.data)](unsafe_from_utf8=self.bytes(part))
+        return StringSpan(unsafe_from_utf8=self.bytes(part))
 
     def int(self, part: Int = 0) -> Int:
         """An integer reply, or a string that holds one; else 0."""

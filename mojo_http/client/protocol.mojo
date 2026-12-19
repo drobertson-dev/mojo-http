@@ -75,7 +75,7 @@ def host_is_an_address_or_a_name(host: StringSpan) -> Bool:
     names to whoever reads the host; so they are nothing here, and only
     names go to the resolver. (An IPv6 address, which has a colon, is
     not this check's.)"""
-    if host.find(":") >= 0 or not ends_in_number(host):
+    if ":" in host or not ends_in_number(host):
         return True
     var v4 = parse_ipv4(host)
     return v4 >= 0 and format_ipv4(UInt32(v4)) == host
@@ -101,7 +101,7 @@ struct URL(ImplicitlyCopyable):
         # UTF-8 before it is taken apart (a redirect's Location is a peer's bytes).
         if not utf8_valid(Int(text.unsafe_ptr()), text.byte_length()):
             raise Error("URL is not UTF-8")
-        var start = text.find("://")
+        var start = text.find("://").or_else(-1)
         if start < 0:
             raise Error("absolute http:// or https:// URL required")
         var scheme = ascii_lower(text[byte=0:start])
@@ -122,12 +122,12 @@ struct URL(ImplicitlyCopyable):
         var has_port = False
         var ab = authority.as_bytes()
         if ab[0] == 0x5B:
-            var close = authority.find("]")
+            var close = authority.find("]").or_else(-1)
             if close < 0:
                 raise Error("invalid IPv6 URL")
             host = ascii_lower(authority[byte=1:close])
             var v6 = Ipv6(0, 0)
-            if host.find("%") >= 0 or not parse_ipv6(host, v6):
+            if "%" in host or not parse_ipv6(host, v6):
                 raise Error("unsupported URL IP scope or brackets")
             if close + 1 < len(ab):
                 if ab[close + 1] != 0x3A:
@@ -135,7 +135,7 @@ struct URL(ImplicitlyCopyable):
                 port_text = String(authority[byte = close + 2 :])
                 has_port = True
         else:
-            var colon = authority.find(":")
+            var colon = authority.find(":").or_else(-1)
             if colon >= 0:
                 host = ascii_lower(authority[byte=0:colon])
                 port_text = String(authority[byte = colon + 1 :])
@@ -163,7 +163,7 @@ struct URL(ImplicitlyCopyable):
             if n < 1 or n > 65535:
                 raise Error("invalid URL port")
             self.port = n
-        self.authority = String("[", self.host, "]") if self.host.find(":") >= 0 else self.host.copy()
+        self.authority = String("[", self.host, "]") if ":" in self.host else self.host.copy()
         if self.port != default_port:
             self.authority += String(":", self.port)
         self.target = String(text[byte=end:]) if end < len(b) else String("/")
@@ -192,7 +192,7 @@ struct Header(Copyable):
 
     def text(self) raises -> String:
         """The value as UTF-8 (raises if it isn't)."""
-        return String(StringSlice(from_utf8=Span(self.value)))
+        return String(StringSpan(from_utf8=Span(self.value)))
 
 
 struct Request(Movable):
@@ -254,7 +254,7 @@ struct Response(Movable):
 
     def text(self) raises -> String:
         """The body as UTF-8 (raises if it isn't)."""
-        return String(StringSlice(from_utf8=Span(self.body)))
+        return String(StringSpan(from_utf8=Span(self.body)))
 
 
 # --------------------------------------------------------------- requests
@@ -303,19 +303,19 @@ def encode_request(
     out.extend(head.as_bytes())
     for h in request.headers:
         out.extend(h.name.as_bytes())
-        out.extend(StringSlice(": ").as_bytes())
+        out.extend(StringSpan(": ").as_bytes())
         out.extend(Span(h.value))
-        out.extend(StringSlice("\r\n").as_bytes())
+        out.extend(StringSpan("\r\n").as_bytes())
     var body_method = request.method == "POST" or request.method == "PUT" or request.method == "PATCH"
     if upgrade.byte_length() > 0:
         out.extend(String("Connection: Upgrade\r\nUpgrade: ", upgrade, "\r\n").as_bytes())
     if streamed and length >= 0:
         out.extend(String("Content-Length: ", length, "\r\n").as_bytes())
     elif streamed:
-        out.extend(StringSlice("Transfer-Encoding: chunked\r\n").as_bytes())
+        out.extend(StringSpan("Transfer-Encoding: chunked\r\n").as_bytes())
     elif len(request.body) > 0 or body_method:
         out.extend(String("Content-Length: ", len(request.body), "\r\n").as_bytes())
-    out.extend(StringSlice("\r\n").as_bytes())
+    out.extend(StringSpan("\r\n").as_bytes())
     out.extend(Span(request.body))
     return (0, String())
 
@@ -377,7 +377,7 @@ def resolve_location(base: URL, location: StringSpan) raises -> URL:
     if not utf8_valid(Int(location.unsafe_ptr()), location.byte_length()):
         raise Error("Location is not UTF-8")
     var text = String(location)
-    var hash = text.find("#")
+    var hash = text.find("#").or_else(-1)
     if hash >= 0:
         var before = String(text[byte=:hash])
         text = before^
@@ -387,17 +387,17 @@ def resolve_location(base: URL, location: StringSpan) raises -> URL:
     if text.startswith("//"):
         return URL(String(scheme, ":", text))
     var origin = String(scheme, "://", base.authority)
-    var q = base.target.find("?")
+    var q = base.target.find("?").or_else(-1)
     var base_path = String(base.target[byte=:q]) if q >= 0 else base.target.copy()
     if text.byte_length() == 0:
         return URL(String(origin, base.target))
     if text.startswith("?"):
         return URL(String(origin, base_path, text))
-    var tq = text.find("?")
+    var tq = text.find("?").or_else(-1)
     var path = String(text[byte=:tq]) if tq >= 0 else text.copy()
     var query = String(text[byte=tq:]) if tq >= 0 else String()
     if not path.startswith("/"):
-        var slash = base_path.rfind("/")
+        var slash = base_path.rfind("/").or_else(-1)
         path = String(base_path[byte = : slash + 1], path)
     return URL(String(origin, _without_dots(path), query))
 
@@ -493,7 +493,7 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
     var stop = first[0]
     if stop < 12:
         return (-ERR_HTTP_CLIENT, 0, String("malformed status line"))
-    var version = String(StringSlice(unsafe_from_utf8=b[0:8]))
+    var version = String(StringSpan(unsafe_from_utf8=b[0:8]))
     if version != "HTTP/1.1" and version != "HTTP/1.0":
         return (-ERR_HTTP_CLIENT, 0, String("unsupported response version"))
     if b[8] != 0x20:
@@ -548,7 +548,7 @@ def parse_response_head(b: Span[UInt8, _], head_request: Bool, max_body: Int, mu
             return (-ERR_HTTP_CLIENT, 0, String("malformed field value"))
         if len(response.headers) >= MAX_FIELDS:
             return (-ERR_HTTP_LIMIT, 0, String("too many response fields"))
-        response.headers.append(Header(ascii_lower(StringSlice(unsafe_from_utf8=b[ls:colon])), List[UInt8](b[vs:ve])))
+        response.headers.append(Header(ascii_lower(StringSpan(unsafe_from_utf8=b[ls:colon])), List[UInt8](b[vs:ve])))
     # The framing, from the fields as unfolded.
     var chunked = False
     var transfer = False

@@ -202,7 +202,7 @@ def sum_end(at: Int, req: Request, res: Response):
     var p = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=at)
     res.text(String(req.method(), "|", req.header("transfer-encoding"), "|", req.header("content-length"), "|", p[1], "|", p[], "|",
                     req.header("host"), "|", req.header("x-forwarded-for"), "|", req.header("x-forwarded-host"), "|", req.header("x-tag")))
-    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Int](count=2)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Int](length=2)))
 
 
 __async def sum(req: Request, res: Response) -> Int:
@@ -546,8 +546,8 @@ def whole(var o: TaskOutcome[OutResponse]) -> String:
     var length = String()
     for h in r.headers:
         if h.name == "content-length":
-            length = String(StringSlice(unsafe_from_utf8=Span(h.value)))
-    return String(r.status, "|", StringSlice(unsafe_from_utf8=Span(r.body)), "|", length)
+            length = String(StringSpan(unsafe_from_utf8=Span(h.value)))
+    return String(r.status, "|", StringSpan(unsafe_from_utf8=Span(r.body)), "|", length)
 
 
 struct Tally(Movable):

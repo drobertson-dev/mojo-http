@@ -457,7 +457,7 @@ def test_token_characters() raises:
             (c >= 0x30 and c <= 0x39)
             or (c >= 0x41 and c <= 0x5A)
             or (c >= 0x61 and c <= 0x7A)
-            or (c < 128 and punct.find(chr(c)) >= 0)
+            or (c < 128 and chr(c) in punct)
         )
         assert_equal(_is_tchar(UInt8(c)), want, String("byte ", c))
     assert_equal(byte[":"](), UInt8(58))

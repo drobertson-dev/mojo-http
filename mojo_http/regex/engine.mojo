@@ -718,7 +718,7 @@ struct _GroupState(Copyable, Movable):
 @fieldwise_init
 struct _ClassState(Copyable, Movable):
     var is_open: Bool
-    var union: List[Int]
+    var members: List[Int]
     """OPEN: the parent's union so far."""
     var set: Int
     """OPEN: the bracketed set node."""
@@ -1331,8 +1331,8 @@ struct _Parser(Movable):
 
     def parse_set_class(mut self) -> Int:
         """A CLASS node, or -1."""
-        var union = List[Int]()
-        if not self.push_class_open(union):
+        var members = List[Int]()
+        if not self.push_class_open(members):
             return -1
         while True:
             self.bump_space()
@@ -1344,33 +1344,33 @@ struct _Parser(Movable):
                 if len(self.classes) > 0:
                     var ascii = self.maybe_parse_ascii_class()
                     if ascii >= 0:
-                        union.append(ascii)
+                        members.append(ascii)
                         continue
-                if not self.push_class_open(union):
+                if not self.push_class_open(members):
                     return -1
             elif c == 0x5D:
-                var done = self.pop_class(union)
+                var done = self.pop_class(members)
                 if done == -2:
                     return -1
                 if done >= 0:
                     return done
             elif c == 0x26 and self.peek() == 0x26:
                 self.pos += 2
-                self.push_class_op(_OP_INTERSECT, union)
+                self.push_class_op(_OP_INTERSECT, members)
             elif c == 0x2D and self.peek() == 0x2D:
                 self.pos += 2
-                self.push_class_op(_OP_DIFFERENCE, union)
+                self.push_class_op(_OP_DIFFERENCE, members)
             elif c == 0x7E and self.peek() == 0x7E:
                 self.pos += 2
-                self.push_class_op(_OP_SYMMETRIC, union)
+                self.push_class_op(_OP_SYMMETRIC, members)
             else:
                 var item = self.parse_set_class_range()
                 if item < 0:
                     return -1
-                union.append(item)
+                members.append(item)
 
-    def push_class_open(mut self, mut union: List[Int]) -> Bool:
-        """At `[`: opens a nested class. `union` becomes the new class's."""
+    def push_class_open(mut self, mut members: List[Int]) -> Bool:
+        """At `[`: opens a nested class. `members` becomes the new class's."""
         if not self.bump_and_bump_space():
             return self.fail("unclosed character class")
         var negated = False
@@ -1388,30 +1388,30 @@ struct _Parser(Movable):
             if not self.bump_and_bump_space():
                 return self.fail("unclosed character class")
         var set = self.add_set(_node(_S_BRACKETED, -1, 0, negated))
-        self.classes.append(_ClassState(True, union.copy(), set, 0, -1))
-        union = nested^
+        self.classes.append(_ClassState(True, members.copy(), set, 0, -1))
+        members = nested^
         return True
 
-    def pop_class(mut self, mut union: List[Int]) -> Int:
+    def pop_class(mut self, mut members: List[Int]) -> Int:
         """At `]`: closes a class. The finished CLASS node, -1 to go on
-        (nested; `union` is the parent's again), -2 on an error."""
-        var item = self.union_item(union.copy())
+        (nested; `members` is the parent's again), -2 on an error."""
+        var item = self.union_item(members.copy())
         var setv = self.pop_class_op(item)
         var top = self.classes.pop()
         self.pos += 1
         self.sets[top.set].a = setv
         if len(self.classes) == 0:
-            union = List[Int]()
+            members = List[Int]()
             return self.add(_node(_A_CLASS, top.set))
-        union = top.union.copy()
-        union.append(top.set)
+        members = top.members.copy()
+        members.append(top.set)
         return -1
 
-    def push_class_op(mut self, op: Int, mut union: List[Int]):
-        var item = self.union_item(union.copy())
+    def push_class_op(mut self, op: Int, mut members: List[Int]):
+        var item = self.union_item(members.copy())
         var lhs = self.pop_class_op(item)
         self.classes.append(_ClassState(False, List[Int](), -1, op, lhs))
-        union = List[Int]()
+        members = List[Int]()
 
     def pop_class_op(mut self, rhs: Int) -> Int:
         if len(self.classes) == 0 or self.classes[len(self.classes) - 1].is_open:

@@ -205,9 +205,9 @@ struct _TypeInfo(Copyable, Movable):
     def short_name(self) -> String:
         """The type's name without its module path."""
         var s = self.name.copy()
-        var cut = s.find("[")
+        var cut = s.find("[").or_else(-1)
         var head = String(s[byte=:cut]) if cut >= 0 else s.copy()
-        var dot = head.rfind(".")
+        var dot = head.rfind(".").or_else(-1)
         return String(s[byte = dot + 1 :]) if dot >= 0 else s^
 
 
@@ -221,14 +221,14 @@ def _describe[T: AnyType](mut types: List[_TypeInfo]) -> Int:
     var idx = len(types)
     types.append(_TypeInfo(K, String(name)))
     comptime if K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var e = _describe[E](types)
             types[idx].inner = e
             types[idx].list_len = _list_len[E]
             types[idx].list_at = _list_at[E]
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var e = _describe[E](types)
             types[idx].inner = e

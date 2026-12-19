@@ -45,7 +45,7 @@ def _sent(t: Int) -> List[UInt8]:
 
 
 def _text(b: List[UInt8], at: Int, n: Int) -> String:
-    return String(StringSlice(unsafe_from_utf8=Span(b)[at : at + n]))
+    return String(StringSpan(unsafe_from_utf8=Span(b)[at : at + n]))
 
 
 def test_client_hello() raises:

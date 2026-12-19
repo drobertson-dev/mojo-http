@@ -280,7 +280,7 @@ struct Sessions(Copyable, Middleware):
                     digits += 1
                 if digits == 0 or at >= len(payload) or payload[at] != 58 or at + 1 + n > len(payload):
                     return
-                var text = String(StringSlice(unsafe_from_utf8=Span(payload)[at + 1 : at + 1 + n]))
+                var text = String(StringSpan(unsafe_from_utf8=Span(payload)[at + 1 : at + 1 + n]))
                 at += 1 + n
                 size += n
                 if which == 0:

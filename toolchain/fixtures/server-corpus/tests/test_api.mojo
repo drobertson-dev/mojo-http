@@ -409,10 +409,10 @@ def test_openapi() raises:
     assert_true('"201":{"description":"Successful Response"' in doc)
     assert_true('"title":"Response Create Tags Tags Post"' in doc)
     # Components sorted by name; Item's Optional field not required.
-    var comps = doc[byte = doc.find('"components"') :]
-    assert_true(comps.find('"HTTPValidationError"') < comps.find('"Item"'))
-    assert_true(comps.find('"Item"') < comps.find('"Tag"'))
-    assert_true(comps.find('"Tag"') < comps.find('"ValidationError"'))
+    var comps = doc[byte = doc.find('"components"').or_else(-1) :]
+    assert_true(comps.find('"HTTPValidationError"').or_else(-1) < comps.find('"Item"').or_else(-1))
+    assert_true(comps.find('"Item"').or_else(-1) < comps.find('"Tag"').or_else(-1))
+    assert_true(comps.find('"Tag"').or_else(-1) < comps.find('"ValidationError"').or_else(-1))
     assert_true('"required":["name","price","tags","ok"],"title":"Item"' in doc)
 
 

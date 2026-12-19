@@ -299,12 +299,12 @@ comptime _SharedPtr = Pointer[_Shared, MutUntrackedOrigin]
 
 
 def _hold(shared: Int):
-    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def _release_shared(shared: Int):
     var s = _SharedPtr(unsafe_from_address=shared)
-    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if s[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         _ = external_call["pthread_key_delete", c_int](s[].key)
         s.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))
@@ -536,7 +536,7 @@ def _up_target(req: Request) -> String:
     var out = String(req.path())
     if out.byte_length() == 0:
         out = String("/")
-    var mark = String(t).find("?")
+    var mark = String(t).find("?").or_else(-1)
     if mark >= 0:
         out += String(t[byte = mark :])
     return out^
@@ -1138,7 +1138,7 @@ def _process(addr: Int) -> Bool:
             q[].response = UpResponse()
             var b = Span(c[].link.inbuf)[c[].link.in_start : c[].link.in_end]
             # (No bound on the length here: a long body is passed on as it comes.)
-            var head = parse_response_head(b, q[].head_request, Int.MAX, q[].response)
+            var head = parse_response_head(b, q[].head_request, Int.max, q[].response)
             if head[0] == 0:
                 return True
             if head[0] < 0:
@@ -1176,7 +1176,7 @@ def _process(addr: Int) -> Bool:
             q[].response.body = List[UInt8](Span(c[].link.inbuf)[c[].body_start : c[].body_start + n])
             _complete(addr, c[].body_start + n)
         elif c[].framing == FRAME_CHUNKED:
-            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].link.in_end, Int.MAX)
+            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].body_start, c[].pos, c[].link.in_end, Int.max)
             if at < 0:
                 _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
                 return False
@@ -1502,7 +1502,7 @@ def _lent_take(q: _CallPtr) -> Int:
     else:
         if have > 0 and not c[].chunk.done():
             c[].chunk.body_len = 0
-            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].pos, c[].pos, c[].link.in_end, Int.MAX)
+            var at = c[].chunk.feed(Int(c[].link.inbuf.unsafe_ptr()), c[].pos, c[].pos, c[].link.in_end, Int.max)
             if at < 0:
                 _die(addr, ERR_UPSTREAM, "a malformed chunked body from the upstream")
                 return _L_FAILED

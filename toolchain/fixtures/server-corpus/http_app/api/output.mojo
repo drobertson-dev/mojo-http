@@ -245,7 +245,7 @@ def _encode_value[T: AnyType](ref value: T, mut output: BoundedBuffer) -> Bool:
     elif K == K_NONE:
         return output.append("null")
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref items = rebind[List[E]](value)
             if not output.byte(91):
@@ -257,7 +257,7 @@ def _encode_value[T: AnyType](ref value: T, mut output: BoundedBuffer) -> Bool:
                     return False
             return output.byte(93)
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref optional = rebind[Optional[E]](value)
             if optional:

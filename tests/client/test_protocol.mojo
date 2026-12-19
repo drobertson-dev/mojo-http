@@ -87,7 +87,7 @@ def _with_byte(before: StringSpan, byte: Int, after: StringSpan = "") -> String:
     var b = List[UInt8](before.as_bytes())
     b.append(UInt8(byte))
     b.extend(after.as_bytes())
-    return String(StringSlice(unsafe_from_utf8=Span(b)))
+    return String(StringSpan(unsafe_from_utf8=Span(b)))
 
 
 def test_a_location_that_isnt_text_is_refused() raises:
@@ -114,7 +114,7 @@ def test_a_location_that_isnt_text_is_refused() raises:
 
 
 def _text(b: List[UInt8]) -> String:
-    return String(StringSlice(unsafe_from_utf8=Span(b)))
+    return String(StringSpan(unsafe_from_utf8=Span(b)))
 
 
 def test_request_bytes() raises:
@@ -232,7 +232,7 @@ def _read(text: String) -> String:
         var o = read_response(text.as_bytes(), False, 1 << 20, piece)
         if o.is_success():
             var r = o.take_value()
-            out.append(String(r.status, "|", String(StringSlice(unsafe_from_utf8=Span(r.body)))))
+            out.append(String(r.status, "|", String(StringSpan(unsafe_from_utf8=Span(r.body)))))
         else:
             out.append(String("failed: ", o.error.message))
     if out[0] != out[1]:

@@ -48,7 +48,7 @@ def cookie(req: Request, res: Response):
 def sum_query(req: Request, res: Response):
     var total = 0
     for part in String(req.query()).split("&"):
-        var eq = part.find("=")
+        var eq = part.find("=").or_else(-1)
         if eq > 0:
             try:
                 total += Int(String(part[byte = eq + 1 :]))
@@ -86,7 +86,7 @@ def shed(req: Request, res: Response):
     if cx[].config.memory_budget < 0:
         res.text("-1")  # no budget is kept (nothing to measure memory with here): the lane has nothing to check
         return
-    res.text(String(_StatsPtr(unsafe_from_address=cx[].stats)[].shed.load[ordering=Ordering.RELAXED]()))
+    res.text(String(_StatsPtr(unsafe_from_address=cx[].stats)[].shed.load[ordering=Ordering.relaxed]()))
 
 
 def big(req: Request, res: Response):
@@ -164,7 +164,7 @@ comptime VIEWS = _Global["mojo_http.h3_server.views", _no_views]
 
 
 @no_inline
-def view_seen(tag: StringSlice, was: String):
+def view_seen(tag: StringSpan, was: String):
     try:
         if String(tag) == was:
             VIEWS.get_or_create_ptr()[].kept += 1

@@ -65,7 +65,7 @@ def tohex(b: Span[UInt8, _]) -> String:
 
 def text_of(b: List[UInt8]) -> String:
     """Bytes as text, invalid UTF-8 as U+FFFD (as the layer decodes)."""
-    return _text(StringSlice(unsafe_from_utf8=Span(b)))
+    return _text(StringSpan(unsafe_from_utf8=Span(b)))
 
 
 # ------------------------------------------------------------ multipart
@@ -284,7 +284,7 @@ struct Lines:
         while True:
             for k in range(len(self.buf)):
                 if self.buf[k] == 0x0A:
-                    line = String(StringSlice(unsafe_from_utf8=Span(self.buf)[0:k]))
+                    line = String(StringSpan(unsafe_from_utf8=Span(self.buf)[0:k]))
                     var rest = List[UInt8](capacity=len(self.buf) - k - 1)
                     for j in range(k + 1, len(self.buf)):
                         rest.append(self.buf[j])

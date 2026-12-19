@@ -226,7 +226,7 @@ def ws_begin(pool: Int, request: Request, deadline_ns: Int, max_message: Int) ->
         if r.headers[i].name == "sec-websocket-protocol":
             if w[].offered.byte_length() > 0:
                 w[].offered += ", "
-            w[].offered += StringSlice(unsafe_from_utf8=Span(r.headers[i].value))
+            w[].offered += StringSpan(unsafe_from_utf8=Span(r.headers[i].value))
     r.header("Sec-WebSocket-Version", "13")
     r.header("Sec-WebSocket-Key", key)
     w[].call = _call_new(pool, r, deadline_ns, _UPGRADED, -1, "websocket")
@@ -243,7 +243,7 @@ def ws_call(addr: Int) -> Int:
 def _field(r: Response, name: StringSpan) -> String:
     for i in range(len(r.headers)):
         if r.headers[i].name == name:
-            return String(StringSlice(unsafe_from_utf8=Span(r.headers[i].value)))
+            return String(StringSpan(unsafe_from_utf8=Span(r.headers[i].value)))
     return String()
 
 
@@ -320,9 +320,10 @@ def _queue(w: _WsPtr, op: Int, data: Int, n: Int):
     var mask = Int(key[0]) | (Int(key[1]) << 8) | (Int(key[2]) << 16) | (Int(key[3]) << 24)
     for k in range(4):
         out.append(key[k])
-    var at = len(out)
-    out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
-    _unmask(Int(out.unsafe_ptr()) + at, n, mask, 0)
+    if n > 0:  # (no bytes may come as address 0, which is no pointer)
+        var at = len(out)
+        out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
+        _unmask(Int(out.unsafe_ptr()) + at, n, mask, 0)
 
 
 def _queue_close(w: _WsPtr, code: Int, reason: StringSpan):
@@ -460,7 +461,7 @@ def _closed(w: _WsPtr, at: Int, n: Int) -> Int:
         code = (Int(p[unsafe_offset=0]) << 8) | Int(p[unsafe_offset=1])
         if not close_code_ok(code) or not utf8_valid(at + 2, n - 2):
             return _fail(w, 1002 if not close_code_ok(code) else 1007, ERR_MALFORMED)
-        w[].close_reason = String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(2), length=n - 2)))
+        w[].close_reason = String(StringSpan(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p.unsafe_offset(2), length=n - 2)))
     w[].close_code = code
     w[].end_code = code
     _queue_close(w, code if n >= 2 else 0, "")
@@ -582,9 +583,12 @@ def ws_close_begin(addr: Int, code: Int, reason: Int, n: Int) -> Bool:
     if code != 0 and (not close_code_ok(code) or n > 123 or not utf8_valid(reason, n)):
         w[].send_result = ERR_MALFORMED
         return False
-    _queue_close(
-        w, code, StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=reason), length=n))
-    )
+    if n == 0:
+        _queue_close(w, code, "")  # (no reason comes as address 0, which is no pointer)
+    else:
+        _queue_close(
+            w, code, StringSpan(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=reason), length=n))
+        )
     return _begin_write(w)
 
 

@@ -314,12 +314,12 @@ comptime _GONE = 1
 
 
 def _hold(shared: Int):
-    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def _release_shared(shared: Int):
     var s = _SharedPtr(unsafe_from_address=shared)
-    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if s[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         _ = external_call["pthread_key_delete", c_int](s[].key)
         s.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))
@@ -841,10 +841,10 @@ struct GrpcReply(Movable):
     def __init__(out self, var data: List[UInt8]):
         self.data = data^
 
-    def bytes(ref self) -> Span[UInt8, origin_of(self.data)]:
+    def bytes(ref self) -> type_of(Span(self.data)):
         return Span(self.data)
 
-    def reader(ref self) -> ProtoReader[origin_of(self.data)]:
+    def reader(ref self) -> ProtoReader[type_of(Span(self.data)).origin]:
         """A reader over the message (it keeps the reply alive)."""
         return ProtoReader(Span(self.data))
 

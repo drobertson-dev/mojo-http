@@ -64,7 +64,7 @@ struct ProxyHeaders(Copyable, Defaultable, Movable):
                 star = True
                 continue
             var six = _ipv6(entry.split("/")[0])
-            var slash = entry.find("/")
+            var slash = entry.find("/").or_else(-1)
             var most = 128 if six else 32
             var bits = most
             var addr_text = entry

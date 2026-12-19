@@ -74,9 +74,10 @@ struct TicketKey(Movable):
         var src = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=psk)
         for i in range(psk_len):
             plain[8 + i] = src[unsafe_offset=i]
-        var c = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=cert)
-        for i in range(cert_len):
-            plain[8 + psk_len + i] = c[unsafe_offset=i]
+        if cert_len > 0:  # (no certificate comes as address 0, which is no pointer)
+            var c = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=cert)
+            for i in range(cert_len):
+                plain[8 + psk_len + i] = c[unsafe_offset=i]
         var p = Int(plain.unsafe_ptr())
         var sealed = -1
         if random_bytes(dst, TICKET_NONCE):

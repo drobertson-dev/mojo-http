@@ -148,7 +148,7 @@ def base64url(data: Span[UInt8, _]) -> String:
         out.append(letters[(v >> 18) & 63])
         out.append(letters[(v >> 12) & 63])
         out.append(letters[(v >> 6) & 63])
-    return String(StringSlice(unsafe_from_utf8=Span(out)))
+    return String(StringSpan(unsafe_from_utf8=Span(out)))
 
 
 def base64url_decode(text: Span[UInt8, _], mut out: List[UInt8]) -> Bool:

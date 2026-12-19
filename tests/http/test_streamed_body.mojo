@@ -95,7 +95,7 @@ def answered(body: String) raises -> String:
     _ = req
     server.stop()
     _ = server.join()
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     if at < 0:
         return String("NO-ANSWER: ", resp)
     return String(resp[byte = at + 4 :])
@@ -166,7 +166,7 @@ comptime PIECE = 200
 
 @no_inline
 def two_numbers(resp: String, mut first: Int, mut second: Int) -> Bool:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     if at < 0:
         return False
     var parts = String(resp[byte = at + 4 :]).split(" ")
@@ -222,7 +222,7 @@ __async def dribbled_extension(port: Int, piece: Int, n: Int) -> String:
         buf_commit(buf, r.n)
     c.stream.close()
     var resp = take_buf(buf)
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     var answer = String(resp[byte = at + 4 :]) if at >= 0 else String("NO-ANSWER")
     return String(most, "|", read, "|", answer)
 

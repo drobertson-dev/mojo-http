@@ -5,7 +5,7 @@ from http.fields import ascii_equal_fold
 
 
 def _quality(parameter: StringSpan) -> Int:
-    var equals = parameter.find("=")
+    var equals = parameter.find("=").or_else(-1)
     if equals < 0 or not ascii_equal_fold(parameter[byte=:equals].strip(), "q"):
         return 0
     var digits = parameter[byte=equals + 1:].strip().as_bytes()
@@ -38,11 +38,11 @@ def coding_q(
     var wildcard = -1
     var start = 0
     while start < value.byte_length():
-        var end = value.find(",", start)
+        var end = value.find(",", start).or_else(-1)
         if end < 0:
             end = value.byte_length()
         var item = value[byte=start:end]
-        var semi = item.find(";")
+        var semi = item.find(";").or_else(-1)
         var name = item[byte=:(semi if semi >= 0 else item.byte_length())].strip()
         var requested = ascii_equal_fold(name, coding)
         if requested or name == "*":

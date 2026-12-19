@@ -263,7 +263,7 @@ def _subdelim(c: Int) -> Bool:
 
 
 def range_equal(
-    address: Int, span: ByteRange, text: StringSlice, ignore_case: Bool = False
+    address: Int, span: ByteRange, text: StringSpan, ignore_case: Bool = False
 ) -> Bool:
     if span.length != text.byte_length():
         return False

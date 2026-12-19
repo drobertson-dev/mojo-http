@@ -29,13 +29,13 @@ struct ByteBuf(Movable):
 
     def __init__(out self, capacity: Int = 4096):
         var cap = capacity if capacity > 0 else 64
-        self._data = alloc(Layout[UInt8](count=cap)).into_thin()
+        self._data = alloc(Layout[UInt8](length=cap)).into_thin()
         self.cap = cap
         self.start = 0
         self.end = 0
 
     def __deinit__(deinit self):
-        dealloc(self._data^.unsafe_with_layout(Layout[UInt8](count=self.cap)))
+        dealloc(self._data^.unsafe_with_layout(Layout[UInt8](length=self.cap)))
 
     @always_inline
     def ptr(self) -> Int:
@@ -117,7 +117,7 @@ struct ByteBuf(Movable):
         var new_cap = self.cap * 2
         while new_cap < need:
             new_cap *= 2
-        var nd = alloc(Layout[UInt8](count=new_cap)).into_thin()
+        var nd = alloc(Layout[UInt8](length=new_cap)).into_thin()
         if self.end > 0:
             unsafe_memcpy(
                 dest=nd.unsafe_ptr(),
@@ -125,7 +125,7 @@ struct ByteBuf(Movable):
                 count=self.end,
             )
         var old = self._data^
-        dealloc(old^.unsafe_with_layout(Layout[UInt8](count=self.cap)))
+        dealloc(old^.unsafe_with_layout(Layout[UInt8](length=self.cap)))
         self._data = nd^
         self.cap = new_cap
 

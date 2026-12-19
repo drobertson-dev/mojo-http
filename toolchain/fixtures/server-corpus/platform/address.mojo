@@ -60,7 +60,7 @@ struct Address(ImplicitlyCopyable):
                 return False
         var text = String(host)
         var scope = UInt32(0)
-        var percent = text.find("%")
+        var percent = text.find("%").or_else(-1)
         if percent >= 0:
             if percent + 1 == text.byte_length():
                 return False
@@ -76,7 +76,7 @@ struct Address(ImplicitlyCopyable):
                 scope = scope * 10 + UInt32(b - 48)
             var bare = String(text[byte=0:percent])
             text = bare^
-        var family = AF_INET6 if text.find(":") >= 0 else AF_INET
+        var family = AF_INET6 if text.find(":").or_else(-1) >= 0 else AF_INET
         if family == AF_INET and percent >= 0:
             return False
         var offset = 8 if family == AF_INET6 else 4

@@ -34,7 +34,7 @@ def parse_settings(text: StringSpan, base: ServerConfig = ServerConfig.default()
         var line = _without_comment(raw)
         if line.byte_length() == 0:
             continue
-        var at = line.find("=")
+        var at = line.find("=").or_else(-1)
         if at < 0:
             raise _bad(number, "expected `name = value`")
         var name = line[byte=:at].strip()
@@ -45,7 +45,7 @@ def parse_settings(text: StringSpan, base: ServerConfig = ServerConfig.default()
 
 
 def _without_comment(line: StringSpan) -> StringSpan[line.origin]:
-    var at = line.find("#")
+    var at = line.find("#").or_else(-1)
     return (line if at < 0 else line[byte=:at]).strip()
 
 
@@ -93,7 +93,7 @@ def _read_int(mut field: Int, value: StringSpan) -> Bool:
         var c = Int(b)
         if c == ord("_"):
             continue
-        if c < ord("0") or c > ord("9") or n > (Int.MAX - 9) // 10:
+        if c < ord("0") or c > ord("9") or n > (Int.max - 9) // 10:
             return False
         n = n * 10 + c - ord("0")
         digits += 1

@@ -21,15 +21,15 @@ struct Tracked(Movable):
         self.drops[] += 1
 
 async def leaf(state: StatePtr, drops: CounterPtr, fail: Bool, suspend: Bool) raises -> Tracked:
-    var guard = Tracked(drops, 7)
+    var sentry = Tracked(drops, 7)
     if fail:
         raise Error("expected nested error")
-    return Tracked(drops, guard.value + 35)
+    return Tracked(drops, sentry.value + 35)
 
 async def middle(state: StatePtr, drops: CounterPtr, fail: Bool, suspend: Bool) raises -> Tracked:
-    var guard = Tracked(drops, 1)
+    var sentry = Tracked(drops, 1)
     var value = await leaf(state, drops, fail, suspend)
-    value.value += guard.value
+    value.value += sentry.value
     return value^
 
 async def catch_and_continue(state: StatePtr, drops: CounterPtr, fail: Bool, suspend: Bool) -> Int:

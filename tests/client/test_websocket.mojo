@@ -463,14 +463,14 @@ def listen_any() -> TcpListener:
 @no_inline
 def switching(buf: Bytes, n: Int) -> String:
     """The 101 for the handshake in `buf` (empty until its head is whole)."""
-    var head = String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=buf, length=n)))
+    var head = String(StringSpan(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=buf, length=n)))
     if not head.endswith("\r\n\r\n"):
         return String()
-    var at = head.lower().find("sec-websocket-key: ")
+    var at = head.lower().find("sec-websocket-key: ").or_else(-1)
     if at < 0:
         return String()
     var rest = String(head[byte = at + 19 :])
-    var key = String(rest[byte = : rest.find("\r\n")])
+    var key = String(rest[byte = : rest.find("\r\n").or_else(-1)])
     return String(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
         accept_value(key),

@@ -63,7 +63,7 @@ struct TestResponse(Movable):
         var want = ascii_lower(name)
         for h in self.headers:
             if h.name == want:
-                return String(StringSlice(unsafe_from_utf8=Span(h.value)))
+                return String(StringSpan(unsafe_from_utf8=Span(h.value)))
         return String()
 
     def header_all(self, name: StringSpan) -> List[String]:
@@ -72,12 +72,12 @@ struct TestResponse(Movable):
         var out = List[String]()
         for h in self.headers:
             if h.name == want:
-                out.append(String(StringSlice(unsafe_from_utf8=Span(h.value))))
+                out.append(String(StringSpan(unsafe_from_utf8=Span(h.value))))
         return out^
 
     def text(self) raises -> String:
         """The body as UTF-8 (raises if it isn't)."""
-        return String(StringSlice(from_utf8=Span(self.body)))
+        return String(StringSpan(from_utf8=Span(self.body)))
 
 
 struct _Exchange(Movable):
@@ -275,9 +275,9 @@ struct TestClient(Movable):
 
     def _keep_cookies(mut self, response: TestResponse):
         for line in response.header_all("set-cookie"):
-            var pair_end = line.find(";")
+            var pair_end = line.find(";").or_else(-1)
             var pair = line[byte=0 : pair_end if pair_end >= 0 else line.byte_length()]
-            var eq = pair.find("=")
+            var eq = pair.find("=").or_else(-1)
             if eq <= 0:
                 continue
             var name = String(pair[byte=0:eq].strip())
@@ -293,7 +293,7 @@ def _expires_now(attrs: StringSpan) -> Bool:
     var a = ascii_lower(attrs)
     var at = 0
     while at < a.byte_length():
-        var end = a.find(";", at)
+        var end = a.find(";", at).or_else(-1)
         if end < 0:
             end = a.byte_length()
         if String(a[byte=at:end].strip()) == "max-age=0":

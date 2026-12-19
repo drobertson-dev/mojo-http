@@ -324,7 +324,7 @@ def _int_text(b: Span[Byte, _], mut v: Int) -> Int:
         var dv = UInt64(c - 0x30)
         if count >= 19:
             # Past 19 digits, overflow is checked (speedate's long loop).
-            if acc > (UInt64.MAX - dv) // 10:
+            if acc > (UInt64.max - dv) // 10:
                 over = True
         if not over:
             acc = acc * 10 + dv
@@ -335,7 +335,7 @@ def _int_text(b: Span[Byte, _], mut v: Int) -> Int:
     if neg:
         if acc > UInt64(9223372036854775808):
             return -2
-        v = -Int(acc) if acc < UInt64(9223372036854775808) else Int.MIN
+        v = -Int(acc) if acc < UInt64(9223372036854775808) else Int.min
     else:
         if acc > UInt64(9223372036854775807):
             return -2
@@ -391,7 +391,7 @@ def _number_text(
     if not _float_syntax(b):
         return 0
     try:
-        float_value = atof(StringSlice(unsafe_from_utf8=b))
+        float_value = atof(StringSpan(unsafe_from_utf8=b))
         return 2
     except:
         return 0
@@ -435,7 +435,7 @@ def _seconds_micros(
         micros = 0
         return _OK
     if unit == _INFER:
-        if ts == Int.MIN:
+        if ts == Int.min:
             return _TOO_SMALL
         if (ts if ts >= 0 else -ts) <= _MS_WATERSHED:
             seconds = ts
@@ -482,9 +482,9 @@ def _saturate(f: Float64) -> Int:
     if f != f:
         return 0
     if f >= 9.2233720368547758e18:
-        return Int.MAX
+        return Int.max
     if f <= -9.2233720368547758e18:
-        return Int.MIN
+        return Int.min
     return Int(f)
 
 
@@ -922,7 +922,7 @@ def _uuid_error(text: StringSpan, hyphenated: Bool = False) -> String:
             var w = 2 if c < 0xE0 else (3 if c < 0xF0 else 4)
             return String(
                 "invalid character: found `",
-                StringSlice(unsafe_from_utf8=b[i : min(i + w, len(b))]),
+                StringSpan(unsafe_from_utf8=b[i : min(i + w, len(b))]),
                 "` at ",
                 i,
             )
@@ -990,7 +990,7 @@ def uuid_from_text(text: StringSpan, mut u: UUID, mut why: Invalid) -> Bool:
         why.set(
             "uuid_parsing",
             _uuid_error(
-                StringSlice(unsafe_from_utf8=b[at : at + 36]), hyphenated=True
+                StringSpan(unsafe_from_utf8=b[at : at + 36]), hyphenated=True
             ),
         )
         return False

@@ -154,7 +154,7 @@ def _attr(msg: StringSpan, key: StringSpan) -> String:
                 for j in range(start + len(k) + 1, i):
                     if b[j] >= 0x80:
                         return String()
-                return String(StringSlice(unsafe_from_utf8=b[start + len(k) + 1 : i]))
+                return String(StringSpan(unsafe_from_utf8=b[start + len(k) + 1 : i]))
         i += 1
     return String()
 

@@ -238,7 +238,7 @@ def bytes_new() -> Int:
 def bytes_text(acc: Int) -> String:
     """What was gathered, and the list let go."""
     var p = _Bytes(unsafe_from_address=acc)
-    var text = String(StringSlice(unsafe_from_utf8=Span(p[])))
+    var text = String(StringSpan(unsafe_from_utf8=Span(p[])))
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[List[UInt8]].single()))
     return text^

@@ -1495,7 +1495,7 @@ def _exception_parts(message: String, mut status: Int, mut detail: String, mut f
 
 def _whole_utf8(b: Span[UInt8, _]) -> Bool:
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
         return True
     except:
         return False
@@ -2293,7 +2293,7 @@ def _text(raw: StringSpan) -> String:
     if ok:
         return String(raw)
     try:
-        return String(StringSlice(from_utf8=raw.as_bytes()))
+        return String(StringSpan(from_utf8=raw.as_bytes()))
     except:
         pass
     var out = String()
@@ -2453,7 +2453,7 @@ def _cookies(req: Request) -> _Query:
     var text = _latin1(req.header_bytes("cookie"))
     for chunk in text.split(";"):
         var c = String(chunk)
-        var eq = c.find("=")
+        var eq = c.find("=").or_else(-1)
         var key = String(c[byte=:eq].strip()) if eq >= 0 else String()
         var val = String(c[byte = eq + 1 :].strip()) if eq >= 0 else String(c.strip())
         if key.byte_length() > 0 or val.byte_length() > 0:
@@ -2549,7 +2549,7 @@ def _media_type(content_type: StringSpan) -> String:
     lowercase, without white space around it. Starlette reads a form only
     when it is exactly `application/x-www-form-urlencoded` or
     `multipart/form-data`."""
-    var semi = content_type.find(";")
+    var semi = content_type.find(";").or_else(-1)
     var head = content_type[byte=:semi] if semi >= 0 else content_type
     return String(head.strip()).lower()
 
@@ -2660,7 +2660,7 @@ def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
         ref seg = segs[k]
         var eq = _index(seg, 0x3D, 0, len(seg))
         var name = Span(seg)[0 : eq if eq >= 0 else len(seg)]
-        if _index(name, 0x2A, 0, len(name)) >= 0 or StringSlice(unsafe_from_utf8=name) != key:
+        if _index(name, 0x2A, 0, len(name)) >= 0 or StringSpan(unsafe_from_utf8=name) != key:
             continue
         var v = List[UInt8](Span(seg)[eq + 1 :]) if eq >= 0 else List[UInt8]()
         if len(v) >= 2 and v[0] == 0x22 and v[len(v) - 1] == 0x22:
@@ -2687,7 +2687,8 @@ def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
             for i in range(len(v)):
                 if v[i] == 0x5C:
                     last = i + 1
-            v = List[UInt8](Span(v)[last:])
+            var part = List[UInt8](Span(v)[last:])
+            v = part^
         found = v^
     return found^
 
@@ -2744,7 +2745,7 @@ def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut
             put(addr, List[UInt8]())
             raise e^
     elif K == K_LIST and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime assert reflect[E].name() == reflect[UploadFile].name(), "mojo_http.api: a File input is an UploadFile, a List of them, an Optional one, or bytes (List[UInt8]), or an Optional of those"
         if len(mine) == 0:
             _missing[V](errors, "body", name, addr)
@@ -2757,7 +2758,7 @@ def _from_files[V: AnyType](req: Request, form: _FormData, name: StringSpan, mut
                 errors.append(_file_error(name, k, mine[k]))
         put(addr, files^)
     elif K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if len(mine) == 0:
                 put(addr, Optional[E](None))
@@ -2784,7 +2785,7 @@ def _constrain[FT: Checked, V: AnyType](text: StringSpan, where: StaticString, n
     """FT's constraints on the V just read from `text` without an error."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         _constrain[FT, E](text, where, name, errors)
     elif K == K_INT or K == K_FLOAT:
         var loc = _loc(where, name, -1)
@@ -2938,14 +2939,14 @@ def _from_text[T: AnyType](raw: StringSpan, mut errors: List[String], where: Sta
             errors.append(int_choice_error[T](_loc(where, name, index), quote(raw)))
         put(addr, T(v.or_else(0)))
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var slot = unsafe_alloc[E](1)
             _from_text[E](raw, errors, where, name, index, Int(slot))
             put(addr, Optional[E](slot.unsafe_take_pointee()))
             slot.unsafe_free()
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var slot = unsafe_alloc[E](1)
             _from_text[E](raw, errors, where, name, 0, Int(slot))
@@ -2964,7 +2965,7 @@ def _is_list[V: AnyType]() -> Bool:
     comptime if K == K_LIST:
         return True
     elif K == K_OPTIONAL and conforms_to(V, Iterable):
-        return kind[V.IteratorType[ImmutAnyOrigin].Element]() == K_LIST
+        return kind[V.IteratorType[ImmAnyOrigin].Element]() == K_LIST
     else:
         return False
 
@@ -3005,7 +3006,7 @@ def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String
             count += 1
             last = k
     comptime if K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if count == 0:
                 _missing[T](errors, "query", name, addr)
@@ -3021,7 +3022,7 @@ def _from_query[T: AnyType](q: _Query, name: StringSpan, mut errors: List[String
             slot.unsafe_free()
             put(addr, lst^)
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if count == 0:
                 put(addr, Optional[E](None))
@@ -3051,7 +3052,7 @@ def _body_bytes[T: AnyType](whole: Span[UInt8, _], mut errors: List[String], add
         _missing[T](errors, "body", "", addr)
         return
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -3149,7 +3150,7 @@ def _check_json_body(req: Request, ctx: Int):
         return
     var c = _deps(ctx)
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -3180,7 +3181,7 @@ def _from_member[T: AnyType](req: Request, name: StringSpan, ctx: Int, mut error
         zero[T](addr)
         return
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -3436,7 +3437,7 @@ def router_pattern(path: StringSpan) -> String:
             while j < len(b) and b[j] != 0x7D:
                 j += 1
             var inner = String(path[byte = i + 1 : j])
-            var colon = inner.find(":")
+            var colon = inner.find(":").or_else(-1)
             if colon >= 0:
                 var conv = inner[byte = colon + 1 :]
                 out += "*" if conv == "path" else ":"

@@ -64,7 +64,7 @@ def test_address_text_of_any_bytes() raises:
             else:
                 b.extend("1.2.3.".as_bytes())
                 b.append(UInt8(x))
-            var text = StringSlice(unsafe_from_utf8=Span(b))
+            var text = StringSpan(unsafe_from_utf8=Span(b))
             var a = Ipv6(0, 0)
             calls += 1
             if shape == 3:
@@ -161,7 +161,7 @@ __async def fetch6(port: Int) -> String:
     var c = __await connect("::1", port, attempts=5)
     if not c.ok():
         return "CONNECT-FAILED"
-    _ = __await c.stream.write_all(Int(REQ.unsafe_ptr()), REQ.byte_length())
+    _ = __await c.stream.write_all(Int(REQ.ptr()), REQ.byte_length())
     var buf = alloc_buf()
     var deadline = now_ns() + 3_000_000_000
     while True:
@@ -178,7 +178,7 @@ __async def fetch4(port: Int) -> String:
     var c = __await connect("127.0.0.1", port, attempts=5)
     if not c.ok():
         return "CONNECT-FAILED"
-    _ = __await c.stream.write_all(Int(REQ.unsafe_ptr()), REQ.byte_length())
+    _ = __await c.stream.write_all(Int(REQ.ptr()), REQ.byte_length())
     var buf = alloc_buf()
     var deadline = now_ns() + 3_000_000_000
     while True:
@@ -191,7 +191,7 @@ __async def fetch4(port: Int) -> String:
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 

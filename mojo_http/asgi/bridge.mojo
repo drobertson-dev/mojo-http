@@ -320,11 +320,11 @@ comptime _OUT_LOW = 16 * 1024
 
 def _release(addr: Int):
     var c = _CallPtr(unsafe_from_address=addr)
-    var before = c[].refs.load[ordering=Ordering.ACQUIRE]()
+    var before = c[].refs.load[ordering=Ordering.acquire]()
     while True:
         var expected = before
         if c[].refs.compare_exchange[
-            success_ordering=Ordering.ACQUIRE_RELEASE, failure_ordering=Ordering.ACQUIRE
+            success_ordering=Ordering.acquire_release, failure_ordering=Ordering.acquire
         ](expected, before - 1):
             break
         before = expected
@@ -416,7 +416,7 @@ def _queues(count: Int, inline: Bool, capi: _CApi, proxy: Int) raises -> Int:
             raise Error("mojo_http.asgi: pipe failed")
         _ = set_nonblocking(fds[2 * i])
         _ = set_nonblocking(fds[2 * i + 1])
-    var m = alloc(Layout[_Queue](count=count))
+    var m = alloc(Layout[_Queue](length=count))
     for i in range(count):
         m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline, capi, proxy))
     return Int(m^.unsafe_leak())
@@ -426,13 +426,13 @@ def _queues(count: Int, inline: Bool, capi: _CApi, proxy: Int) raises -> Int:
 def _lock(mut a: Atomic[Int]):
     while True:
         var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
 
 
 @always_inline
 def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.RELEASE](0)
+    a.store[ordering=Ordering.release](0)
 
 
 def _queue_call(queue: Int, call: Int):
@@ -698,7 +698,7 @@ def _claim_event(c: _CallPtr) -> Bool:
     if c[].ev_queued or c[].responded:
         return False
     c[].ev_queued = True
-    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = c[].refs.fetch_add[ordering=Ordering.acquire_release](1)
     return True
 
 
@@ -748,7 +748,7 @@ __async def _asgi_endpoint(req: Request, res: Response) -> Int:
 
 def _start_reader(call: Int, req: Request):
     var c = _CallPtr(unsafe_from_address=call)
-    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)  # the reader's
+    _ = c[].refs.fetch_add[ordering=Ordering.acquire_release](1)  # the reader's
     var h = spawn(_asgi_reader(call, req))
     c[].reader_rec = h.rec
     c[].reader_gen = h.gen
@@ -823,7 +823,7 @@ def _begin_ws_call(req: Request, ws: WebSocket) -> Int:
     c[].ws = True
     ws.offered(c[].protos, c[].proto_lens)
     c[].max_message = _QueuePtr(unsafe_from_address=c[].queue)[].max_message
-    _ = c[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)  # the reader's
+    _ = c[].refs.fetch_add[ordering=Ordering.acquire_release](1)  # the reader's
     var h = spawn(_asgi_ws_reader(addr, ws))
     c[].reader_rec = h.rec
     c[].reader_gen = h.gen
@@ -1577,7 +1577,7 @@ struct _MethodDef(ImplicitlyCopyable, Movable):
 
 def _cstr(s: StringSpan) -> Int:
     """A NUL-terminated copy of `s`, kept for the process's life."""
-    var m = alloc(Layout[UInt8](count=s.byte_length() + 1))
+    var m = alloc(Layout[UInt8](length=s.byte_length() + 1))
     var p = m.unsafe_ptr()
     for i in range(s.byte_length()):
         p[unsafe_offset=i] = s.as_bytes()[i]

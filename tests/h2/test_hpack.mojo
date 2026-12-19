@@ -96,7 +96,7 @@ def test_rfc7541_examples() raises:
             block = String(line[byte=6:])
         elif line.startswith("field "):
             var rest = String(line[byte=6:])
-            var tab = rest.find("\t")
+            var tab = rest.find("\t").or_else(-1)
             expected += String(rest[byte=:tab]) + ": " + String(rest[byte = tab + 1 :]) + "\n"
         elif line.startswith("size "):
             var out = ByteBuf(256)

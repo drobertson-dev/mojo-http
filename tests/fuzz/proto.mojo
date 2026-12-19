@@ -158,7 +158,7 @@ def exact_new(data: List[UInt8]) -> Int:
     """A copy of `data` in an allocation of exactly its length (one byte for
     an empty input, never read)."""
     var n = len(data)
-    var p = Int(alloc(Layout[UInt8](count=max(n, 1))).unsafe_leak())
+    var p = Int(alloc(Layout[UInt8](length=max(n, 1))).unsafe_leak())
     for i in range(n):
         _put(p, i, data[i])
     return p
@@ -166,7 +166,7 @@ def exact_new(data: List[UInt8]) -> Int:
 
 def exact_free(p: Int, n: Int):
     var ptr = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
-    dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](count=max(n, 1))))
+    dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](length=max(n, 1))))
 
 
 def bytes_of(s: StringSpan) -> List[UInt8]:
@@ -1771,7 +1771,7 @@ def describe(recs: List[Rec]) -> String:
 
 def client_alert(why: String) -> Int:
     """The alert number at the end of a TlsClient failure's message, or -1."""
-    var at = why.find("alert ")
+    var at = why.find("alert ").or_else(-1)
     if at < 0:
         return -1
     var n = 0

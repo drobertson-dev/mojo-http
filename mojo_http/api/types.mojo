@@ -454,7 +454,7 @@ def _int_text(b: Span[Byte, _], mut v: Int) -> Int:
         var dv = UInt64(c - 0x30)
         if count >= 19:
             # Past 19 digits, overflow is checked (speedate's long loop).
-            if acc > (UInt64.MAX - dv) // 10:
+            if acc > (UInt64.max - dv) // 10:
                 over = True
         if not over:
             acc = acc * 10 + dv
@@ -465,7 +465,7 @@ def _int_text(b: Span[Byte, _], mut v: Int) -> Int:
     if neg:
         if acc > UInt64(9223372036854775808):
             return -2
-        v = -Int(acc) if acc < UInt64(9223372036854775808) else Int.MIN
+        v = -Int(acc) if acc < UInt64(9223372036854775808) else Int.min
     else:
         if acc > UInt64(9223372036854775807):
             return -2
@@ -519,7 +519,7 @@ def _number_text(b: Span[Byte, _], mut int_value: Int, mut float_value: Float64)
     if not _float_syntax(b):
         return 0
     try:
-        float_value = atof(StringSlice(unsafe_from_utf8=b))
+        float_value = atof(StringSpan(unsafe_from_utf8=b))
         return 2
     except:
         return 0
@@ -561,7 +561,7 @@ def _seconds_micros(ts: Int, unit: Int, mut seconds: Int, mut micros: Int) -> In
         micros = 0
         return _OK
     if unit == _INFER:
-        if ts == Int.MIN:
+        if ts == Int.min:
             return _TOO_SMALL
         if (ts if ts >= 0 else -ts) <= _MS_WATERSHED:
             seconds = ts
@@ -598,9 +598,9 @@ def _saturate(f: Float64) -> Int:
     if f != f:
         return 0
     if f >= 9.2233720368547758e18:
-        return Int.MAX
+        return Int.max
     if f <= -9.2233720368547758e18:
-        return Int.MIN
+        return Int.min
     return Int(f)
 
 
@@ -1286,7 +1286,7 @@ def timedelta_from_int(seconds: Int, mut d: TimeDelta, mut why: Invalid) -> Bool
     own range ends, a second sooner going back than forward, as its
     `timedelta` keeps a negative one.)"""
     var negative = seconds < 0
-    if seconds == Int.MIN or (negative and -seconds > _MOST_SECONDS) or seconds >= _MOST_SECONDS + 86_400:
+    if seconds == Int.min or (negative and -seconds > _MOST_SECONDS) or seconds >= _MOST_SECONDS + 86_400:
         why.set("time_delta_parsing", _message(_D_TOO_LARGE))
         return False
     var size = -seconds if negative else seconds
@@ -1388,7 +1388,7 @@ def _uuid_error(text: StringSpan, hyphenated: Bool = False) -> String:
         if c >= 0x80:
             # A character of several bytes: never a hex digit.
             var w = 2 if c < 0xE0 else (3 if c < 0xF0 else 4)
-            return String("invalid character: found `", StringSlice(unsafe_from_utf8=b[i : min(i + w, len(b))]), "` at ", i)
+            return String("invalid character: found `", StringSpan(unsafe_from_utf8=b[i : min(i + w, len(b))]), "` at ", i)
         if c == 0x2D:
             if hyphens < 4:
                 bounds[hyphens] = i - start
@@ -1438,7 +1438,7 @@ def uuid_from_text(text: StringSpan, mut u: UUID, mut why: Invalid) -> Bool:
         if _hyphenated(b, at, u):
             return True
         # The crate explains the inner 36 bytes, without the wrapping.
-        why.set("uuid_parsing", _uuid_error(StringSlice(unsafe_from_utf8=b[at : at + 36]), hyphenated=True))
+        why.set("uuid_parsing", _uuid_error(StringSpan(unsafe_from_utf8=b[at : at + 36]), hyphenated=True))
         return False
     why.set("uuid_parsing", _uuid_error(text))
     return False

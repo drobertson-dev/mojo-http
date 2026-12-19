@@ -181,7 +181,7 @@ struct MemoryGauge(Movable):
             if limit > 0 and (total == 0 or limit < total) and (least == 0 or limit < least):
                 least = limit
                 best = dir.copy()
-            var up = dir.rfind("/")
+            var up = dir.rfind("/").or_else(-1)
             if dir.byte_length() <= _ROOT.byte_length() or up < _ROOT.byte_length():
                 break
             var above = String(dir[byte=0:up])

@@ -126,7 +126,7 @@ struct _Scratch(Movable):
         self.next = List[Int](length=_MAX_BITS + 2, fill=0)
 
 
-comptime _NO_NODE = Int.MAX // 4
+comptime _NO_NODE = Int.max // 4
 """Heavier than any tree: what an empty queue offers."""
 
 

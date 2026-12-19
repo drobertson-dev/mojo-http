@@ -157,8 +157,8 @@ def _cleanup_deadline(
     var deadline = 0
     if timeout_ms:
         deadline = (
-            Int.MAX if timeout_ms
-            > (Int.MAX - now_ns) // 1_000_000 else now_ns
+            Int.max if timeout_ms
+            > (Int.max - now_ns) // 1_000_000 else now_ns
             + timeout_ms * 1_000_000
         )
     if grace_deadline_ns:

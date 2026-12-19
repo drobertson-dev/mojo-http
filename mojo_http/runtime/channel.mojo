@@ -51,7 +51,7 @@ struct _ChanState[T: Movable & Deinitable](Movable):
     var received: Int
 
     def __init__(out self, capacity: Int, executor: Int):
-        self.buf = alloc(Layout[Self.T](count=capacity)).into_thin()
+        self.buf = alloc(Layout[Self.T](length=capacity)).into_thin()
         self.cap = capacity
         self.head = 0
         self.len = 0
@@ -83,7 +83,7 @@ struct _ChanState[T: Movable & Deinitable](Movable):
         while i < self.len:
             p.unsafe_offset((self.head + i) % self.cap).unsafe_deinit_pointee()
             i += 1
-        dealloc(self.buf^.unsafe_with_layout(Layout[Self.T](count=self.cap)))
+        dealloc(self.buf^.unsafe_with_layout(Layout[Self.T](length=self.cap)))
 
 
 @always_inline

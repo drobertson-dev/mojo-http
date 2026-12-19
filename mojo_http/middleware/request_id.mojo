@@ -71,7 +71,7 @@ struct RequestId(Copyable, Middleware):
     def __deinit__(deinit self):
         for slot in self._slots:
             dealloc(
-                ThinAllocation(unsafe_owned_ptr=_Bytes(unsafe_from_address=slot)).unsafe_with_layout(Layout[UInt8](count=_LEN))
+                ThinAllocation(unsafe_owned_ptr=_Bytes(unsafe_from_address=slot)).unsafe_with_layout(Layout[UInt8](length=_LEN))
             )
 
     def start(mut self, worker: Int):
@@ -101,7 +101,7 @@ struct RequestId(Copyable, Middleware):
         if len(self._free) > 0:
             slot = self._free.pop()
         else:
-            var mem = alloc(Layout[UInt8](count=_LEN))
+            var mem = alloc(Layout[UInt8](length=_LEN))
             slot = Int(mem^.unsafe_leak())
             self._slots.append(slot)
         var p = _Bytes(unsafe_from_address=slot)

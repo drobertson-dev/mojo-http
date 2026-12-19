@@ -166,7 +166,7 @@ struct Rows(Movable, Sized):
         var at = self._cell(r, c)
         return max(self.cells.unsafe_get(at + 1), 0) if at >= 0 else 0
 
-    def bytes(ref self, r: Int, c: Int) -> Span[UInt8, origin_of(self.data)]:
+    def bytes(ref self, r: Int, c: Int) -> type_of(Span(self.data)):
         """The cell's bytes (none for NULL): a view that keeps the rows
         alive while it's used."""
         var at = self._cell(r, c)
@@ -175,11 +175,11 @@ struct Rows(Movable, Sized):
         if at >= 0:
             start = self.cells.unsafe_get(at)
             n = max(self.cells.unsafe_get(at + 1), 0)
-        return Span[UInt8, origin_of(self.data)](unsafe_ptr=self.data.unsafe_ptr().unsafe_offset(start), length=n)
+        return Span(unsafe_ptr=self.data.unsafe_ptr().unsafe_offset(start), length=n)
 
-    def text(ref self, r: Int, c: Int) -> StringSpan[origin_of(self.data)]:
+    def text(ref self, r: Int, c: Int) -> StringSpan[type_of(Span(self.data)).origin]:
         """The cell as text ("" for NULL), a view as `bytes` is."""
-        return StringSpan[origin_of(self.data)](unsafe_from_utf8=self.bytes(r, c))
+        return StringSpan(unsafe_from_utf8=self.bytes(r, c))
 
     def int(self, r: Int, c: Int) -> Int:
         """The cell as an integer (int2, int4, int8, oid, ...); 0 for NULL

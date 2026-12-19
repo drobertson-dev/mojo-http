@@ -221,7 +221,7 @@ def test_required_refusals() raises:
     none.handshake()
     assert_equal(none.alert, 116)
     assert_false(none.server_open())
-    assert_true(none.why().find("requires a client certificate") >= 0, none.why())
+    assert_true("requires a client certificate" in none.why(), none.why())
     _ = none^
     # Another CA: unknown_ca (48). Expired: certificate_expired (45). For
     # servers only: unsupported_certificate (43).
@@ -233,7 +233,7 @@ def test_required_refusals() raises:
         assert_equal(p.alert, alerts[i], names[i])
         assert_false(p.server_open())
         assert_false(p.certificate().present())
-        assert_true(p.why().find("refused our client certificate") >= 0, p.why())
+        assert_true("refused our client certificate" in p.why(), p.why())
         _ = p^
     _ = cfg^
     _ = roots^

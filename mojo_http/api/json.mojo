@@ -143,7 +143,7 @@ comptime MAX_DETAIL = 256 * 1024
 body of small bad items was answered with forty times its size."""
 
 
-comptime _DictEntries[T: Iterable] = reflect[T.IteratorType[ImmutAnyOrigin]].field_types()[0]
+comptime _DictEntries[T: Iterable] = reflect[T.IteratorType[ImmAnyOrigin]].field_types()[0]
 """For a `Dict`, the iterator over its entries. The standard library gives
 generic code no name for a Dict's value type, so the codec finds it where the
 Dict keeps it: the iterator over its keys (what `Iterable` names) holds the
@@ -267,11 +267,11 @@ def zero[T: AnyType](addr: Int):
     elif K == K_NONE:
         put(addr, None)
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             put(addr, List[E]())
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             put(addr, Optional[E](None))
     elif K == K_FIELD and conforms_to(T, ModelField):
@@ -652,7 +652,7 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
     elif K == K_NONE:
         out.append_str("null")
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var lst = Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=a)
             out.append_byte(0x5B)  # [
@@ -662,7 +662,7 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
                 encode_bytes(lst[][i], out)
             out.append_byte(0x5D)  # ]
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=a)
             if o[]:
@@ -771,8 +771,8 @@ def encode_as[To: AnyType, From: AnyType](ref v: From, mut out: ByteBuf):
     elif KT == K_FIELD and conforms_to(To, ModelField):
         encode_as[To.Value, From](v, out)
     elif KT == K_LIST and KF == K_LIST and conforms_to(To, Iterable) and conforms_to(From, Iterable):
-        comptime ET = To.IteratorType[ImmutAnyOrigin].Element
-        comptime EF = From.IteratorType[ImmutAnyOrigin].Element
+        comptime ET = To.IteratorType[ImmAnyOrigin].Element
+        comptime EF = From.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(EF, Copyable):
             var lst = Pointer[List[EF], ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))
             out.append_byte(0x5B)  # [
@@ -782,8 +782,8 @@ def encode_as[To: AnyType, From: AnyType](ref v: From, mut out: ByteBuf):
                 encode_as[ET, EF](lst[][i], out)
             out.append_byte(0x5D)  # ]
     elif KT == K_OPTIONAL and KF == K_OPTIONAL and conforms_to(To, Iterable) and conforms_to(From, Iterable):
-        comptime ET = To.IteratorType[ImmutAnyOrigin].Element
-        comptime EF = From.IteratorType[ImmutAnyOrigin].Element
+        comptime ET = To.IteratorType[ImmAnyOrigin].Element
+        comptime EF = From.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(EF, Copyable):
             var o = Pointer[Optional[EF], ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))
             if o[]:
@@ -792,7 +792,7 @@ def encode_as[To: AnyType, From: AnyType](ref v: From, mut out: ByteBuf):
                 out.append_str("null")
     elif KT == K_OPTIONAL and conforms_to(To, Iterable):
         # The model allows None where the value always is one.
-        encode_as[To.IteratorType[ImmutAnyOrigin].Element, From](v, out)
+        encode_as[To.IteratorType[ImmAnyOrigin].Element, From](v, out)
     elif KT == K_MODEL and KF == K_MODEL:
         comptime tnames = reflect[To].field_names()
         comptime ttypes = reflect[To].field_types()
@@ -823,9 +823,9 @@ def model_gap[To: AnyType, From: AnyType](mut why: String, at: StringSpan = ""):
     elif KT == K_FIELD and conforms_to(To, ModelField):
         model_gap[To.Value, From](why, at)
     elif (KT == K_LIST and KF == K_LIST or KT == K_OPTIONAL and KF == K_OPTIONAL) and conforms_to(To, Iterable) and conforms_to(From, Iterable):
-        model_gap[To.IteratorType[ImmutAnyOrigin].Element, From.IteratorType[ImmutAnyOrigin].Element](why, at)
+        model_gap[To.IteratorType[ImmAnyOrigin].Element, From.IteratorType[ImmAnyOrigin].Element](why, at)
     elif KT == K_OPTIONAL and conforms_to(To, Iterable):
-        model_gap[To.IteratorType[ImmutAnyOrigin].Element, From](why, at)
+        model_gap[To.IteratorType[ImmAnyOrigin].Element, From](why, at)
     elif KT == K_MODEL and KF == K_MODEL:
         comptime tnames = reflect[To].field_names()
         comptime ttypes = reflect[To].field_types()
@@ -1058,7 +1058,7 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
     from the input at `start`."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]
             if o:
@@ -1100,7 +1100,7 @@ def _check_field[FT: ModelField, V: AnyType](mut r: JsonReader, addr: Int, start
                 r.keep(pattern_error(FT.matching, r.loc(), r.raw(start)))
     elif K == K_LIST and conforms_to(V, Iterable):
         # A list's `min_length` and `max_length` count its items.
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[])
             comptime if FT.shortest >= 0:
@@ -1118,14 +1118,14 @@ def _list_over[FT: ModelField, V: AnyType](addr: Int, unkept: Int) -> Int:
     were read and not kept (`JsonReader.unkept`)."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             ref o = Pointer[Optional[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]
             if o:
                 return _list_over[FT, E](Int(Pointer(to=o.value())), unkept)
         return -1
     elif K == K_LIST and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var n = len(Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=addr)[]) + unkept
             return n if n > FT.longest else -1
@@ -1303,7 +1303,7 @@ def _rust_float(t: StringSpan) -> Optional[Float64]:
         i = 1
     var word = String(t[byte=i:]).lower()
     if word == "inf" or word == "infinity":
-        return -Float64.MAX * 10 if neg else Float64.MAX * 10
+        return -Float64.max * 10 if neg else Float64.max * 10
     if word == "nan":
         return Float64(0) / Float64(0)
     var digits = 0
@@ -1341,7 +1341,7 @@ def float_text(s: StringSpan) -> Optional[Float64]:
     if f:
         return f
     var b = s.as_bytes()
-    if len(b) == 0 or b[0] == 0x5F or b[len(b) - 1] == 0x5F or s.find("_") < 0 or s.find("__") >= 0:
+    if len(b) == 0 or b[0] == 0x5F or b[len(b) - 1] == 0x5F or "_" not in s or "__" in s:
         return None
     return _rust_float(String(s).replace("_", ""))
 
@@ -2238,7 +2238,7 @@ def _decode_none[T: AnyType](mut r: JsonReader, addr: Int, start: Int, c: Int):
 
 @always_inline
 def _decode_list[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
-    comptime E = T.IteratorType[ImmutAnyOrigin].Element
+    comptime E = T.IteratorType[ImmAnyOrigin].Element
     comptime if conforms_to(E, Copyable):
         var lst = List[E]()
         if c != 0x5B:
@@ -2291,7 +2291,7 @@ def _decode_list[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
 
 @always_inline
 def _decode_optional[T: Iterable](mut r: JsonReader, addr: Int, start: Int, c: Int):
-    comptime E = T.IteratorType[ImmutAnyOrigin].Element
+    comptime E = T.IteratorType[ImmAnyOrigin].Element
     comptime if conforms_to(E, Copyable):
         if r.word("null"):
             put(addr, Optional[E](None))
@@ -2313,7 +2313,7 @@ def _decode_int_choice[T: IntChoice](mut r: JsonReader, addr: Int, start: Int, c
     # An integer past 64 bits: Pydantic's own error (int_parsing_size)
     # stands. A float that large is just not one of the values.
     var raw = r.raw(start)
-    var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"') and raw.find(".") < 0 and raw.find("e") < 0 and raw.find("E") < 0
+    var size = len(r.errors) > before and r.errors[len(r.errors) - 1].startswith('{"type":"int_parsing_size"') and "." not in raw and "e" not in raw and "E" not in raw
     if not r.fatal and not size and (len(r.errors) > before or not is_int_choice[T](v)):
         while len(r.errors) > before:
             _ = r.errors.pop()

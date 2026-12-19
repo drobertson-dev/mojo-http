@@ -272,7 +272,7 @@ def _wsx_down(h: Int, g: Int, up: Int, kind: Int) -> WsOp:
     var ws = WebSocket(h, g)
     var w = _ws(up)
     if kind == WS_TEXT:
-        return ws.send_text(StringSlice(unsafe_from_utf8=Span(w[].message)))
+        return ws.send_text(StringSpan(unsafe_from_utf8=Span(w[].message)))
     return ws.send_binary(Int(w[].message.unsafe_ptr()), len(w[].message))
 
 

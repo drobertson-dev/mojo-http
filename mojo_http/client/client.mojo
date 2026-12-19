@@ -665,7 +665,7 @@ def _call_eof(c: _CallPtr):
 def _advance(c: _CallPtr):
     """Parse what has arrived: heads (a 1xx's dropped), then the body."""
     # `max_body` bounds what is gathered: a stream gathers nothing.
-    var limit = Int.MAX if c[].streaming else c[].max_body
+    var limit = Int.max if c[].streaming else c[].max_body
     while c[].phase == _HEAD:
         var head = parse_response_head(Span(c[].buf)[c[].pos : c[].filled], c[].head_request, limit, c[].response)
         if head[0] == 0:
@@ -913,7 +913,7 @@ def _stream_take(c: _CallPtr) -> Int:
             # The decoder leaves this turn's data at the front, its framing
             # taken out, and remembers where it is between turns.
             c[].chunk.body_len = 0
-            var at = c[].chunk.feed(Int(c[].buf.unsafe_ptr()), 0, 0, have, Int.MAX)
+            var at = c[].chunk.feed(Int(c[].buf.unsafe_ptr()), 0, 0, have, Int.max)
             if at < 0:
                 c[].fail(ERR_HTTP_CLIENT, "malformed chunked body")
                 return _S_FAILED
@@ -1009,7 +1009,8 @@ def _raw_put(addr: Int, data: Int, n: Int, deadline_ns: Int):
         c[].fail(ERR_HTTP_CLIENT, "the connection wasn't upgraded")
         return
     c[].deadline = deadline_ns
-    c[].out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
+    if n > 0:  # (no bytes may come as address 0, which is no pointer)
+        c[].out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data), length=n))
 
 
 def _stream_piece(addr: Int) -> Int:
@@ -1055,7 +1056,7 @@ struct ResponseStream(Movable):
         ref headers = _call(self._call)[].response.headers
         for i in range(len(headers)):
             if headers[i].name == want:
-                return String(StringSlice(unsafe_from_utf8=Span(headers[i].value)))
+                return String(StringSpan(unsafe_from_utf8=Span(headers[i].value)))
         return String()
 
     def headers(self) -> List[Header]:
@@ -1288,7 +1289,7 @@ def _upload_piece(addr: Int, data: Int, n: Int, deadline_ns: Int):
     var size = String(hex(n)[byte=2:], "\r\n")
     c[].out.extend(size.as_bytes())
     c[].out.extend(piece)
-    c[].out.extend(StringSlice("\r\n").as_bytes())
+    c[].out.extend(StringSpan("\r\n").as_bytes())
 
 
 @no_inline
@@ -1313,7 +1314,7 @@ def _upload_end(addr: Int, deadline_ns: Int, streamed: Bool = False):
         c[].fail(ERR_HTTP_CLIENT, "less written than the upload's declared length")
         return
     if c[].upload_left < 0:
-        c[].out.extend(StringSlice("0\r\n\r\n").as_bytes())
+        c[].out.extend(StringSpan("0\r\n\r\n").as_bytes())
     c[].sending = False
     c[].streaming = streamed
 
@@ -1435,7 +1436,7 @@ def _hop_new(request: Request, max_redirects: Int, deadline_ns: Int, follow: def
 def _location(response: Response) -> String:
     for i in range(len(response.headers)):
         if response.headers[i].name == "location":
-            return String(StringSlice(unsafe_from_utf8=Span(response.headers[i].value)))
+            return String(StringSpan(unsafe_from_utf8=Span(response.headers[i].value)))
     return String()
 
 

@@ -13,9 +13,9 @@ comptime NO_PATTERN = "\x00no pattern"
 comptime NO_DEFAULT = "\x00no default"
 """A `default` that isn't one: then the value is required, unless it is an
 `Optional` (None)."""
-comptime LOW = Int.MIN
+comptime LOW = Int.min
 """A lower bound that isn't one."""
-comptime HIGH = Int.MAX
+comptime HIGH = Int.max
 """An upper bound that isn't one."""
 
 

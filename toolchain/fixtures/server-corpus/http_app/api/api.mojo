@@ -788,9 +788,9 @@ def _send_json(res: Response, body: StringSpan):
 def _http_exception(message: String) -> Optional[HTTPException]:
     if message.startswith(_MARK):
         var rest = String(message[byte = _MARK.byte_length() :])
-        var sp = rest.find(" ")
+        var sp = rest.find(" ").or_else(-1)
         var code = parse_int(rest[byte = 0 : max(sp, 0)])
-        var sp2 = rest.find(" ", sp + 1) if sp > 0 else -1
+        var sp2 = rest.find(" ", sp + 1).or_else(-1) if sp > 0 else -1
         var count = parse_int(
             rest[byte = sp + 1 : max(sp2, sp + 1)]
         ) if sp2 > 0 else Optional[Int](None)
@@ -805,7 +805,7 @@ def _http_exception(message: String) -> Optional[HTTPException]:
             var at = sp2 + 1
             var fields = List[String]()
             for _ in range(2 * count.value()):
-                var colon = rest.find(":", at)
+                var colon = rest.find(":", at).or_else(-1)
                 var n = parse_int(
                     rest[byte = at : max(colon, at)]
                 ) if colon > at else Optional[Int](None)
@@ -960,7 +960,7 @@ __async def _serve_async_body[
     var code: Int
     if deps.has_forms:
         var ct = String(req.header("content-type"))
-        var semi = ct.find(";")
+        var semi = ct.find(";").or_else(-1)
         var media = (
             String(ct[byte=0:semi] if semi >= 0 else ct[byte=:]).strip().lower()
         )
@@ -1090,7 +1090,7 @@ def _text(raw: StringSpan) -> String:
     if ok:
         return String(raw)
     try:
-        return String(StringSlice(from_utf8=raw.as_bytes()))
+        return String(StringSpan(from_utf8=raw.as_bytes()))
     except:
         pass
     var out = String()
@@ -1266,7 +1266,7 @@ def _cookies(req: Request) -> _Query:
     var text = _latin1(req.header_bytes("cookie"))
     for chunk in text.split(";"):
         var c = String(chunk)
-        var eq = c.find("=")
+        var eq = c.find("=").or_else(-1)
         var key = String(c[byte=:eq].strip()) if eq >= 0 else String()
         var val = String(c[byte = eq + 1 :].strip()) if eq >= 0 else String(
             c.strip()
@@ -1373,7 +1373,7 @@ def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
         var name = Span(seg)[0 : eq if eq >= 0 else len(seg)]
         if (
             _index(name, 0x2A, 0, len(name)) >= 0
-            or StringSlice(unsafe_from_utf8=name) != key
+            or StringSpan(unsafe_from_utf8=name) != key
         ):
             continue
         var v = List[UInt8](Span(seg)[eq + 1 :]) if eq >= 0 else List[UInt8]()
@@ -1408,7 +1408,8 @@ def _option(value: Span[UInt8, _], key: StringSpan) -> Optional[List[UInt8]]:
             for i in range(len(v)):
                 if v[i] == 0x5C:
                     last = i + 1
-            v = List[UInt8](Span(v)[last:])
+            var part = List[UInt8](Span(v)[last:])
+            v = part^
         found = v^
     return found^
 
@@ -1455,7 +1456,7 @@ def _form(req: Request) -> _FormData:
     before constructing route fields. The retained request owns these bytes.
     """
     var content_type = String(req.header("content-type")).lower()
-    var semicolon = content_type.find(";")
+    var semicolon = content_type.find(";").or_else(-1)
     var media = (
         content_type[byte=:semicolon] if semicolon
         >= 0 else content_type[byte = : content_type.byte_length()]
@@ -1560,7 +1561,7 @@ def _from_files[
             return
         put(addr, _content(req, mine[len(mine) - 1]))
     elif K == K_LIST and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime assert reflect[E].name() == reflect[UploadFile].name(), (
             "http_app.api: a File input is an UploadFile, a List of them, an"
             " Optional one, or bytes (List[UInt8]), or an Optional of those"
@@ -1576,7 +1577,7 @@ def _from_files[
                 errors.append(_file_error(name, k, mine[k]))
         put(addr, files^)
     elif K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if len(mine) == 0:
                 put(addr, Optional[E](None))
@@ -1625,7 +1626,7 @@ __async def _from_files_async[
         else:
             put(addr, _content(req, form.parts[last]))
     elif kind[V]() == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var present = False
             for part in form.parts:
@@ -1785,14 +1786,14 @@ def _begin_part(mut sp: _Spool) raises:
             disposition = sp.head_values[k].copy()  # (the last one)
         elif sp.head_names[k] == "content-type" and not content_type:
             content_type = _text(
-                StringSlice(unsafe_from_utf8=Span(sp.head_values[k]))
+                StringSpan(unsafe_from_utf8=Span(sp.head_values[k]))
             )  # (the first)
     var name = _option(disposition, "name")
     if not name:
         raise HTTPException(
             400, 'The Content-Disposition header field "name" must be provided.'
         )
-    sp.name = _text(StringSlice(unsafe_from_utf8=Span(name.value())))
+    sp.name = _text(StringSpan(unsafe_from_utf8=Span(name.value())))
     var filename = _option(disposition, "filename")
     sp.file = Bool(filename)
     if sp.file:
@@ -1807,7 +1808,7 @@ def _begin_part(mut sp: _Spool) raises:
                 ),
             )
         sp.filename = _text(
-            StringSlice(unsafe_from_utf8=Span(filename.value()))
+            StringSpan(unsafe_from_utf8=Span(filename.value()))
         )
     else:
         sp.fields += 1
@@ -1904,7 +1905,7 @@ def _end_part(mut sp: _Spool):
             file._index = sp.index
         sp.form.files.append(file^)
     else:
-        var text = _text(StringSlice(unsafe_from_utf8=Span(sp.data)))
+        var text = _text(StringSpan(unsafe_from_utf8=Span(sp.data)))
         sp.form.fields.keys.append(sp.name.copy())
         sp.form.fields.values.append(text.copy())
         sp.form.parts.append(
@@ -1968,7 +1969,7 @@ def _header_line(mut sp: _Spool, b: List[UInt8], i: Int) raises -> Int:
         return -1
     if b[cr + 1] != 0x0A:
         raise HTTPException(400, _INVALID)
-    var name = String(StringSlice(unsafe_from_utf8=Span(b)[i:j])).lower()
+    var name = String(StringSpan(unsafe_from_utf8=Span(b)[i:j])).lower()
     sp.head_names.append(name)
     sp.head_values.append(List[UInt8](Span(b)[v:cr]))
     return cr + 2
@@ -2074,7 +2075,7 @@ __async def _read_multipart(req: Request, mut form: _FormData) raises -> Int:
         unsafe_from_address=req._ref.p[].api_uploads
     )
     var limit = manager[].limit
-    var sp = _Spool(StringSlice(unsafe_from_utf8=Span(boundary.value())))
+    var sp = _Spool(StringSpan(unsafe_from_utf8=Span(boundary.value())))
     var total = 0
     var code = 0
     try:
@@ -2125,7 +2126,7 @@ def _constrain[
     """FT's constraints on the V just read from `text` without an error."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        comptime E = V.IteratorType[ImmutAnyOrigin].Element
+        comptime E = V.IteratorType[ImmAnyOrigin].Element
         _constrain[FT, E](text, location, name, errors)
     elif K == K_INT or K == K_FLOAT:
         var loc = _loc(location, name, -1)
@@ -2409,14 +2410,14 @@ def _from_text[
             )
         put(addr, T(v.or_else(0)))
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var slot = unsafe_alloc[E](1)
             _from_text[E](raw, errors, location, name, index, Int(slot))
             put(addr, Optional[E](slot.unsafe_take_pointee()))
             slot.unsafe_free()
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             var slot = unsafe_alloc[E](1)
             _from_text[E](raw, errors, location, name, 0, Int(slot))
@@ -2443,7 +2444,7 @@ def _from_query[
             count += 1
             last = k
     comptime if K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if count == 0:
                 _missing[T](errors, "query", name, addr)
@@ -2461,7 +2462,7 @@ def _from_query[
             slot.unsafe_free()
             put(addr, lst^)
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             if count == 0:
                 put(addr, Optional[E](None))
@@ -2493,7 +2494,7 @@ def _body_bytes[
         _missing[T](errors, "body", "", addr)
         return
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -2523,7 +2524,7 @@ def _prepare_json(req: Request, mut errors: List[String]) -> Bool:
     if len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF:
         b = whole[3:]
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -2604,7 +2605,7 @@ def _from_member[
         zero[T](addr)
         return
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
     except:
         var r = JsonReader("", "body")
         r.fail("Invalid UTF-8")
@@ -2914,14 +2915,14 @@ def _bind_cleanup[T: AnyType](mut value: T, call: CleanupContext, request: Int):
     elif T == Request or T == Response or T == Context or T == CleanupContext:
         pass
     elif reflect[T].base_name() == "List" and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             comptime assert T == List[E], "cleanup container must be List"
             var items = Pointer(to=value).unsafe_bitcast[List[E]]()
             for i in range(len(items[])):
                 _bind_cleanup(items[][i], call, request)
     elif reflect[T].base_name() == "Optional" and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
             comptime assert (
                 T == Optional[E]
@@ -4093,7 +4094,7 @@ def router_pattern(path: StringSpan) -> String:
             while j < len(b) and b[j] != 0x7D:
                 j += 1
             var inner = String(path[byte = i + 1 : j])
-            var colon = inner.find(":")
+            var colon = inner.find(":").or_else(-1)
             if colon >= 0:
                 var conv = inner[byte = colon + 1 :]
                 out += "*" if conv == "path" else ":"
@@ -4227,7 +4228,7 @@ def _file_schema[V: AnyType]() -> String:
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
         return String(
             '{"anyOf":[',
-            _file_schema[V.IteratorType[ImmutAnyOrigin].Element](),
+            _file_schema[V.IteratorType[ImmAnyOrigin].Element](),
             ',{"type":"null"}]}',
         )
     elif K == K_LIST and conforms_to(V, Iterable) and reflect[

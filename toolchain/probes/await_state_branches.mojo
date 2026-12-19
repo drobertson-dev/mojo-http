@@ -71,5 +71,8 @@ def main() raises:
         print("late", selected, "result", late_result, "suspensions", late.suspensions)
         if late_result != (303 if selected else 404) or late.suspensions != (4 if selected else 3):
             failures += 1
+        # The coroutines read the selector through an untracked pointer:
+        # mention it here, or its lifetime ends where the pointer was made.
+        _ = selection
     assert_equal(failures, 0)
     print("PASS four early/late branch paths")

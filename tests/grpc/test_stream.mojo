@@ -78,7 +78,7 @@ __async def post(port: Int, p: Int, n: Int) -> String:
     if not c.ok():
         return "no connection"
     _ = __await c.stream.write_all(p, n)
-    var room = alloc(Layout[UInt8](count=4096))
+    var room = alloc(Layout[UInt8](length=4096))
     var at = Int(room.unsafe_ptr())
     var r = __await c.stream.read_until(at, 4096, now_ns() + 5_000_000_000)
     var line = status_line(at, r.n if r.ok() else 0)
@@ -100,7 +100,7 @@ def test_a_call_whose_messages_are_all_in_gives_way() raises:
     r.post[gather]("/t.T/Gather")
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
     # Messages, the other task's turns, ended, turns by the last message.
-    var cell = alloc(Layout[Int](count=4))
+    var cell = alloc(Layout[Int](length=4))
     for i in range(4):
         cell.unsafe_ptr()[unsafe_offset=i] = 0
     var head = String(

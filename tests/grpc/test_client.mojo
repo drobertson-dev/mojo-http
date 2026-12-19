@@ -508,7 +508,7 @@ def test_a_gzip_message_is_decoded_without_an_encoder() raises:
     # messages decoded (it was one each).
     var g = Gzip()
     var coded = ByteBuf(64)
-    g.compress(Int("hello".unsafe_ptr()), 5, coded)
+    g.compress(Int("hello".ptr()), 5, coded)
     var out = ByteBuf(64)
     var before = deflaters_made()
     assert_true(before >= 1, String("encoders counted: ", before))

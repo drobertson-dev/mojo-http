@@ -37,7 +37,7 @@ struct _Group(Movable):
     def __init__(out self, n: Int, arg: Int):
         self.n = n
         self.arg = arg
-        var a = alloc(Layout[Runtime](count=n))
+        var a = alloc(Layout[Runtime](length=n))
         var p = a.unsafe_ptr()
         var i = 0
         while i < n:
@@ -62,7 +62,7 @@ struct _Group(Movable):
             self.runtime(i).unsafe_deinit_pointee()
             i += 1
         var p = Pointer[Runtime, MutUntrackedOrigin](unsafe_from_address=self.runtimes)
-        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Runtime](count=self.n)))
+        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Runtime](length=self.n)))
         self.runtimes = 0
 
 

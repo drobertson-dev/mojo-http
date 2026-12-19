@@ -39,21 +39,21 @@ struct Tracked(Movable):
 __async def leaf(
     context: TaskContext[Int], counts: CountsPtr, fail: Bool, suspend: Bool
 ) raises -> Tracked:
-    var guard = Tracked(counts, 7)
+    var sentry = Tracked(counts, 7)
     if suspend:
         if not __await context.yield_now():
             raise Error("cancelled raising child")
     if fail:
         raise Error("expected raising child")
-    return Tracked(counts, guard.value + 35)
+    return Tracked(counts, sentry.value + 35)
 
 
 __async def middle(
     context: TaskContext[Int], counts: CountsPtr, fail: Bool, suspend: Bool
 ) raises -> Tracked:
-    var guard = Tracked(counts, 1)
+    var sentry = Tracked(counts, 1)
     var value = __await leaf(context, counts, fail, suspend)
-    value.value += guard.value
+    value.value += sentry.value
     return value^
 
 

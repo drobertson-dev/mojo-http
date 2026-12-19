@@ -137,7 +137,7 @@ struct RecordKeys(Movable):
         if self._key != 0:
             wipe(self._key, _KEY_ROOM)
             var k = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=self._key)
-            dealloc(ThinAllocation(unsafe_owned_ptr=k).unsafe_with_layout(Layout[UInt8](count=_KEY_ROOM)))
+            dealloc(ThinAllocation(unsafe_owned_ptr=k).unsafe_with_layout(Layout[UInt8](length=_KEY_ROOM)))
 
     def active(self) -> Bool:
         """Whether keys are set, so that every record from here on is protected.
@@ -182,7 +182,7 @@ struct RecordKeys(Movable):
     def set(mut self, s: Suite, traffic_secret: Int) -> Bool:
         """Switch to the keys for a traffic secret; the sequence restarts."""
         if self._key == 0:
-            self._key = Int(alloc(Layout[UInt8](count=_KEY_ROOM)).unsafe_leak())
+            self._key = Int(alloc(Layout[UInt8](length=_KEY_ROOM)).unsafe_leak())
         var k = self._key
         var iv = Array[UInt8, IV_LEN](fill=0)
         var ivp = Int(iv.unsafe_ptr())

@@ -19,7 +19,7 @@ def summary(req: Request, res: Response):
             out += String(f.keys[k], "=", f.values[k], ";")
         for k in range(len(f.files)):
             var data = f.files[k].read()
-            out += String(f.file_keys[k], ":", f.files[k].filename, ":", f.files[k].size, ":", StringSlice(unsafe_from_utf8=Span(data)), ";")
+            out += String(f.file_keys[k], ":", f.files[k].filename, ":", f.files[k].size, ":", StringSpan(unsafe_from_utf8=Span(data)), ";")
         var last = f.get("a")
         out += String("|a=", last.value() if last else String("none"), "|", len(f.getlist("a")))
         res.text(out)

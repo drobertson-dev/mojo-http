@@ -340,7 +340,7 @@ struct Executor(Movable):
     def spawn(
         mut self,
         var coro: Coroutine[_, NoOrigins],
-        out handle: JoinHandle[coro.type],
+        out handle: JoinHandle[coro.T],
     ):
         """Schedule a coroutine as a new task on this executor.
 
@@ -350,61 +350,61 @@ struct Executor(Movable):
         """
         var addr = self._alloc_record()
         var r = rec_at(addr)
-        var cell = _result_slot[coro.type](addr)
+        var cell = _result_slot[coro.T](addr)
         r[].cell = cell
-        r[].drop_fn = _drop_cells[coro.type]
+        r[].drop_fn = _drop_cells[coro.T]
         r[].root = adopt(coro^, cell, _on_task_complete, addr)
         self._enqueue_new(addr)
-        handle = JoinHandle[coro.type](addr, r[].gen)
+        handle = JoinHandle[coro.T](addr, r[].gen)
 
     def spawn_raising(
         mut self,
         var coro: RaisingCoroutine[_, NoOrigins],
-        out handle: RaisingJoinHandle[coro.type],
+        out handle: RaisingJoinHandle[coro.T],
     ):
         """Schedule an `__async def ... raises` coroutine as a new task."""
         var addr = self._alloc_record()
         var r = rec_at(addr)
-        var cell = _result_slot[coro.type](addr)
+        var cell = _result_slot[coro.T](addr)
         var err = _alloc_slot[Error]()
         r[].cell = cell
         r[].err_cell = err
         r[].raising = True
-        r[].drop_fn = _drop_cells[coro.type]
+        r[].drop_fn = _drop_cells[coro.T]
         r[].root = adopt_raising(coro^, cell, err, _on_task_complete, addr)
         self._enqueue_new(addr)
-        handle = RaisingJoinHandle[coro.type](addr, r[].gen)
+        handle = RaisingJoinHandle[coro.T](addr, r[].gen)
 
     def _spawn_any(
-        mut self, var coro: Coroutine[...], out handle: JoinHandle[coro.type]
+        mut self, var coro: Coroutine[...], out handle: JoinHandle[coro.T]
     ):
         """`spawn` without the origin check: for `block_on`, which outlives
         the task by construction."""
         var addr = self._alloc_record()
         var r = rec_at(addr)
-        var cell = _result_slot[coro.type](addr)
+        var cell = _result_slot[coro.T](addr)
         r[].cell = cell
-        r[].drop_fn = _drop_cells[coro.type]
+        r[].drop_fn = _drop_cells[coro.T]
         r[].root = adopt(coro^, cell, _on_task_complete, addr)
         self._enqueue_new(addr)
-        handle = JoinHandle[coro.type](addr, r[].gen)
+        handle = JoinHandle[coro.T](addr, r[].gen)
 
     def _spawn_raising_any(
         mut self,
         var coro: RaisingCoroutine[...],
-        out handle: RaisingJoinHandle[coro.type],
+        out handle: RaisingJoinHandle[coro.T],
     ):
         var addr = self._alloc_record()
         var r = rec_at(addr)
-        var cell = _result_slot[coro.type](addr)
+        var cell = _result_slot[coro.T](addr)
         var err = _alloc_slot[Error]()
         r[].cell = cell
         r[].err_cell = err
         r[].raising = True
-        r[].drop_fn = _drop_cells[coro.type]
+        r[].drop_fn = _drop_cells[coro.T]
         r[].root = adopt_raising(coro^, cell, err, _on_task_complete, addr)
         self._enqueue_new(addr)
-        handle = RaisingJoinHandle[coro.type](addr, r[].gen)
+        handle = RaisingJoinHandle[coro.T](addr, r[].gen)
 
     def _enqueue_new(mut self, addr: Int):
         var r = rec_at(addr)
@@ -564,7 +564,7 @@ struct Executor(Movable):
         unfinished here ignored it, and its frame is freed without running
         the destructors of its live locals (they are leaked)."""
         # A post that claimed one of our notices may still be waking it.
-        while self.remote_users.load[ordering=Ordering.ACQUIRE]() != 0:
+        while self.remote_users.load[ordering=Ordering.acquire]() != 0:
             _ = external_call["sched_yield", c_int]()
         for addr in self._records:
             var r = rec_at(addr)
@@ -635,12 +635,12 @@ def run_executor(ex: ExecPtr) -> Bool:
 
     var woken = List[WaitToken](capacity=64)
     while ex[].live > 0:
-        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
+        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.acquire]() != 0:
             ex[].stop_handled = True
             ex[].cancel_all()
-        if ex[].remote_count.load[ordering=Ordering.ACQUIRE]() != 0:
+        if ex[].remote_count.load[ordering=Ordering.acquire]() != 0:
             _take_remote(ex)
-        var drains = ex[].drain_flag.load[ordering=Ordering.ACQUIRE]()
+        var drains = ex[].drain_flag.load[ordering=Ordering.acquire]()
         if drains != ex[].drain_seen:
             ex[].drain_seen = drains
             for tok in ex[].drain_waiters:
@@ -784,12 +784,12 @@ def drive_executor(ex: ExecPtr) -> Int:
         ex[].io.main_wait = False  # the host waits on the poller's fd
     while ex[].live > 0 and turns < 64:
         turns += 1
-        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.ACQUIRE]() != 0:
+        if not ex[].stop_handled and ex[].stop_flag.load[ordering=Ordering.acquire]() != 0:
             ex[].stop_handled = True
             ex[].cancel_all()
-        if ex[].remote_count.load[ordering=Ordering.ACQUIRE]() != 0:
+        if ex[].remote_count.load[ordering=Ordering.acquire]() != 0:
             _take_remote(ex)
-        var drains = ex[].drain_flag.load[ordering=Ordering.ACQUIRE]()
+        var drains = ex[].drain_flag.load[ordering=Ordering.acquire]()
         if drains != ex[].drain_seen:
             ex[].drain_seen = drains
             for tok in ex[].drain_waiters:
@@ -1009,7 +1009,7 @@ def request_stop(ex: ExecPtr):
     sets an atomic flag and interrupts the executor's poll. Tasks observe the
     cancellation at their next wait (ERR_CANCELLED / Status.CANCELLED) and must
     return; a task that ignores it keeps the executor running."""
-    _ = ex[].stop_flag.fetch_add[ordering=Ordering.RELEASE](1)
+    _ = ex[].stop_flag.fetch_add[ordering=Ordering.release](1)
     ex[].io.poller.wake()
 
 
@@ -1017,13 +1017,13 @@ def request_stop(ex: ExecPtr):
 def _lock(mut a: Atomic[Int]):
     while True:
         var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
 
 
 @always_inline
 def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.RELEASE](0)
+    a.store[ordering=Ordering.release](0)
 
 
 def remote_wake(ex: ExecPtr, token: WaitToken):
@@ -1033,8 +1033,8 @@ def remote_wake(ex: ExecPtr, token: WaitToken):
     is interrupted only when its inbox goes from empty to non-empty."""
     _lock(ex[].remote_lock)
     ex[].remote.append(token)
-    var before = ex[].remote_count.load[ordering=Ordering.RELAXED]()
-    ex[].remote_count.store[ordering=Ordering.RELEASE](before + 1)
+    var before = ex[].remote_count.load[ordering=Ordering.relaxed]()
+    ex[].remote_count.store[ordering=Ordering.release](before + 1)
     _unlock(ex[].remote_lock)
     if before == 0:
         ex[].io.poller.wake()
@@ -1046,7 +1046,7 @@ def _take_remote(ex: ExecPtr):
     var taken = List[WaitToken]()
     _lock(ex[].remote_lock)
     swap(taken, ex[].remote)
-    ex[].remote_count.store[ordering=Ordering.RELAXED](0)
+    ex[].remote_count.store[ordering=Ordering.relaxed](0)
     _unlock(ex[].remote_lock)
     for tok in taken:
         _ = ex[].wake(tok, WAKE_NOTIFY)
@@ -1058,7 +1058,7 @@ def request_drain(ex: ExecPtr):
     call wakes the tasks waiting in `drain_waiters` again. Safe from any
     thread while the executor's memory is alive; `request_stop` still
     cancels everything."""
-    _ = ex[].drain_flag.fetch_add[ordering=Ordering.RELEASE](1)
+    _ = ex[].drain_flag.fetch_add[ordering=Ordering.release](1)
     ex[].io.poller.wake()
 
 
@@ -1412,14 +1412,14 @@ struct Runtime(Movable):
     def spawn(
         mut self,
         var coro: Coroutine[_, NoOrigins],
-        out handle: JoinHandle[coro.type],
+        out handle: JoinHandle[coro.T],
     ):
         handle = self.executor()[].spawn(coro^)
 
     def spawn_raising(
         mut self,
         var coro: RaisingCoroutine[_, NoOrigins],
-        out handle: RaisingJoinHandle[coro.type],
+        out handle: RaisingJoinHandle[coro.T],
     ):
         handle = self.executor()[].spawn_raising(coro^)
 
@@ -1429,7 +1429,7 @@ struct Runtime(Movable):
 
     def block_on(
         mut self, var coro: Coroutine[...]
-    ) -> coro.type where conforms_to(coro.type, Movable):
+    ) -> coro.T where conforms_to(coro.T, Movable):
         """Spawn `coro`, run every task to completion, return its result.
         Aborts if the executor stalls before `coro` finishes."""
         var h = self.executor()[]._spawn_any(coro^)
@@ -1440,7 +1440,7 @@ struct Runtime(Movable):
 
     def block_on_raising(
         mut self, var coro: RaisingCoroutine[...]
-    ) raises -> coro.type where conforms_to(coro.type, Movable):
+    ) raises -> coro.T where conforms_to(coro.T, Movable):
         """Like `block_on` for `__async def ... raises`; re-raises its error."""
         var h = self.executor()[]._spawn_raising_any(coro^)
         _ = run_executor(self.executor())
@@ -1468,7 +1468,7 @@ def _stalled_abort(ex: ExecPtr):
 
 
 def spawn(
-    var coro: Coroutine[_, NoOrigins], out handle: JoinHandle[coro.type]
+    var coro: Coroutine[_, NoOrigins], out handle: JoinHandle[coro.T]
 ):
     """Spawn onto the executor running on this thread.
 
@@ -1480,6 +1480,6 @@ def spawn(
 
 def spawn_raising(
     var coro: RaisingCoroutine[_, NoOrigins],
-    out handle: RaisingJoinHandle[coro.type],
+    out handle: RaisingJoinHandle[coro.T],
 ):
     handle = current_executor()[].spawn_raising(coro^)

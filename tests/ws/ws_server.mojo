@@ -35,7 +35,7 @@ __async def echo(req: Request, res: Response) -> Int:
 def first_protocol(req: Request) -> String:
     """The first subprotocol the client offered."""
     var offered = String(req.header("sec-websocket-protocol"))
-    var comma = offered.find(",")
+    var comma = offered.find(",").or_else(-1)
     return String(offered[byte=:comma]) if comma >= 0 else offered
 
 
@@ -74,7 +74,7 @@ comptime OVERSIZED = 64 * 1024 + 1
 def oversized() -> Int:
     """A zeroed buffer one byte over the test server's limit (kept for the
     process's life)."""
-    var m = alloc(Layout[UInt8](count=OVERSIZED))
+    var m = alloc(Layout[UInt8](length=OVERSIZED))
     for i in range(OVERSIZED):
         m.unsafe_ptr()[unsafe_offset=i] = 0
     return Int(m^.unsafe_leak())

@@ -66,13 +66,13 @@ def answers(plain: List[UInt8], filled: Int) -> Int:
         var rest = String(text[byte=at:])
         if not rest.startswith("HTTP/1.1 200 OK\r\n"):
             return -1 if rest.byte_length() >= 17 else count
-        var end = rest.find("\r\n\r\n")
+        var end = rest.find("\r\n\r\n").or_else(-1)
         if end < 0:
             return count
-        var mark = rest.find("Content-Length: ")
+        var mark = rest.find("Content-Length: ").or_else(-1)
         if mark < 0 or mark > end:
             return -1
-        var digits = String(rest[byte=mark + 16 : rest.find("\r\n", mark)])
+        var digits = String(rest[byte=mark + 16 : rest.find("\r\n", mark).or_else(-1)])
         var n = 0
         try:
             n = Int(digits)

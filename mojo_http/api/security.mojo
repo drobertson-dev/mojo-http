@@ -424,7 +424,7 @@ def _authorization(req: Request) -> String:
 def _scheme_param(value: String) -> Tuple[String, String]:
     """FastAPI's `get_authorization_scheme_param`: what precedes the first
     space, and the rest with Python's white space stripped."""
-    var sp = value.find(" ")
+    var sp = value.find(" ").or_else(-1)
     if sp < 0:
         return (value.copy(), String())
     return (String(value[byte=:sp]), _py_strip(value[byte = sp + 1 :]))

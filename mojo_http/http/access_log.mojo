@@ -118,5 +118,6 @@ def _ms(ns: Int) -> String:
     var us = ns // 1000
     var frac = String(us % 1000)
     while frac.byte_length() < 3:
-        frac = "0" + frac
+        var padded = "0" + frac
+        frac = padded^
     return String(us // 1000, ".", frac)

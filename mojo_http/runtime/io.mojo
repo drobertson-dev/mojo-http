@@ -372,7 +372,7 @@ comptime _SWAP_MIN = 8192
 keep the copy, which is cheap (pipelined, h2c's baseline and WebSocket echo
 measured the same either way); large ones skip it, which is what costs there
 (json-h2c's batches, about 100 KB: +6 to 13%)."""
-comptime _NO_LINGER = Int.MAX
+comptime _NO_LINGER = Int.max
 """`linger_next` with none due."""
 comptime _LINGER_NS = 10_000_000_000
 """How long a closed source's sends may go on before they're cancelled."""

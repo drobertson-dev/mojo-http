@@ -1068,9 +1068,9 @@ def _parse_range(spec: StringSpan, size: Int, mut start: Int, mut end: Int) -> I
     if not s.startswith("bytes="):
         return 0
     var r = String(s[byte=6:])
-    if r.find(",") >= 0:
+    if "," in r:
         return 0
-    var dash = r.find("-")
+    var dash = r.find("-").or_else(-1)
     if dash < 0:
         return 0
     var a = String(String(r[byte=:dash]).strip())

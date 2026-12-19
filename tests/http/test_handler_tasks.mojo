@@ -81,15 +81,15 @@ __async def exchange(port: Int, p: Int, n: Int) -> String:
 def bodies(resp: String) -> List[Int]:
     """Each response's body, as a number (they are short and unchunked)."""
     var out = List[Int]()
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     while at >= 0:
-        var end = resp.find("HTTP/1.1", at)
+        var end = resp.find("HTTP/1.1", at).or_else(-1)
         var body = resp[byte = at + 4 : end if end >= 0 else resp.byte_length()]
         try:
             out.append(Int(String(body)))
         except:
             out.append(-1)
-        at = resp.find("\r\n\r\n", end) if end >= 0 else -1
+        at = resp.find("\r\n\r\n", end).or_else(-1) if end >= 0 else -1
     return out^
 
 

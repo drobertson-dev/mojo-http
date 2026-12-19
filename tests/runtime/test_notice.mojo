@@ -18,7 +18,7 @@ from mojo_http.runtime.notice import Notice, post_notice, post_notice_here, rear
 
 def _notices(n: Int) -> Int:
     """`n` fresh notices, contiguous; their address (kept for the test)."""
-    var m = alloc(Layout[Notice](count=n))
+    var m = alloc(Layout[Notice](length=n))
     for i in range(n):
         m.unsafe_ptr().unsafe_offset(i).unsafe_write(Notice())
     return Int(m^.unsafe_leak())

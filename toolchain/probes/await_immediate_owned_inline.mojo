@@ -24,7 +24,7 @@ struct Observation(Movable):
         self.returned = 0
         self.made = 0
         self.dropped = 0
-        self.stack_min = UInt.MAX
+        self.stack_min = UInt.max
         self.stack_max = 0
 
 comptime ObsPtr = Pointer[Observation, MutUntrackedOrigin]

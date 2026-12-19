@@ -76,7 +76,7 @@ async def consume_all(s: Slot, v: Slot, log: ListPtr) -> Int:
 
 
 def main():
-    var cells = alloc(Layout[Int](count=2))
+    var cells = alloc(Layout[Int](length=2))
     var s = cells.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
     var v = Slot(unsafe_from_address=Int(s) + 8)
     s[] = 0

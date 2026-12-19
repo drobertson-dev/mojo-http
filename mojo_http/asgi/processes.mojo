@@ -61,7 +61,7 @@ def child_ready() raises:
 
 
 def _cstr(s: StringSpan) -> Int:
-    var m = alloc(Layout[UInt8](count=s.byte_length() + 1))
+    var m = alloc(Layout[UInt8](length=s.byte_length() + 1))
     var p = m.unsafe_ptr()
     for i in range(s.byte_length()):
         p[unsafe_offset=i] = s.as_bytes()[i]
@@ -104,7 +104,7 @@ def supervise(n: Int) raises:
     var exe = _self_exe()
     var path = _cstr(exe)
     var args = argv()
-    var vec = alloc(Layout[Int](count=len(args) + 1))
+    var vec = alloc(Layout[Int](length=len(args) + 1))
     for i in range(len(args)):
         vec.unsafe_ptr()[unsafe_offset=i] = _cstr(args[i])
     vec.unsafe_ptr()[unsafe_offset=len(args)] = 0
@@ -179,7 +179,7 @@ def supervise(n: Int) raises:
                 _ = external_call["kill", c_int](c_int(pid), c_int(SIGTERM))
             stopping = True
     var t = Pointer[_Ticker, MutUntrackedOrigin](unsafe_from_address=tick_addr)
-    t[].stop.store[ordering=Ordering.RELEASE](1)
+    t[].stop.store[ordering=Ordering.release](1)
     ticker.join()
     _ = old^
     if exited >= 0:
@@ -236,7 +236,7 @@ struct _Ticker(Movable):
 def _tick(arg: Int):
     """The ticker thread: wake the supervisor's thread every 100 ms."""
     var t = Pointer[_Ticker, MutUntrackedOrigin](unsafe_from_address=arg)
-    while t[].stop.load[ordering=Ordering.ACQUIRE]() == 0:
+    while t[].stop.load[ordering=Ordering.acquire]() == 0:
         _ = external_call["usleep", c_int](UInt32(100_000))
         _ = external_call["pthread_kill", c_int](t[].main, _SIGUSR2)
 

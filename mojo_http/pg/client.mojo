@@ -319,7 +319,7 @@ def sqlstate[T: Movable & Deinitable](outcome: TaskOutcome[T]) -> String:
     for i in range(5):
         if not ((b[i] >= 0x30 and b[i] <= 0x39) or (b[i] >= 0x41 and b[i] <= 0x5A)):
             return String()
-    return String(StringSlice(unsafe_from_utf8=b[0:5]))
+    return String(StringSpan(unsafe_from_utf8=b[0:5]))
 
 
 # --------------------------------------------------------------- configuration
@@ -426,29 +426,29 @@ struct PgConfig(Copyable, Movable):
             raise Error("postgres URL: expected postgres:// or postgresql://")
         var end = text.byte_length()
         var query = String()
-        var q = text.find("?", start)
+        var q = text.find("?", start).or_else(-1)
         if q >= 0:
             query = String(text[byte = q + 1 :])
             end = q
         var rest = String(text[byte=start:end])
-        var slash = rest.find("/")
+        var slash = rest.find("/").or_else(-1)
         var authority = rest.copy()
         if slash >= 0:
             c.database = _unescape(rest[byte = slash + 1 :])
             authority = String(rest[byte=:slash])
-        var at = authority.rfind("@")
+        var at = authority.rfind("@").or_else(-1)
         var hostport = authority.copy()
         if at >= 0:
             var userinfo = String(authority[byte=:at])
             hostport = String(authority[byte = at + 1 :])
-            var colon = userinfo.find(":")
+            var colon = userinfo.find(":").or_else(-1)
             if colon >= 0:
                 c.user = _unescape(userinfo[byte=:colon])
                 c.password = _unescape(userinfo[byte = colon + 1 :])
             else:
                 c.user = _unescape(userinfo)
         if hostport.startswith("["):
-            var close = hostport.find("]")
+            var close = hostport.find("]").or_else(-1)
             if close < 0:
                 raise Error("postgres URL: an unclosed [ in the host")
             c.host = String(hostport[byte=1:close])
@@ -458,7 +458,7 @@ struct PgConfig(Copyable, Movable):
             elif after.byte_length() > 0:
                 raise Error("postgres URL: junk after the host")
         else:
-            var colon = hostport.rfind(":")
+            var colon = hostport.rfind(":").or_else(-1)
             if colon >= 0:
                 c.host = String(hostport[byte=:colon])
                 c.port = Int(hostport[byte = colon + 1 :])
@@ -472,7 +472,7 @@ struct PgConfig(Copyable, Movable):
             raise Error("postgres URL: the port is out of range")
         if query.byte_length() > 0:
             for part in query.split("&"):
-                var eq = part.find("=")
+                var eq = part.find("=").or_else(-1)
                 if eq < 0:
                     continue
                 var key = String(part[byte=:eq])
@@ -543,12 +543,12 @@ comptime _GONE = 1
 
 
 def _hold(shared: Int):
-    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+    _ = _SharedPtr(unsafe_from_address=shared)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def _release_shared(shared: Int):
     var s = _SharedPtr(unsafe_from_address=shared)
-    if s[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if s[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         _ = external_call["pthread_key_delete", c_int](s[].key)
         s.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=s).unsafe_with_layout(Layout[_Shared].single()))

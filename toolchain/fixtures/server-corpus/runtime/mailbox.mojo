@@ -60,7 +60,7 @@ struct _MailboxState:
         if capacity < 1 or capacity > ((1 << 63) - 1) // 32:
             raise Error("mailbox capacity is outside allocation bounds")
         self.mutex = Mutex()
-        self.messages = alloc(Layout[Message](count=capacity)).into_thin()
+        self.messages = alloc(Layout[Message](length=capacity)).into_thin()
         self.capacity = capacity
         self.head = 0
         self.count = 0
@@ -76,7 +76,7 @@ struct _MailboxState:
         # resources represented by integers: their message protocol owns that.
         dealloc(
             self.messages
-            ^.unsafe_with_layout(Layout[Message](count=self.capacity))
+            ^.unsafe_with_layout(Layout[Message](length=self.capacity))
         )
 
 

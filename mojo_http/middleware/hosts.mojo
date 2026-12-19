@@ -39,7 +39,7 @@ struct TrustedHost(Copyable, Middleware):
         if self._any:
             return True
         var field = req.host()
-        var colon = field.find(":")
+        var colon = field.find(":").or_else(-1)
         var host = String(field[byte=0:colon]) if colon >= 0 else String(field)
         var www = False
         for pattern in self._hosts:

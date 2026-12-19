@@ -60,7 +60,7 @@ def fetch(path: StringSpan) -> String:
     if sys_connect_unix(fd, addr, n) != 0:
         _ = sys_close(fd)
         return "CONNECT-FAILED"
-    _ = sys_send(fd, Int(REQ.unsafe_ptr()), REQ.byte_length())
+    _ = sys_send(fd, Int(REQ.ptr()), REQ.byte_length())
     var out = List[UInt8]()
     var buf = List[UInt8](length=4096, fill=0)
     while True:
@@ -74,7 +74,7 @@ def fetch(path: StringSpan) -> String:
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 
@@ -159,7 +159,7 @@ struct _Race(Movable):
 def _racer(arg: Int):
     var r = Pointer[_Race, MutUntrackedOrigin](unsafe_from_address=arg)
     var me = r[].ready.fetch_add(1)
-    while r[].go.load[ordering=Ordering.ACQUIRE]() == 0:
+    while r[].go.load[ordering=Ordering.acquire]() == 0:
         pass
     try:
         r[].fds[me] = Int(bind_unix(PATH, 16))
@@ -191,7 +191,7 @@ def race_round() -> Int:
         threads.append(spawn_thread(_racer, Int(p)))
     while p[].ready.load() < RACERS:
         pass
-    p[].go.store[ordering=Ordering.RELEASE](1)
+    p[].go.store[ordering=Ordering.release](1)
     for t in threads:
         t.join()
     var won = p[].won.load()

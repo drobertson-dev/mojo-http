@@ -80,12 +80,12 @@ def drive(var coro: Coroutine[Int, ...], s: Slot) -> Int:
     coro._set_result_slot(Pointer(to=result))
     coro._set_noop_callback()
     _coro_resume_fn(coro._handle)
-    var guard = 0
-    while s[] != 0 and guard < 100:
+    var turns = 0
+    while s[] != 0 and turns < 100:
         var h = s[]
         s[] = 0
         _coro_resume_fn(_handle(h))
-        guard += 1
+        turns += 1
     coro^._unsafe_force_deinit()
     return result
 

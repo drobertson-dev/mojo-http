@@ -110,7 +110,7 @@ def test_a_value_sent_plain_reads_back_the_same() raises:
     field(coded, t, "date", date)
     var plain = ByteBuf(64)
     qpack_begin(plain)
-    qpack_field(plain, t, Int("date".unsafe_ptr()), 4, Int(date.unsafe_ptr()), date.byte_length(), plain=True)
+    qpack_field(plain, t, Int("date".ptr()), 4, Int(date.unsafe_ptr()), date.byte_length(), plain=True)
     assert_equal(decoded(t, as_list(coded)), "date: Tue, 08 Dec 2026 21:30:00 GMT\n")
     assert_equal(decoded(t, as_list(plain)), "date: Tue, 08 Dec 2026 21:30:00 GMT\n")
     assert_equal(coded.readable() - prefix, 2 + 22)
@@ -125,7 +125,7 @@ def test_a_value_sent_plain_reads_back_the_same() raises:
     field(same, t, "content-length", "7")
     var also = ByteBuf(64)
     qpack_begin(also)
-    qpack_field(also, t, Int("content-length".unsafe_ptr()), 14, Int("7".unsafe_ptr()), 1, plain=True)
+    qpack_field(also, t, Int("content-length".ptr()), 14, Int("7".ptr()), 1, plain=True)
     assert_equal(text(same, 0, same.readable()), text(also, 0, also.readable()))
 
 

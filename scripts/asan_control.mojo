@@ -12,7 +12,7 @@ def read_at(p: Int, i: Int) -> Int:
 
 
 def main():
-    var a = alloc(Layout[UInt8](count=16))
+    var a = alloc(Layout[UInt8](length=16))
     var n = 15 + len(argv())  # 16 at runtime: one past the end
     print(read_at(Int(a.unsafe_ptr()), n))
     dealloc(a^)

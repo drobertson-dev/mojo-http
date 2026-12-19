@@ -30,7 +30,7 @@ def temporary(directory: StringSpan, mut path: String) -> Int:
     var fd = Int(external_call["mkstemp", c_int](bytes.unsafe_ptr()))
     if fd < 0:
         return -errno()
-    path = String(StringSlice(unsafe_from_utf8=Span(bytes)[: len(bytes) - 1]))
+    path = String(StringSpan(unsafe_from_utf8=Span(bytes)[: len(bytes) - 1]))
     _ = bytes^
     var error = set_cloexec(fd)
     if error:

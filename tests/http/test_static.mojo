@@ -242,10 +242,10 @@ struct Resp(Copyable, Movable):
 
     def field(self, name: StringSpan) -> String:
         var key = String("\r\n", name, ": ")
-        var i = self.head.find(key)
+        var i = self.head.find(key).or_else(-1)
         if i < 0:
             return "MISSING"
-        var j = self.head.find("\r\n", i + 2)
+        var j = self.head.find("\r\n", i + 2).or_else(-1)
         return String(self.head[byte = i + key.byte_length() : j])
 
 
@@ -293,7 +293,7 @@ def files_and_fields(cache_bytes: Int, cache_file_max: Int) raises:
     assert_equal(a.field("Cache-Control"), "max-age=60")
     assert_equal(a.field("Accept-Ranges"), "bytes")
     assert_true(a.field("ETag").startswith('W/"') and a.field("Last-Modified").endswith(" GMT"), a.head)
-    assert_true(a.head.find("Transfer-Encoding") == -1, a.head)
+    assert_true("Transfer-Encoding" not in a.head, a.head)
     assert_equal(home.text(), "<h1>home</h1>")
     assert_equal(home.field("Content-Type"), "text/html; charset=utf-8")
     assert_equal(css.field("Content-Type"), "text/css; charset=utf-8")
@@ -1103,7 +1103,7 @@ def test_keepalive_across_files() raises:
     _ = server.join()
     teardown()
     var all = r.head + "\r\n" + r.text()
-    assert_true(all.find("hello, file") != -1 and all.endswith("body{}"), all)
+    assert_true("hello, file" in all and all.endswith("body{}"), all)
 
 
 def main() raises:

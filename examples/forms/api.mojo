@@ -742,7 +742,7 @@ def tallied(at: Int, n: Int, res: Response):
     if n == 0:
         res.header("Content-Type", "application/json")
         res.text(String('{"bytes":', p[], ',"checksum":', p[1], "}"))
-    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Int](count=2)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[Int](length=2)))
 
 
 async def attach(req: Request, res: Response) -> Int:

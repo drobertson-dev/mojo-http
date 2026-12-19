@@ -191,14 +191,14 @@ comptime _IdentityPtr = Pointer[_Identity, MutUntrackedOrigin]
 
 def _identity_retain(addr: Int):
     if addr != 0:
-        _ = _IdentityPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _IdentityPtr(unsafe_from_address=addr)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
 
 def _identity_release(addr: Int):
     if addr == 0:
         return
     var p = _IdentityPtr(unsafe_from_address=addr)
-    if p[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if p[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Identity].single()))
 

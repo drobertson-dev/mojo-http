@@ -189,10 +189,10 @@ struct Poller(PollerBackend):
             raise Error(String("epoll eventfd registration: errno ", error))
         self.descriptor = descriptor
         self._wake = wake
-        self._raw = alloc(Layout[EPollEvent](count=capacity)).into_thin()
+        self._raw = alloc(Layout[EPollEvent](length=capacity)).into_thin()
         # A kernel event can report both directions. Never truncate the second
         # direction, especially with edge-triggered persistent registrations.
-        self._events = alloc(Layout[KEvent](count=2 * capacity)).into_thin()
+        self._events = alloc(Layout[KEvent](length=2 * capacity)).into_thin()
         self._capacity = capacity
         self._count = 0
         self._entries = Dict[Int, _Entry]()
@@ -204,11 +204,11 @@ struct Poller(PollerBackend):
         _ = close(self._wake)
         dealloc(
             self._raw
-            ^.unsafe_with_layout(Layout[EPollEvent](count=self._capacity))
+            ^.unsafe_with_layout(Layout[EPollEvent](length=self._capacity))
         )
         dealloc(
             self._events
-            ^.unsafe_with_layout(Layout[KEvent](count=2 * self._capacity))
+            ^.unsafe_with_layout(Layout[KEvent](length=2 * self._capacity))
         )
 
     def _cookie(mut self) -> UInt64:

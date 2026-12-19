@@ -14,7 +14,7 @@ from std.sys import CompilationTarget
 from platform.socket import EBUSY, EINVAL
 from platform.events import TimeSpec
 
-comptime VoidPtr = OptionalPointer[NoneType, MutUntrackedOrigin]
+comptime VoidPtr = Optional[Pointer[NoneType, MutUntrackedOrigin]]
 comptime ThreadEntry = def(VoidPtr) thin abi("C") -> VoidPtr
 
 

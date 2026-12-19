@@ -28,22 +28,22 @@ def read_value(value: Tracked) -> Int:
 
 @no_inline
 async def child(state: StatePtr, created: IntPtr, dropped: IntPtr) -> Tracked:
-    var guard = Tracked(created, dropped, 7)
+    var sentry = Tracked(created, dropped, 7)
     if not await Checkpoint(state):
         return Tracked(created, dropped, -10)
     if not await Checkpoint(state):
         return Tracked(created, dropped, -20)
-    return Tracked(created, dropped, read_value(guard))
+    return Tracked(created, dropped, read_value(sentry))
 
 @no_inline
 async def root(state: StatePtr, created: IntPtr, dropped: IntPtr) -> Int:
-    var guard = Tracked(created, dropped, 100)
+    var sentry = Tracked(created, dropped, 100)
     var result = await child(state, created, dropped)
     if read_value(result) < 0:
         return read_value(result)
     if not await Checkpoint(state):
-        return read_value(result) + read_value(guard) - 1000
-    return read_value(result) + read_value(guard)
+        return read_value(result) + read_value(sentry) - 1000
+    return read_value(result) + read_value(sentry)
 
 def main() raises:
     var failures = 0

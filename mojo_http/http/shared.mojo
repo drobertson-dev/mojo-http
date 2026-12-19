@@ -20,7 +20,7 @@ def _word(addr: Int) -> Pointer[Int, MutUntrackedOrigin]:
 def shared_new(n: Int) -> Int:
     """A block of `n` bytes (not yet written), with one reference: the
     caller's."""
-    var b = Int(alloc(Layout[UInt8](count=_HEADER + n)).unsafe_leak())
+    var b = Int(alloc(Layout[UInt8](length=_HEADER + n)).unsafe_leak())
     _word(b)[] = 1
     _word(b + 8)[] = n
     return b
@@ -55,4 +55,4 @@ def shared_release(b: Int):
     if refs == 0:
         var n = _word(b + 8)[]
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=b)
-        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](count=_HEADER + n)))
+        dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](length=_HEADER + n)))

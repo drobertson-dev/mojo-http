@@ -141,7 +141,7 @@ def constraint_keys[FT: Checked, V: AnyType]() -> String:
     varies between parameters and form bodies, which means nothing)."""
     comptime K = kind[V]()
     comptime if K == K_OPTIONAL and conforms_to(V, Iterable):
-        return constraint_keys[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+        return constraint_keys[FT, V.IteratorType[ImmAnyOrigin].Element]()
     var out = String()
     comptime if K == K_STRING:
         comptime if FT.shortest >= 0:
@@ -181,7 +181,7 @@ def default_json[FT: Checked, V: AnyType]() -> String:
         # A model field's default is JSON already, but a String's.
         return String(FT.fallback)
     elif K == K_OPTIONAL and conforms_to(V, Iterable):
-        return default_json[FT, V.IteratorType[ImmutAnyOrigin].Element]()
+        return default_json[FT, V.IteratorType[ImmAnyOrigin].Element]()
     elif K == K_STRING or K == K_CHOICE or K == K_DATE or K == K_DATETIME or K == K_UUID or K == K_TIME or K == K_TIMEDELTA:
         return quote(FT.fallback)
     elif K == K_INT or K == K_INT_CHOICE:
@@ -259,10 +259,10 @@ def schema[T: AnyType](mut s: Schemas) -> String:
     elif K == K_NONE:
         return '{"type":"null"}'
     elif K == K_LIST and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         return String('{"items":', schema[E](s), ',"type":"array"}')
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
-        comptime E = T.IteratorType[ImmutAnyOrigin].Element
+        comptime E = T.IteratorType[ImmAnyOrigin].Element
         return String('{"anyOf":[', schema[E](s), ',{"type":"null"}]}')
     elif K == K_CHOICE and conforms_to(T, Choice):
         var values = String()

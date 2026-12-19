@@ -98,7 +98,7 @@ def raw(port: Int, path: StringSpan, host: StringSpan, extra: StringSpan = "") -
     _ = rt.block_on(exchange(port, Int(text.unsafe_ptr()), text.byte_length(), Int(Pointer(to=got))))
     _ = rt^
     _ = text^
-    return String(StringSlice(unsafe_from_utf8=Span(got)))
+    return String(StringSpan(unsafe_from_utf8=Span(got)))
 
 
 def status_of(response: String) -> Int:
@@ -110,16 +110,16 @@ def status_of(response: String) -> Int:
 
 def field_of(response: String, name: StringSpan) -> String:
     """The value of the first field `name` (as written, in lower case)."""
-    var head = String(response[byte = 0 : max(response.find("\r\n\r\n"), 0)])
+    var head = String(response[byte = 0 : max(response.find("\r\n\r\n").or_else(-1), 0)])
     for line in head.split("\r\n"):
-        var colon = line.find(":")
+        var colon = line.find(":").or_else(-1)
         if colon > 0 and String(line[byte=0:colon]).lower() == name:
             return String(String(line[byte = colon + 1 :]).strip())
     return String()
 
 
 def body_of(response: String) -> String:
-    var at = response.find("\r\n\r\n")
+    var at = response.find("\r\n\r\n").or_else(-1)
     return String(response[byte = at + 4 :]) if at >= 0 else String()
 
 

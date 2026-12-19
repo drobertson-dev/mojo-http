@@ -305,8 +305,8 @@ def on_a_new_connection(port: Int, mut body: String) -> Int:
     _ = rt.block_on(exchange(port, Int(text.unsafe_ptr()), text.byte_length(), Int(Pointer(to=got))))
     _ = rt^
     _ = text^
-    var response = String(StringSlice(unsafe_from_utf8=Span(got)))
-    var at = response.find("\r\n\r\n")
+    var response = String(StringSpan(unsafe_from_utf8=Span(got)))
+    var at = response.find("\r\n\r\n").or_else(-1)
     body = String(response[byte = at + 4 :]) if at >= 0 else String()
     try:
         return Int(String(response[byte=9:12]))
@@ -344,7 +344,7 @@ def test_a_period_too_long_for_the_clock_still_limits() raises:
     # One request in a period written as long as a number goes: one request.
     # (In nanoseconds the period used to wrap round to less than nothing, which
     # made it a nanosecond: no limit at all.)
-    for seconds in [Int.MAX, Int.MAX // 1_000_000_000 + 1]:
+    for seconds in [Int.max, Int.max // 1_000_000_000 + 1]:
         var app = WithMiddleware(routes())
         app.add(RateLimit(1, per_seconds=seconds))
         var client = TestClient(app^)

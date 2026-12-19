@@ -18,7 +18,7 @@ def hex(data: List[UInt8]) -> String:
     for b in data:
         out.append(digits[Int(b >> 4)])
         out.append(digits[Int(b & 15)])
-    return String(StringSlice(unsafe_from_utf8=Span(out)))
+    return String(StringSpan(unsafe_from_utf8=Span(out)))
 
 
 def repeated(byte: UInt8, n: Int) -> List[UInt8]:
@@ -70,7 +70,7 @@ def test_base64url() raises:
     for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"]:
         var back = List[UInt8]()
         assert_true(base64url_decode(base64url(text.as_bytes()).as_bytes(), back))
-        assert_equal(String(StringSlice(unsafe_from_utf8=Span(back))), text)
+        assert_equal(String(StringSpan(unsafe_from_utf8=Span(back))), text)
     var kept: List[UInt8] = [1, 2]
     assert_false(base64url_decode("Zm9v=".as_bytes(), kept))
     assert_false(base64url_decode("Zm9vY".as_bytes(), kept))
@@ -144,7 +144,7 @@ def next_letter(text: String) -> String:
     the lowest bit only)."""
     var letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
     var last = String(text[byte = text.byte_length() - 1 :])
-    var at = letters.find(last)
+    var at = letters.find(last).or_else(-1)
     return String(letters[byte = at + 1 : at + 2])
 
 
@@ -270,7 +270,7 @@ def test_its_attributes() raises:
     var cookie = client.get("/write?k=a&v=b").header("set-cookie")
     assert_true(cookie.startswith("sid=v1."), cookie)
     assert_true(cookie.endswith("; Path=/app; HttpOnly; SameSite=strict; Secure; Domain=example.com"), cookie)
-    assert_true(cookie.find("Max-Age") < 0, cookie)
+    assert_true("Max-Age" not in cookie, cookie)
 
 
 def test_without_the_middleware() raises:
@@ -288,7 +288,7 @@ def test_many_requests_many_sessions() raises:
 def test_a_session_good_for_longer_than_the_clock_counts_is_kept() raises:
     # (When it was written and how long it is good for used to be added, and a
     # sum past the largest number was a time long ago: no session.)
-    var client = app(max_age=Int.MAX)
+    var client = app(max_age=Int.max)
     _ = client.get("/write?k=user&v=ada")
     assert_equal(client.get("/read").text(), "user=ada\n")
 

@@ -210,10 +210,10 @@ struct Resp(Copyable, Movable):
 
     def field(self, name: StringSpan) -> String:
         var key = String("\r\n", name, ": ")
-        var i = self.head.find(key)
+        var i = self.head.find(key).or_else(-1)
         if i < 0:
             return "MISSING"
-        var j = self.head.find("\r\n", i + 2)
+        var j = self.head.find("\r\n", i + 2).or_else(-1)
         return String(self.head[byte = i + key.byte_length() : j])
 
 

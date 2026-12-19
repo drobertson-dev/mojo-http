@@ -352,7 +352,7 @@ def test_echo_and_close() raises:
     server.stop()
     _ = server.join()
     assert_true(r[0].startswith("HTTP/1.1 101 Switching Protocols\r\n"), r[0])
-    assert_true(r[0].find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != -1, r[0])
+    assert_true("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" in r[0], r[0])
     var want = bytes_of([0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x88, 0x02, 0x03, 0xE8])
     assert_equal(len(r[1]), len(want))
     for i in range(len(want)):
@@ -486,7 +486,7 @@ def test_pongs_nobody_reads_wait_in_bounded_room() raises:
         for _ in range(125):
             chunk.append(0x70)
     var tail = bytes_of([0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58, 0x88, 0x82, 0x37, 0xFA, 0x21, 0x3D, 0x34, 0x12])
-    var seen = alloc(Layout[Int](count=1))
+    var seen = alloc(Layout[Int](length=1))
     seen.unsafe_ptr()[] = 0
     var rt = Runtime()
     var raw = rt.block_on(
@@ -581,12 +581,12 @@ def test_check_offered_and_end_code() raises:
     server.stop()
     _ = server.join()
     _ = cell^
-    assert_true(accepted.find("Sec-WebSocket-Protocol: b\r\n") != -1, accepted)  # the last offered
+    assert_true("Sec-WebSocket-Protocol: b\r\n" in accepted, accepted)  # the last offered
     assert_equal(codes[0], 4000)
     assert_equal(codes[1], 1002)
     assert_equal(codes[2], 1006)
     assert_true(bad.startswith("HTTP/1.1 400 "), bad)  # check() refused it, nothing sent before
-    assert_true(old.startswith("HTTP/1.1 426 ") and old.find("Sec-WebSocket-Version: 13\r\n") != -1, old)
+    assert_true(old.startswith("HTTP/1.1 426 ") and "Sec-WebSocket-Version: 13\r\n" in old, old)
 
 
 def start_deflate(enabled: Bool) raises -> HttpServer:
@@ -643,7 +643,7 @@ def test_permessage_deflate_session() raises:
     var head_end = end_of_head(raw)
     assert_true(head_end > 0)
     var head = String(unsafe_from_utf8=Span(raw)[0:head_end])
-    assert_true(head.find("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n") != -1, head)
+    assert_true("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n" in head, head)
     var want = bytes_of([0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x88, 0x02, 0x03, 0xE8])
     var got = List[UInt8]()
     for i in range(head_end, len(raw)):
@@ -654,7 +654,7 @@ def test_permessage_deflate_session() raises:
     var off_end = end_of_head(raw_off)
     assert_true(off_end > 0)
     var head_off = String(unsafe_from_utf8=Span(raw_off)[0:off_end])
-    assert_true(head_off.startswith("HTTP/1.1 101 ") and head_off.find("Sec-WebSocket-Extensions") == -1, head_off)
+    assert_true(head_off.startswith("HTTP/1.1 101 ") and "Sec-WebSocket-Extensions" not in head_off, head_off)
     var tail = List[UInt8]()
     for i in range(off_end, len(raw_off)):
         tail.append(raw_off[i])
@@ -811,7 +811,7 @@ def test_a_handler_fed_faster_than_it_reads_gives_way() raises:
     r.get[fed]("/fed")
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
     # Messages, the other task's turns, ended, turns by the last message.
-    var cell = alloc(Layout[Int](count=4))
+    var cell = alloc(Layout[Int](length=4))
     for i in range(4):
         cell.unsafe_ptr()[unsafe_offset=i] = 0
     var result = session(server.port(), frames, String("/fed?cell=", Int(cell.unsafe_ptr())))

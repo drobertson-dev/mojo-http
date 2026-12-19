@@ -7,6 +7,7 @@ their executor from the object they operate on instead.
 """
 
 from std.ffi import external_call, c_int, _Global
+from std.memory import MutOpaquePointer
 from std.sys.info import CompilationTarget
 
 comptime pthread_key_t = Scalar[
@@ -20,7 +21,7 @@ def _make_key() -> pthread_key_t:
         Pointer(to=key), Optional[MutOpaquePointer[MutUntrackedOrigin]](None)
     )
     if rc != 0:
-        return pthread_key_t.MAX
+        return pthread_key_t.max
     return key
 
 
@@ -32,7 +33,7 @@ def _key() -> pthread_key_t:
     try:
         return _EXECUTOR_KEY.get_or_create_ptr()[]
     except:
-        return pthread_key_t.MAX
+        return pthread_key_t.max
 
 
 def set_current_executor(addr: Int):

@@ -87,7 +87,7 @@ __async def parts(req: Request, res: Response) -> Int:
 
 @no_inline
 def new_acc() -> Int:
-    var p = alloc(Layout[Int](count=2))
+    var p = alloc(Layout[Int](length=2))
     p.unsafe_ptr()[unsafe_offset=0] = 0
     p.unsafe_ptr()[unsafe_offset=1] = 0
     return Int(p^.unsafe_leak())
@@ -108,7 +108,7 @@ def acc_add(acc: Int, p: Int, n: Int):
 def acc_take(acc: Int) -> String:
     var a = Pointer[Int, MutUntrackedOrigin](unsafe_from_address=acc)
     var s = String(a[], " ", a[unsafe_offset=1])
-    dealloc(ThinAllocation(unsafe_owned_ptr=a).unsafe_with_layout(Layout[Int](count=2)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=a).unsafe_with_layout(Layout[Int](length=2)))
     return s
 
 
@@ -317,7 +317,7 @@ def bytes_info(req: Request, res: Response):
 
 @no_inline
 def flood_block() -> Int:
-    var m = alloc(Layout[UInt8](count=65536))
+    var m = alloc(Layout[UInt8](length=65536))
     for i in range(65536):
         m.unsafe_ptr()[unsafe_offset=i] = 120
     return Int(m^.unsafe_leak())
@@ -326,7 +326,7 @@ def flood_block() -> Int:
 @no_inline
 def free_block(addr: Int):
     var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
-    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](count=65536)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](length=65536)))
 
 
 __async def flood(req: Request, res: Response) -> Int:
@@ -464,7 +464,7 @@ def buf_clear(addr: Int):
 
 @no_inline
 def buf_contains(addr: Int, text: StringSpan) -> Bool:
-    return BufPtr(unsafe_from_address=addr)[].to_string().find(text) != -1
+    return text in BufPtr(unsafe_from_address=addr)[].to_string()
 
 
 @no_inline
@@ -515,15 +515,15 @@ comptime NAP = "GET /nap HTTP/1.1\r\nHost: t\r\n\r\n"
 
 def count(s: String, sub: StringSpan) -> Int:
     var n = 0
-    var i = s.find(sub)
+    var i = s.find(sub).or_else(-1)
     while i != -1:
         n += 1
-        i = s.find(sub, i + 1)
+        i = s.find(sub, i + 1).or_else(-1)
     return n
 
 
 def body_of(resp: String) -> String:
-    var i = resp.find("\r\n\r\n")
+    var i = resp.find("\r\n\r\n").or_else(-1)
     if i < 0:
         return "NO-BODY"
     return String(resp[byte = i + 4 :])
@@ -534,7 +534,7 @@ def dechunk(body: String) -> String:
     var out = String()
     var i = 0
     while True:
-        var eol = body.find("\r\n", i)
+        var eol = body.find("\r\n", i).or_else(-1)
         if eol < 0:
             return String("UNTERMINATED:", out)
         var size = 0
@@ -592,7 +592,7 @@ def test_pipelined_params_and_async_handlers() raises:
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 6, resp)
     var at = 0
     for want in ["user 7", "user 8 post 9", "later /later", "user 10", "payloa", "user 11"]:
-        var i = resp.find(want, at)
+        var i = resp.find(want, at).or_else(-1)
         assert_true(i >= 0, String("missing ", want, " in ", resp))
         at = i + want.byte_length()
 
@@ -616,12 +616,12 @@ def test_async_streamed_response_then_keepalive() raises:
     var resp = run_exchange(server.port(), req)
     server.stop()
     _ = server.join()
-    var second = resp.find("HTTP/1.1 200 OK", 10)
+    var second = resp.find("HTTP/1.1 200 OK", 10).or_else(-1)
     assert_true(second > 0, resp)
     var first = String(resp[byte=:second])
-    assert_true(first.find("Transfer-Encoding: chunked\r\n") != -1, first)
-    assert_true(first.find("X-Kind: parts\r\n") != -1, first)
-    assert_true(first.find("Content-Length") == -1, first)
+    assert_true("Transfer-Encoding: chunked\r\n" in first, first)
+    assert_true("X-Kind: parts\r\n" in first, first)
+    assert_true("Content-Length" not in first, first)
     assert_equal(dechunk(body_of(first)), "p0;p1;p2;p3;")
     assert_true(resp.endswith("index"), resp)
 
@@ -647,7 +647,7 @@ def test_async_reads_chunked_body() raises:
     server.stop()
     _ = server.join()
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2, String(resp[byte = 0 : min(300, resp.byte_length())]))
-    assert_true(resp.find(String(expected_acc(body), " 0")) != -1, resp)
+    assert_true(String(expected_acc(body), " 0") in resp, resp)
     assert_true(resp.endswith("index"), resp)
 
 
@@ -668,7 +668,7 @@ def test_read_body_within_and_over_max_body() raises:
     _ = server.join()
     assert_equal(body_of(ok), small)
     assert_true(over.startswith("HTTP/1.1 413 "), over)
-    assert_true(over.find("Connection: close\r\n") != -1, over)
+    assert_true("Connection: close\r\n" in over, over)
     assert_true(big_chunked.startswith("HTTP/1.1 413 "), String(big_chunked[byte = 0 : min(200, big_chunked.byte_length())]))
 
 
@@ -688,7 +688,7 @@ def test_unread_body_skipped_or_closed() raises:
     assert_equal(count(kept, "HTTP/1.1 200 OK"), 2, kept)
     assert_true(kept.endswith("index"), kept)
     assert_true(closed.startswith("HTTP/1.1 200 OK"), closed)
-    assert_true(closed.find("Connection: close\r\n") != -1, closed)
+    assert_true("Connection: close\r\n" in closed, closed)
     assert_equal(body_of(closed), "ignored")
 
 
@@ -699,7 +699,7 @@ def test_handler_failures() raises:
     server.stop()
     _ = server.join()
     assert_true(early.startswith("HTTP/1.1 500 "), early)
-    assert_true(early.find("Connection: close\r\n") != -1, early)
+    assert_true("Connection: close\r\n" in early, early)
     assert_true(mid.startswith("HTTP/1.1 200 OK"), mid)
     # The body is cut off: no last chunk, and the connection closed.
     assert_equal(dechunk(body_of(mid)), "UNTERMINATED:partial;")
@@ -749,10 +749,10 @@ def test_head_of_streamed_response() raises:
     server.stop()
     _ = server.join()
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2, resp)
-    var second = resp.find("HTTP/1.1 200 OK", 10)
+    var second = resp.find("HTTP/1.1 200 OK", 10).or_else(-1)
     var first = String(resp[byte=:second])
     assert_true(first.endswith("\r\n\r\n"), first)  # no body at all
-    assert_true(first.find("p0;") == -1, first)
+    assert_true("p0;" not in first, first)
     assert_true(resp.endswith("index"), resp)
 
 
@@ -771,7 +771,7 @@ def test_options_star_asks_no_route() raises:
     server.stop()
     _ = server.join()
     assert_true(star.startswith("HTTP/1.1 204 "), star)
-    assert_true(star.find("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n") != -1, star)
+    assert_true("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n" in star, star)
     assert_equal(body_of(named), "name x")
 
 
@@ -798,24 +798,24 @@ def test_router() raises:
     server.stop()
     _ = server.join()
     assert_true(unknown.startswith("HTTP/1.1 501 "), unknown)
-    assert_true(unknown.find("Allow:") == -1, unknown)
+    assert_true("Allow:" not in unknown, unknown)
     assert_true(unknown_nowhere.startswith("HTTP/1.1 404 "), unknown_nowhere)
     assert_true(trace.startswith("HTTP/1.1 405 "), trace)  # known to HTTP, not taken here
     assert_true(star.startswith("HTTP/1.1 204 "), star)
-    assert_true(star.find("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n") != -1, star)
+    assert_true("Allow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\n" in star, star)
     assert_true(options.startswith("HTTP/1.1 405 "), options)
-    assert_true(connect_star.find(" 204 ") == -1 and connect_star.find(" 200 ") == -1, connect_star)  # never a 2xx to CONNECT
+    assert_true(" 204 " not in connect_star and " 200 " not in connect_star, connect_star)  # never a 2xx to CONNECT
     assert_equal(body_of(user), "user 42")
     assert_equal(body_of(post), "user 42 post 7")
     assert_equal(body_of(rest), "rest=a/b/c.txt")
     assert_equal(body_of(rest_empty), "rest=")
     assert_equal(body_of(put), "put 9 abc")
     assert_true(wrong.startswith("HTTP/1.1 405 "), wrong)
-    assert_true(wrong.find("Allow: GET, HEAD, PUT\r\n") != -1, wrong)  # a GET route answers HEAD
+    assert_true("Allow: GET, HEAD, PUT\r\n" in wrong, wrong)  # a GET route answers HEAD
     assert_true(missing.startswith("HTTP/1.1 404 "), missing)
     assert_true(empty_param.startswith("HTTP/1.1 404 "), empty_param)
     assert_true(head.startswith("HTTP/1.1 200 OK"), head)
-    assert_true(head.find("Content-Length: 6\r\n") != -1, head)
+    assert_true("Content-Length: 6\r\n" in head, head)
     assert_true(head.endswith("\r\n\r\n"), head)
 
 
@@ -945,7 +945,7 @@ comptime WHICH = "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
 
 @no_inline
 def worker_bit(resp: String) -> Int:
-    var at = resp.find("worker=")
+    var at = resp.find("worker=").or_else(-1)
     if at < 0:
         return 0
     return 1 << (Int(resp.as_bytes()[at + 7]) - 48)
@@ -996,7 +996,7 @@ def test_graceful_shutdown() raises:
     assert_true(idle_ms >= 0 and idle_ms < 200, r)  # closed at once
     assert_true(slow_ms >= 150 and slow_ms < 1000, r)  # finished, not cut off
     assert_true(slow.startswith("HTTP/1.1 200 OK"), slow)
-    assert_true(slow.find("Connection: close\r\n") != -1, slow)
+    assert_true("Connection: close\r\n" in slow, slow)
     assert_true(slow.endswith("slept"), slow)
     assert_equal(refused, "CONNECT-FAILED")
 
@@ -1017,7 +1017,7 @@ def test_shutdown_cancels_after_grace() raises:
     var t0 = now_ns_outside()
     _ = server.join()
     var join_ms = (now_ns_outside() - t0) // 1_000_000
-    var bar = r.find("|")
+    var bar = r.find("|").or_else(-1)
     var ms = Int(String(r[byte=:bar]))
     var resp = String(r[byte = bar + 1 :])
     assert_true(ms >= 150 and ms < 1500, r)
@@ -1064,23 +1064,23 @@ def test_a_grace_of_any_length() raises:
     var never = 1 << 62
     assert_equal(grace_deadline_ns(now, 0), now)
     assert_equal(grace_deadline_ns(now, -1), now)
-    assert_equal(grace_deadline_ns(now, Int.MIN), now)
+    assert_equal(grace_deadline_ns(now, Int.min), now)
     assert_equal(grace_deadline_ns(now, 1), now + 1_000_000)
     assert_equal(grace_deadline_ns(now, 10_000), now + 10_000_000_000)
     assert_equal(grace_deadline_ns(now, 1_000_000_000_000), now + 1_000_000_000_000_000_000)
     var later = 0
-    for ms in [4_611_686_018_421, 4_611_686_018_422, 4_611_686_018_428, 9_223_372_036_853, 9_223_372_036_854, 9_000_000_000_000_000, Int.MAX - 1, Int.MAX]:
+    for ms in [4_611_686_018_421, 4_611_686_018_422, 4_611_686_018_428, 9_223_372_036_853, 9_223_372_036_854, 9_000_000_000_000_000, Int.max - 1, Int.max]:
         var d = grace_deadline_ns(now, ms)
         assert_true(d <= never, String(ms))
         if d > now + 1_000_000_000_000_000_000:
             later += 1
     assert_equal(later, 8)
-    assert_equal(grace_deadline_ns(now, Int.MAX), never)
+    assert_equal(grace_deadline_ns(now, Int.max), never)
     assert_equal(grace_deadline_ns(never - 1, 1), never)
     # And through a server: a request in its handler when a stop with such
     # a grace begins is answered; with no grace it is cancelled.
     assert_true(_answer_under_grace(9_000_000_000_000_000).endswith("rested"))
-    assert_true(_answer_under_grace(Int.MAX).endswith("rested"))
+    assert_true(_answer_under_grace(Int.max).endswith("rested"))
     assert_equal(_answer_under_grace(0), "")
     assert_equal(_answer_under_grace(-1), "")
 
@@ -1089,7 +1089,7 @@ def test_stale_handles_fail_safely() raises:
     # A handle kept past its request, used while the same connection serves
     # the next one: empty views, refused changes, ERR_CLOSED.
     var server = start_app(workers=1)
-    var cell = alloc(Layout[Int](count=4))
+    var cell = alloc(Layout[Int](length=4))
     for i in range(4):
         cell.unsafe_ptr()[unsafe_offset=i] = 99
     var addr = Int(cell.unsafe_ptr())
@@ -1104,7 +1104,7 @@ def test_stale_handles_fail_safely() raises:
     var slept = cell.unsafe_ptr()[unsafe_offset=3]
     dealloc(cell^)
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2, resp)
-    assert_true(resp.find("must not reach") == -1, resp)
+    assert_true("must not reach" not in resp, resp)
     assert_true(resp.endswith("slept"), resp)
     assert_equal(bits, 15)
     assert_equal(sent, -2)  # ERR_CLOSED
@@ -1165,10 +1165,10 @@ def test_commitment_rules() raises:
     server.stop()
     _ = server.join()
     assert_true(resp.startswith("HTTP/1.1 201 "), resp)
-    assert_true(resp.find("X-A: 1\r\n") != -1, resp)
-    assert_true(resp.find("X-B") == -1, resp)
+    assert_true("X-A: 1\r\n" in resp, resp)
+    assert_true("X-B" not in resp, resp)
     assert_equal(count(resp, "Transfer-Encoding"), 1, resp)  # ours: chunked
-    assert_true(resp.find("upgrade") == -1 and resp.find("gzip") == -1, resp)
+    assert_true("upgrade" not in resp and "gzip" not in resp, resp)
     assert_equal(dechunk(body_of(resp)), "pre;post;False;True")
     assert_true(big.startswith("HTTP/1.1 500 "), String(big[byte = 0 : min(100, big.byte_length())]))
 
@@ -1221,8 +1221,8 @@ def test_bodies_are_bytes_and_heads_are_text() raises:
     var good_field = run_raw(p, sandwich(head, e_acute, "\r\n\r\n"))
     server.stop()
     _ = server.join()
-    assert_true(bytes.find("X-Len: 3\r\n") != -1, bytes)
-    assert_true(bytes.find("X-Text-Len: 0\r\n") != -1, bytes)
+    assert_true("X-Len: 3\r\n" in bytes, bytes)
+    assert_true("X-Text-Len: 0\r\n" in bytes, bytes)
     var raw = bytes.as_bytes()
     var n = len(raw)
     assert_true(n >= 3 and raw[n - 3] == 0xFF and raw[n - 2] == 0x00 and raw[n - 1] == 0x61, bytes)
@@ -1248,11 +1248,11 @@ def test_request_targets() raises:
     var cases = 0
     var at = 0
     while True:
-        var name_at = text.find('"name": "', at)
+        var name_at = text.find('"name": "', at).or_else(-1)
         if name_at < 0:
             break
-        var name = String(text[byte = name_at + 9 : text.find('"', name_at + 9)])
-        var i = text.find('"target_hex": "', name_at) + 15
+        var name = String(text[byte = name_at + 9 : text.find('"', name_at + 9).or_else(-1)])
+        var i = text.find('"target_hex": "', name_at).or_else(-1) + 15
         var target = List[UInt8]()
         var echo = String()
         while b[i] != 34:
@@ -1260,7 +1260,7 @@ def test_request_targets() raises:
             target.append(v)
             echo += chr(Int(v))
             i += 2
-        var a = text.find('"accepted": ', i)
+        var a = text.find('"accepted": ', i).or_else(-1)
         var accepted = b[a + 12] == 116  # "t"rue
         var resp = run_raw(p, sandwich("GET ", target, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
         if accepted:
@@ -1290,10 +1290,10 @@ def show_views(req: Request, res: Response):
 
 def _json_text(text: String, key: String, at: Int) -> String:
     """The string after `"key": ` from `at`, or "null"."""
-    var i = text.find(String('"', key, '": '), at) + key.byte_length() + 4
+    var i = text.find(String('"', key, '": '), at).or_else(-1) + key.byte_length() + 4
     if text.as_bytes()[i] != 34:
         return "null"
-    return String(text[byte = i + 1 : text.find('"', i + 1)])
+    return String(text[byte = i + 1 : text.find('"', i + 1).or_else(-1)])
 
 
 def test_response_field_rules() raises:
@@ -1365,10 +1365,10 @@ def test_header_values() raises:
     var server = HttpServer.start(HeaderViews(), "127.0.0.1", 0, workers=1)
     var p = server.port()
     var cases = 0
-    var at = text.find('"cases"')
-    var end = text.find('"response_cases"')
+    var at = text.find('"cases"').or_else(-1)
+    var end = text.find('"response_cases"').or_else(-1)
     while True:
-        var name_at = text.find('"name": "', at)
+        var name_at = text.find('"name": "', at).or_else(-1)
         if name_at < 0 or name_at > end:
             break
         var name = _json_text(text, "name", name_at)
@@ -1376,11 +1376,11 @@ def test_header_values() raises:
         var hx = _json_text(text, "value_hex", name_at).as_bytes()
         for k in range(0, len(hx) - 1, 2):
             value.append(UInt8(_hex_digit(hx[k]) * 16 + _hex_digit(hx[k + 1])))
-        var a = text.find('"h1_accepted": ', name_at)
+        var a = text.find('"h1_accepted": ', name_at).or_else(-1)
         var resp = run_raw(p, sandwich("GET /hv HTTP/1.1\r\nHost: t\r\nX-V:", value, "\r\nConnection: close\r\n\r\n"))
         if text.as_bytes()[a + 15] == 116:  # "t"rue
             var bytes_hex = _json_text(text, "bytes_hex", name_at)
-            var t = text.find('"text": ', name_at) + 8
+            var t = text.find('"text": ', name_at).or_else(-1) + 8
             var text_hex = bytes_hex if text.as_bytes()[t] != 110 else String()  # "n"ull: empty
             var want = String(bytes_hex, "|", text_hex, "|True")
             assert_true(resp.startswith("HTTP/1.1 200 ") and body_of(resp) == want, String(name, ": ", want, " ", resp))
@@ -1390,7 +1390,7 @@ def test_header_values() raises:
         at = a
     var sent = 0
     while True:
-        var name_at = text.find('"name": "', at)
+        var name_at = text.find('"name": "', at).or_else(-1)
         if name_at < 0:
             break
         var name = _json_text(text, "name", name_at)
@@ -1413,7 +1413,7 @@ def test_header_values() raises:
             while head[found] != 13:
                 got.append(head[found])
                 found += 1
-        var s_at = text.find('"sent": ', name_at) + 8
+        var s_at = text.find('"sent": ', name_at).or_else(-1) + 8
         if text.as_bytes()[s_at] == 116:  # "t"rue
             assert_equal(hex_of(got), hx, name)
             sent += 1
@@ -1439,17 +1439,17 @@ def test_request_target_forms() raises:
     var cases = 0
     var at = 0
     while True:
-        var name_at = text.find('"name": "', at)
+        var name_at = text.find('"name": "', at).or_else(-1)
         if name_at < 0:
             break
         var name = _json_text(text, "name", name_at)
         var method = _json_text(text, "method", name_at)
-        var i = text.find('"target_hex": "', name_at) + 15
+        var i = text.find('"target_hex": "', name_at).or_else(-1) + 15
         var target = List[UInt8]()
         while b[i] != 34:
             target.append(UInt8(_hex_digit(b[i]) * 16 + _hex_digit(b[i + 1])))
             i += 2
-        var a = text.find('"h1_accepted": ', i)
+        var a = text.find('"h1_accepted": ', i).or_else(-1)
         var resp = run_raw(p, sandwich(method + " ", target, " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"))
         if b[a + 15] == 116:  # "t"rue
             var views = String(_json_text(text, "path", i), "|", _json_text(text, "query", i))
@@ -1562,7 +1562,7 @@ __async def blocked_send_scenario(server: Int, port: Int, req: Int, n: Int) -> I
 
 def test_cancel_during_blocked_send() raises:
     var server = start_app(workers=1)
-    var cell = alloc(Layout[Int](count=1))
+    var cell = alloc(Layout[Int](length=1))
     cell.unsafe_ptr()[unsafe_offset=0] = 99
     var req = String("GET /flood?cell=", Int(cell.unsafe_ptr()), " HTTP/1.1\r\nHost: t\r\n\r\n")
     var rt = Runtime()
@@ -1651,10 +1651,10 @@ def test_shutdown_admission_boundary() raises:
     var piped = String(parts[1])
     var late = String(parts[2])
     assert_true(partial.startswith("HTTP/1.1 200 OK") and partial.endswith("slept"), partial)
-    assert_true(partial.find("Connection: close\r\n") != -1, partial)
+    assert_true("Connection: close\r\n" in partial, partial)
     assert_equal(count(piped, "HTTP/1.1 "), 1, piped)
-    assert_true(piped.endswith("slept") and piped.find("Connection: close\r\n") != -1, piped)
-    assert_true(late.find("HTTP/1.1") == -1, late)
+    assert_true(piped.endswith("slept") and "Connection: close\r\n" in piped, piped)
+    assert_true("HTTP/1.1" not in late, late)
 
 
 __async def repeated_shutdown(server: Int, port: Int, first_ms: Int, second_ms: Int) -> Int:
@@ -1952,7 +1952,7 @@ def test_max_connections() raises:
     var r = rt.block_on(capped_scenario(server.port()))
     server.stop()
     _ = server.join()
-    var bar = r.find("|")
+    var bar = r.find("|").or_else(-1)
     var ms = Int(String(r[byte=:bar]))
     var resp = String(r[byte = bar + 1 :])
     # The second connection waited in the backlog until the first closed.
@@ -2001,12 +2001,12 @@ def _answers(resp: String) raises -> List[String]:
     var out = List[String]()
     var at = 0
     while True:
-        var h = resp.find("Content-Length: ", at)
+        var h = resp.find("Content-Length: ", at).or_else(-1)
         if h < 0:
             return out^
-        var e = resp.find("\r\n", h)
+        var e = resp.find("\r\n", h).or_else(-1)
         var n = Int(String(resp[byte = h + 16 : e]))
-        var b = resp.find("\r\n\r\n", e) + 4
+        var b = resp.find("\r\n\r\n", e).or_else(-1) + 4
         out.append(String(resp[byte = b : b + n]))
         at = b + n
 
@@ -2085,7 +2085,7 @@ def test_max_connections_fewer_than_workers_refused() raises:
         server.stop()
         _ = server.join()
     except e:
-        refused = String(e).find("max_connections") != -1
+        refused = "max_connections" in String(e)
     assert_true(refused)
 
 
@@ -2150,9 +2150,9 @@ def test_declared_content_length() raises:
     server.stop()
     _ = server.join()
     # Content-Length framing (no chunks), and keep-alive goes on.
-    assert_true(exact.find("Content-Length: 10\r\n") != -1 and exact.find("Transfer-Encoding") == -1, exact)
-    assert_true(exact.find("\r\n\r\n0123456789HTTP/1.1 200 OK") != -1 and exact.endswith("index"), exact)
-    assert_true(long.find("\r\n\r\n0123456789HTTP/1.1 200 OK") != -1 and long.endswith("index"), long)
+    assert_true("Content-Length: 10\r\n" in exact and "Transfer-Encoding" not in exact, exact)
+    assert_true("\r\n\r\n0123456789HTTP/1.1 200 OK" in exact and exact.endswith("index"), exact)
+    assert_true("\r\n\r\n0123456789HTTP/1.1 200 OK" in long and long.endswith("index"), long)
     # Short: the 5 bytes, then the connection closes (no second response).
     assert_true(short.endswith("\r\n\r\n01234"), short)
 
@@ -2169,12 +2169,12 @@ def test_declared_length_edges() raises:
     _ = server.join()
     # The refused first send committed nothing: the handler's later
     # fields and body went out, framed by what it declared.
-    assert_true(overflow.find(String("X-Send: ", ERR_TOO_LARGE, "\r\n")) != -1, overflow)
-    assert_true(overflow.find("Content-Length: 1\r\n") != -1 and body_of(overflow) == "a", overflow)
-    assert_true(zero.find("Content-Length: 0\r\n\r\nHTTP/1.1 200 OK") != -1 and zero.endswith("index"), zero)
-    assert_true(late.find("Content-Length: 10\r\n") != -1 and body_of(late) == "0123456789", late)
+    assert_true(String("X-Send: ", ERR_TOO_LARGE, "\r\n") in overflow, overflow)
+    assert_true("Content-Length: 1\r\n" in overflow and body_of(overflow) == "a", overflow)
+    assert_true("Content-Length: 0\r\n\r\nHTTP/1.1 200 OK" in zero and zero.endswith("index"), zero)
+    assert_true("Content-Length: 10\r\n" in late and body_of(late) == "0123456789", late)
     assert_true(mismatch.startswith("HTTP/1.1 500 "), mismatch)
-    assert_true(head.find("Content-Length: 10\r\n\r\nHTTP/1.1 200 OK") != -1 and head.endswith("index"), head)
+    assert_true("Content-Length: 10\r\n\r\nHTTP/1.1 200 OK" in head and head.endswith("index"), head)
 
 
 comptime PARTIAL_HEAD = "GET /x HTTP/1.1\r\nHost"
@@ -2213,7 +2213,7 @@ def test_response_hook_paths() raises:
     var mem = alloc(Layout[List[String]].single())
     mem.unsafe_ptr().unsafe_write(List[String]())
     var sink = mem^.unsafe_leak()
-    var cmem = alloc(Layout[Int](count=1))
+    var cmem = alloc(Layout[Int](length=1))
     cmem.unsafe_ptr()[unsafe_offset=0] = 0
     var cell = cmem^.unsafe_leak()
     var cfg = ServerConfig.default()
@@ -2228,13 +2228,13 @@ def test_response_hook_paths() raises:
     var lines = sink[].copy()
     sink.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=sink).unsafe_with_layout(Layout[List[String]].single()))
-    dealloc(ThinAllocation(unsafe_owned_ptr=cell).unsafe_with_layout(Layout[Int](count=1)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=cell).unsafe_with_layout(Layout[Int](length=1)))
     var all = String()
     for k in range(len(lines)):
         all += lines[k] + "\n"
     assert_equal(len(lines), 4, all)
-    assert_true(all.find("  408 ") != -1 and all.find("  408 0 False") == -1, all)  # the server's own 408: complete
-    assert_true(all.find(String("POST /count 200 ")) != -1 and all.find(" -3 True") == -1, all)
+    assert_true("  408 " in all and "  408 0 False" not in all, all)  # the server's own 408: complete
+    assert_true(String("POST /count 200 ") in all and " -3 True" not in all, all)
     var flood_line = String()
     var forever_line = String()
     for k in range(len(lines)):

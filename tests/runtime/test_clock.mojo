@@ -146,23 +146,23 @@ def test_a_span_too_long_for_the_clock_is_never() raises:
     # These are the figures whose product came round to nothing, or to a
     # millisecond or two less than nothing: a timeout that had already passed.
     assert_equal(ms_to_ns(1 << 58), NEVER_NS)
-    assert_equal(ms_to_ns(Int.MAX - 1), NEVER_NS)
-    assert_equal(ms_to_ns(Int.MAX), NEVER_NS)
+    assert_equal(ms_to_ns(Int.max - 1), NEVER_NS)
+    assert_equal(ms_to_ns(Int.max), NEVER_NS)
     # Less than none stays less than none, by as much, down to the same bound.
     assert_equal(ms_to_ns(-1), -1_000_000)
     assert_equal(ms_to_ns(-most), -4_611_686_018_427_000_000)
     assert_equal(ms_to_ns(-most - 1), -NEVER_NS)
-    assert_equal(ms_to_ns(Int.MIN + 1), -NEVER_NS)
-    assert_equal(ms_to_ns(Int.MIN), -NEVER_NS)
+    assert_equal(ms_to_ns(Int.min + 1), -NEVER_NS)
+    assert_equal(ms_to_ns(Int.min), -NEVER_NS)
     # Other units: seconds as milliseconds, seconds and hours as nanoseconds.
     assert_equal(scaled(30, 1000), 30_000)
-    assert_equal(scaled(Int.MAX // 1000 + 1, 1000), NEVER_NS)
+    assert_equal(scaled(Int.max // 1000 + 1, 1000), NEVER_NS)
     assert_equal(scaled(4_611_686_018, 1_000_000_000), 4_611_686_018_000_000_000)
     assert_equal(scaled(4_611_686_019, 1_000_000_000), NEVER_NS)
     assert_equal(scaled(99_999_999, 3600 * 1_000_000_000), NEVER_NS)
     assert_equal(scaled(0, 1), 0)
     assert_equal(scaled(NEVER_NS, 1), NEVER_NS)
-    assert_equal(scaled(Int.MAX, 1), NEVER_NS)
+    assert_equal(scaled(Int.max, 1), NEVER_NS)
 
 
 def test_a_deadline_past_the_clocks_end_is_never() raises:
@@ -173,18 +173,18 @@ def test_a_deadline_past_the_clocks_end_is_never() raises:
     assert_equal(deadline_after(now, NEVER_NS - now - 1), NEVER_NS - 1)  # the last sum that fits
     assert_equal(deadline_after(now, NEVER_NS - now), NEVER_NS)
     assert_equal(deadline_after(now, NEVER_NS), NEVER_NS)
-    assert_equal(deadline_after(now, Int.MAX), NEVER_NS)
+    assert_equal(deadline_after(now, Int.max), NEVER_NS)
     assert_equal(deadline_after(0, NEVER_NS), NEVER_NS)
     assert_equal(deadline_after(NEVER_NS, 1), NEVER_NS)  # from the end, nowhere further
     assert_equal(deadline_after(NEVER_NS, 0), NEVER_NS)
     # A span less than none: a time before now, as the sum is.
     assert_equal(deadline_after(now, -1), now - 1)
     assert_equal(deadline_after(now, ms_to_ns(-1)), now - 1_000_000)
-    assert_equal(deadline_after(now, ms_to_ns(Int.MIN)), now - NEVER_NS)
+    assert_equal(deadline_after(now, ms_to_ns(Int.min)), now - NEVER_NS)
     # With every setting's milliseconds, from any time the clock shows: later than
     # now, and no later than never.
     for at in [0, 1, now, 1 << 40, 1 << 61, NEVER_NS - 1]:
-        for ms in [1, 1000, 4_611_686_018_427, 4_611_686_018_428, 9_223_372_036_853, 9_223_372_036_855, 1 << 58, Int.MAX - 1, Int.MAX]:
+        for ms in [1, 1000, 4_611_686_018_427, 4_611_686_018_428, 9_223_372_036_853, 9_223_372_036_855, 1 << 58, Int.max - 1, Int.max]:
             var d = deadline_after(at, ms_to_ns(ms))
             assert_true(d > at and d <= NEVER_NS, String(at, " + ", ms, " ms: ", d))
 

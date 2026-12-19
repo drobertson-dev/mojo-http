@@ -267,8 +267,8 @@ def two_tasks(rounds: Int, big: Bool, pause_ms: Int, says: Int, holds_ms: Int, s
     config.io_uring = False
     var server = HttpServer.start_tls(routes(), "127.0.0.1", 0, cert, key, workers=1, config=config)
     var payload = List[UInt8](length=BIG, fill=0x61)
-    var cell = alloc(Layout[Int](count=CELLS))
-    var out = alloc(Layout[Int](count=3))
+    var cell = alloc(Layout[Int](length=CELLS))
+    var out = alloc(Layout[Int](length=3))
     for i in range(CELLS):
         cell.unsafe_ptr()[unsafe_offset=i] = 0
     for i in range(3):
@@ -467,7 +467,7 @@ def test_what_a_receive_left_queued_goes_when_the_client_reads_again() raises:
     # was once left there until the client's next message). After it, one
     # ping gets one pong: nothing older was still held back.
     var server = HttpServer.start(routes(), "127.0.0.1", 0, workers=1)
-    var cell = alloc(Layout[Int](count=CELLS))
+    var cell = alloc(Layout[Int](length=CELLS))
     for i in range(CELLS):
         cell.unsafe_ptr()[unsafe_offset=i] = 0
     var chunk = List[UInt8](capacity=64 * PING_FRAME)

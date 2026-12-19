@@ -498,7 +498,7 @@ def bytes_new() -> Int:
 def bytes_text(acc: Int) -> String:
     """What was gathered, and the list let go."""
     var p = _Bytes(unsafe_from_address=acc)
-    var text = String(StringSlice(unsafe_from_utf8=Span(p[])))
+    var text = String(StringSpan(unsafe_from_utf8=Span(p[])))
     p.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[List[UInt8]].single()))
     return text^
@@ -573,7 +573,7 @@ def whole(var o: TaskOutcome[OutResponse], field: StringSpan = "x-seen") -> Stri
     var value = String()
     for h in r.headers:
         if h.name == field:
-            value = String(StringSlice(unsafe_from_utf8=Span(h.value)))
+            value = String(StringSpan(unsafe_from_utf8=Span(h.value)))
     return String(r.status, "|", len(r.body), "|", value)
 
 
@@ -583,7 +583,7 @@ def whole_text(var o: TaskOutcome[OutResponse]) -> String:
     if not o.is_success():
         return String("failed ", o.error.code, ": ", o.error.message)
     var r = o.take_value()
-    return String(r.status, "|", StringSlice(unsafe_from_utf8=Span(r.body)))
+    return String(r.status, "|", StringSpan(unsafe_from_utf8=Span(r.body)))
 
 
 @no_inline

@@ -258,7 +258,7 @@ def tally(arg: Int, worker: Int, box: Mailbox, mut last: List[Int]) -> Bool:
     """Count the message; whether it was the last one expected here."""
     var s = _SharedPtr(unsafe_from_address=arg)
     var text = String(box.text())
-    var colon = text.find(":")
+    var colon = text.find(":").or_else(-1)
     var from_worker = -1
     var index = -1
     try:
@@ -273,7 +273,7 @@ def tally(arg: Int, worker: Int, box: Mailbox, mut last: List[Int]) -> Bool:
     s[].got[worker] += 1
     var want = EACH * (WORKERS if s[].publish_too else 1)
     if s[].got[worker] == want:
-        _ = s[].done.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = s[].done.fetch_add[ordering=Ordering.acquire_release](1)
         return True
     return False
 
@@ -306,7 +306,7 @@ __async def member(worker: Int, arg: Int) -> Int:
 
 def _wait_done(sh: _SharedPtr, want: Int, seconds: Int) -> Bool:
     for _ in range(seconds * 200):
-        if sh[].done.load[ordering=Ordering.ACQUIRE]() >= want:
+        if sh[].done.load[ordering=Ordering.acquire]() >= want:
             return True
         sleep(0.005)
     return False

@@ -86,17 +86,17 @@ def _u32(addr: Int) -> UInt32:
 
 @always_inline
 def _acquire(addr: Int) -> UInt32:
-    return Atomic[UInt32].load[ordering=Ordering.ACQUIRE](Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr))
+    return Atomic[UInt32].load[ordering=Ordering.acquire](Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr))
 
 
 @always_inline
 def _release(addr: Int, v: UInt32):
-    Atomic[UInt32].store[ordering=Ordering.RELEASE](Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr), v)
+    Atomic[UInt32].store[ordering=Ordering.release](Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr), v)
 
 
 @always_inline
 def _release16(addr: Int, v: UInt16):
-    Atomic[UInt16].store[ordering=Ordering.RELEASE](Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=addr), v)
+    Atomic[UInt16].store[ordering=Ordering.release](Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=addr), v)
 
 
 @always_inline

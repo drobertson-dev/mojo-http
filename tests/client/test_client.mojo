@@ -108,11 +108,11 @@ def record(dest: Int, i: Int, var o: TaskOutcome[Response]):
     var text: String
     if o.is_success():
         var r = o.take_value()
-        var body = String(StringSlice(unsafe_from_utf8=Span(r.body)))
+        var body = String(StringSpan(unsafe_from_utf8=Span(r.body)))
         var x = String()
         for h in r.headers:
             if h.name == "x-method":
-                x = String(StringSlice(unsafe_from_utf8=Span(h.value)))
+                x = String(StringSpan(unsafe_from_utf8=Span(h.value)))
         text = String(r.status, "|", body, "|", r.reused, "|", r.chunked, "|", x)
     elif o.kind == TaskOutcome[Response].CANCELLED:
         text = "cancelled"
@@ -277,7 +277,7 @@ struct Fetch(AsyncRoute):
         if not result.is_success():
             raise HTTPException(502, String("upstream: ", result.error.message))
         var response = result.take_value()
-        return Fetched(response.status, String(StringSlice(unsafe_from_utf8=Span(response.body))), response.reused)
+        return Fetched(response.status, String(StringSpan(unsafe_from_utf8=Span(response.body))), response.reused)
 
 
 __async def through(port: Int, dest: Int) -> Int:

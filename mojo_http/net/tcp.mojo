@@ -442,12 +442,12 @@ def _unix_held() -> Pointer[_UnixHeld, MutUntrackedOrigin]:
 def _held_enter(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
     while True:
         var expected = 0
-        if h[].busy.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if h[].busy.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
 
 
 def _held_leave(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
-    h[].busy.store[ordering=Ordering.RELEASE](0)
+    h[].busy.store[ordering=Ordering.release](0)
 
 
 def _take_unix_lock(path: StringSpan, lock_path: StringSpan) raises -> Int:

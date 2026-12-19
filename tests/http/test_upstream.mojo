@@ -176,8 +176,8 @@ def record(dest: Int, var o: TaskOutcome[OutResponse]):
     var fields = String()
     for h in r.headers:
         if h.name.startswith("x-") or h.name == "content-length":
-            fields += String(h.name, "=", StringSlice(unsafe_from_utf8=Span(h.value)), ";")
-    s[].append(String(r.status, "|", StringSlice(unsafe_from_utf8=Span(r.body)), "|", fields))
+            fields += String(h.name, "=", StringSpan(unsafe_from_utf8=Span(h.value)), ";")
+    s[].append(String(r.status, "|", StringSpan(unsafe_from_utf8=Span(r.body)), "|", fields))
 
 
 __async def scenario(port: Int, dest: Int) -> Int:
@@ -287,7 +287,7 @@ def tally(dest: Int, i: Int, var o: TaskOutcome[OutResponse]):
     var counts = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
     if o.is_success():
         var r = o.take_value()
-        if r.status == 200 and String(StringSlice(unsafe_from_utf8=Span(r.body))) == String(2 * i):
+        if r.status == 200 and String(StringSpan(unsafe_from_utf8=Span(r.body))) == String(2 * i):
             counts[][0] += 1
             return
     counts[][1] += 1
@@ -598,7 +598,7 @@ def count_who(dest: Int, var o: TaskOutcome[OutResponse]):
     var c = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
     if o.is_success():
         var r = o.take_value()
-        var body = String(StringSlice(unsafe_from_utf8=Span(r.body)))
+        var body = String(StringSpan(unsafe_from_utf8=Span(r.body)))
         if r.status == 200 and body == "A":
             c[][0] += 1
             return

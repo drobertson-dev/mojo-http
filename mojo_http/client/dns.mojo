@@ -134,6 +134,6 @@ def lookup_v6(addr: Int, i: Int) -> Ipv6:
 def release_lookup(addr: Int):
     """Let go of a lookup: its memory is freed once both sides have."""
     var lk = _LookupPtr(unsafe_from_address=addr)
-    if lk[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if lk[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         lk.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=lk).unsafe_with_layout(Layout[Lookup].single()))

@@ -15,13 +15,13 @@ struct IntRing(Movable, Sized):
         var cap = 8
         while cap < capacity:
             cap *= 2
-        self._buf = alloc(Layout[Int](count=cap)).into_thin()
+        self._buf = alloc(Layout[Int](length=cap)).into_thin()
         self._cap = cap
         self._head = 0
         self._len = 0
 
     def __deinit__(deinit self):
-        dealloc(self._buf^.unsafe_with_layout(Layout[Int](count=self._cap)))
+        dealloc(self._buf^.unsafe_with_layout(Layout[Int](length=self._cap)))
 
     @always_inline
     def __len__(self) -> Int:
@@ -73,7 +73,7 @@ struct IntRing(Movable, Sized):
 
     def _grow(mut self):
         var new_cap = self._cap * 2
-        var nb = alloc(Layout[Int](count=new_cap)).into_thin()
+        var nb = alloc(Layout[Int](length=new_cap)).into_thin()
         var src = self._buf.unsafe_ptr()
         var dst = nb.unsafe_ptr()
         var i = 0
@@ -81,7 +81,7 @@ struct IntRing(Movable, Sized):
             dst[unsafe_offset=i] = src[unsafe_offset=(self._head + i) & (self._cap - 1)]
             i += 1
         var old = self._buf^
-        dealloc(old^.unsafe_with_layout(Layout[Int](count=self._cap)))
+        dealloc(old^.unsafe_with_layout(Layout[Int](length=self._cap)))
         self._buf = nb^
         self._cap = new_cap
         self._head = 0

@@ -97,17 +97,17 @@ struct Poller(PollerBackend):
             _ = close(descriptor)
             raise Error(String("kqueue user-event registration: errno ", error))
         self.descriptor = descriptor
-        self._events = alloc(Layout[KEvent](count=capacity)).into_thin()
-        self._receipts = alloc(Layout[KEvent](count=64)).into_thin()
+        self._events = alloc(Layout[KEvent](length=capacity)).into_thin()
+        self._receipts = alloc(Layout[KEvent](length=64)).into_thin()
         self._capacity = capacity
         self._count = 0
 
     def __deinit__(deinit self):
         _ = close(self.descriptor)
-        dealloc(self._receipts^.unsafe_with_layout(Layout[KEvent](count=64)))
+        dealloc(self._receipts^.unsafe_with_layout(Layout[KEvent](length=64)))
         dealloc(
             self._events
-            ^.unsafe_with_layout(Layout[KEvent](count=self._capacity))
+            ^.unsafe_with_layout(Layout[KEvent](length=self._capacity))
         )
 
     def _apply(self, var change: KEvent) -> Int:

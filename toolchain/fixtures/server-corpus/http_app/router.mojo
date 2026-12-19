@@ -42,7 +42,7 @@ def route_matches(
     var pattern_size = pattern.byte_length()
     var path_size = path.byte_length()
     while True:
-        var pattern_end = pattern.find("/", pattern_at)
+        var pattern_end = pattern.find("/", pattern_at).or_else(-1)
         if pattern_end < 0:
             pattern_end = pattern_size
         var part = pattern[byte = pattern_at : pattern_end]
@@ -54,7 +54,7 @@ def route_matches(
             return True
         if path_at > path_size:
             return False
-        var path_end = path.find("/", path_at)
+        var path_end = path.find("/", path_at).or_else(-1)
         if path_end < 0:
             path_end = path_size
         var value = path[byte = path_at : path_end]

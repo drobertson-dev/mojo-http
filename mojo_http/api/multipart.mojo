@@ -357,7 +357,7 @@ def _open_spool[R: AnyType](req: Request) -> Int:
     forms of the effective graph."""
     if _route_forms[R](req):
         var ct = req.header_bytes("content-type")
-        var media = _media_type(StringSlice(unsafe_from_utf8=ct)) if _utf8(ct) else String()
+        var media = _media_type(StringSpan(unsafe_from_utf8=ct)) if _utf8(ct) else String()
         if media != "multipart/form-data":
             return 0
         var boundary = _option(ct, "boundary")
@@ -409,7 +409,7 @@ def _spool_declined(spool: Int) -> Int:
 
 def _utf8(b: Span[UInt8, _]) -> Bool:
     try:
-        _ = StringSlice(from_utf8=b)
+        _ = StringSpan(from_utf8=b)
         return True
     except:
         return False
@@ -506,12 +506,12 @@ def _begin_part(mut sp: _Spool):
         if sp.head_names[k] == "content-disposition":
             disposition = sp.head_values[k].copy()  # (the last one)
         elif sp.head_names[k] == "content-type" and not content_type:
-            content_type = _text(StringSlice(unsafe_from_utf8=Span(sp.head_values[k])))  # (the first)
+            content_type = _text(StringSpan(unsafe_from_utf8=Span(sp.head_values[k])))  # (the first)
     var name = _option(disposition, "name")
     if not name:
         sp.fail('The Content-Disposition header field "name" must be provided.')
         return
-    sp.name = _text(StringSlice(unsafe_from_utf8=Span(name.value())))
+    sp.name = _text(StringSpan(unsafe_from_utf8=Span(name.value())))
     var filename = _option(disposition, "filename")
     sp.file = Bool(filename)
     if sp.file:
@@ -519,7 +519,7 @@ def _begin_part(mut sp: _Spool):
         if sp.file_count > _MAX_FILES:
             sp.fail(String("Too many files. Maximum number of files is ", _MAX_FILES, "."))
             return
-        sp.filename = _text(StringSlice(unsafe_from_utf8=Span(filename.value())))
+        sp.filename = _text(StringSpan(unsafe_from_utf8=Span(filename.value())))
     else:
         sp.fields += 1
         if sp.fields > _MAX_FIELDS:
@@ -538,7 +538,7 @@ def _end_part(mut sp: _Spool):
         swap(done, sp.current)
         sp.files.append(done^)
     else:
-        sp.parts.append(_Part(sp.name.copy(), False, _text(StringSlice(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
+        sp.parts.append(_Part(sp.name.copy(), False, _text(StringSpan(unsafe_from_utf8=Span(sp.text))), String(), None, 0, 0))
 
 def _drop_stored(mut st: _Stored):
     """The part goes. What it wrote to the body's temporary file stays
@@ -591,7 +591,7 @@ def _header_line(mut sp: _Spool, b: List[UInt8], i: Int) -> Int:
     if b[cr + 1] != 0x0A:
         sp.fail(_INVALID)
         return -1
-    var name = String(StringSlice(unsafe_from_utf8=Span(b)[i:j])).lower()
+    var name = String(StringSpan(unsafe_from_utf8=Span(b)[i:j])).lower()
     sp.head_names.append(name^)
     sp.head_values.append(List[UInt8](Span(b)[v:cr]))
     return cr + 2
@@ -862,7 +862,7 @@ def read_form(req: Request) raises -> FormData:
     fields pass `max_upload_memory`."""
     var out = FormData()
     var ct = req.header_bytes("content-type")
-    var media = _media_type(StringSlice(unsafe_from_utf8=ct)) if _utf8(ct) else String()
+    var media = _media_type(StringSpan(unsafe_from_utf8=ct)) if _utf8(ct) else String()
     var b = req.body_bytes()
     var p = Int(b.unsafe_ptr())
     var n = len(b)

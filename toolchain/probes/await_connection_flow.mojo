@@ -56,61 +56,61 @@ struct Guard(Movable):
 
 @no_inline
 async def wait_readable(state: StatePtr, observer: ObsPtr) -> Int:
-    var guard = Guard(observer, 290)
+    var sentry = Guard(observer, 290)
     event(observer, 201)
     if not await Checkpoint(state):
         event(observer, -202)
-        _ = guard^
+        _ = sentry^
         return -1
     event(observer, 202)
-    _ = guard^
+    _ = sentry^
     return 0
 
 @no_inline
 async def consume_chunk(state: StatePtr, observer: ObsPtr, count: Int) -> Int:
-    var guard = Guard(observer, 390)
+    var sentry = Guard(observer, 390)
     event(observer, 300 + count)
     if not await Checkpoint(state):
         event(observer, -(400 + count))
-        _ = guard^
+        _ = sentry^
         return -1
     event(observer, 400 + count)
-    _ = guard^
+    _ = sentry^
     return count
 
 @no_inline
 async def finish_connection(state: StatePtr, observer: ObsPtr) -> Int:
-    var guard = Guard(observer, 590)
+    var sentry = Guard(observer, 590)
     event(observer, 501)
     if not await Checkpoint(state):
         event(observer, -502)
-        _ = guard^
+        _ = sentry^
         return -1
     event(observer, 502)
-    _ = guard^
+    _ = sentry^
     return 0
 
 @no_inline
 async def connection(state: StatePtr, observer: ObsPtr) -> Int:
-    var guard = Guard(observer, 990)
+    var sentry = Guard(observer, 990)
     var total = 0
     while True:
         var chunk = attempt_read(observer)
         if chunk == -1:
             var waited = await wait_readable(state, observer)
             if waited < 0:
-                _ = guard^
+                _ = sentry^
                 return -1
             continue
         if chunk == 0:
             break
         var consumed = await consume_chunk(state, observer, chunk)
         if consumed < 0:
-            _ = guard^
+            _ = sentry^
             return -1
         total += consumed
     var finished = await finish_connection(state, observer)
-    _ = guard^
+    _ = sentry^
     if finished < 0:
         return -1
     return total

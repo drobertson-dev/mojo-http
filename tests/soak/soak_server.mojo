@@ -77,7 +77,7 @@ __async def stream(req: Request, res: Response) -> Int:
 
 @no_inline
 def new_block() -> Int:
-    var m = alloc(Layout[UInt8](count=PIECE))
+    var m = alloc(Layout[UInt8](length=PIECE))
     for i in range(PIECE):
         m.unsafe_ptr()[unsafe_offset=i] = UInt8(i % 251)
     return Int(m^.unsafe_leak())
@@ -86,7 +86,7 @@ def new_block() -> Int:
 @no_inline
 def free_block(addr: Int):
     var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
-    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](count=PIECE)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[UInt8](length=PIECE)))
 
 
 __async def big(req: Request, res: Response) -> Int:

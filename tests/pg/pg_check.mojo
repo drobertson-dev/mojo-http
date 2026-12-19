@@ -245,7 +245,7 @@ def rec_tx(dest: Int, var o: TaskOutcome[BatchRows]):
                 last = String(r.text(0, 0))
         text = String(len(b), "|", tags, "|", last)
     else:
-        text = String("failed ", o.error.code, " ", sqlstate(o), " ", String(o.error.message).find(" statement ") == 5)
+        text = String("failed ", o.error.code, " ", sqlstate(o), " ", String(o.error.message).find(" statement ").or_else(-1) == 5)
     _Out(unsafe_from_address=dest)[].append(text^)
 
 
@@ -1068,7 +1068,7 @@ def rec_reply(dest: Int, var o: TaskOutcome[OutResponse]):
     var text: String
     if o.is_success():
         var r = o.take_value()
-        text = String(r.status, " ", String(StringSlice(unsafe_from_utf8=Span(r.body))))
+        text = String(r.status, " ", String(StringSpan(unsafe_from_utf8=Span(r.body))))
     elif o.kind == TaskOutcome[OutResponse].CANCELLED:
         text = "cancelled"
     else:
@@ -1116,7 +1116,7 @@ def rec_http(dest: Int, i: Int, var o: TaskOutcome[OutResponse]):
     var counts = Pointer[List[Int], MutUntrackedOrigin](unsafe_from_address=dest)
     if o.is_success():
         var r = o.take_value()
-        if r.status == 200 and String(StringSlice(unsafe_from_utf8=Span(r.body))) == String(2 * i):
+        if r.status == 200 and String(StringSpan(unsafe_from_utf8=Span(r.body))) == String(2 * i):
             counts[][0] += 1
             return
     counts[][1] += 1

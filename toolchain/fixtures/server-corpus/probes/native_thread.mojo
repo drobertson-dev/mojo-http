@@ -7,7 +7,7 @@ from std.os import abort
 from runtime.coroutine_bridge import Checkpoint, DriverState, drive
 
 
-comptime VoidPtr = OptionalPointer[NoneType, MutUntrackedOrigin]
+comptime VoidPtr = Optional[Pointer[NoneType, MutUntrackedOrigin]]
 
 
 struct ThreadResult:

@@ -91,7 +91,9 @@ def byte[c: StaticString]() -> UInt8:
     """The ASCII byte `c` as a compile-time constant. On the release
     compiler, `byte[":"]()` stays a call into the standard library at
     run time, even on a literal; `byte[":"]()` is folded."""
-    comptime v = UInt8(ord(c))
+    # Not ord(c): on a string that is not a literal it can raise, which a
+    # compile-time initializer may not.
+    comptime v = c.as_bytes()[0]
     return v
 
 

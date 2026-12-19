@@ -115,7 +115,7 @@ def test_encrypted_key_is_refused_without_asking() raises:
     _ = external_call["close", c_int](ends[1])
     assert_true(failed)
     assert_true(took < 1_000_000_000, String("the key loader waited ", took // 1_000_000, " ms: it asked for a passphrase"))
-    assert_true(why.find("encrypted") != -1, why)
+    assert_true("encrypted" in why, why)
 
 
 def test_certificate_der_matches_openssl() raises:

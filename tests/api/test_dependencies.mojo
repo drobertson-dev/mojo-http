@@ -247,16 +247,16 @@ def run(port: Int, req: String) -> String:
 
 
 def body(resp: String) -> String:
-    var at = resp.find("\r\n\r\n")
+    var at = resp.find("\r\n\r\n").or_else(-1)
     return String(resp[byte = at + 4 :]) if at >= 0 else resp
 
 
 def header(resp: String, name: String) -> String:
-    var at = resp.find(String("\r\n", name, ": "))
+    var at = resp.find(String("\r\n", name, ": ")).or_else(-1)
     if at < 0:
         return String()
     var start = at + 4 + name.byte_length()
-    return String(resp[byte = start : resp.find("\r\n", start)])
+    return String(resp[byte = start : resp.find("\r\n", start).or_else(-1)])
 
 
 def test_exception_fields() raises:

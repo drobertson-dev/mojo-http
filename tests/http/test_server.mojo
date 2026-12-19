@@ -196,7 +196,7 @@ def buf_has_response(addr: Int, body_len: Int) -> Bool:
 
 @no_inline
 def buf_contains(addr: Int, text: StringSpan) -> Bool:
-    return BufPtr(unsafe_from_address=addr)[].to_string().find(text) != -1
+    return text in BufPtr(unsafe_from_address=addr)[].to_string()
 
 
 @no_inline
@@ -256,15 +256,15 @@ def run_exchange(
 
 def count(s: String, sub: StringSpan) -> Int:
     var n = 0
-    var i = s.find(sub)
+    var i = s.find(sub).or_else(-1)
     while i != -1:
         n += 1
-        i = s.find(sub, i + 1)
+        i = s.find(sub, i + 1).or_else(-1)
     return n
 
 
 def body_of(resp: String) -> String:
-    var i = resp.find("\r\n\r\n")
+    var i = resp.find("\r\n\r\n").or_else(-1)
     if i < 0:
         return "NO-BODY"
     return String(resp[byte = i + 4 :])
@@ -278,9 +278,9 @@ def test_get_and_close() raises:
     server.stop()
     _ = server.join()
     assert_true(resp.startswith("HTTP/1.1 200 OK\r\n"), resp)
-    assert_true(resp.find("Content-Length: 5\r\n") != -1, resp)
-    assert_true(resp.find("Connection: close\r\n") != -1, resp)
-    assert_true(resp.find("\r\nDate: ") != -1, resp)
+    assert_true("Content-Length: 5\r\n" in resp, resp)
+    assert_true("Connection: close\r\n" in resp, resp)
+    assert_true("\r\nDate: " in resp, resp)
     assert_equal(body_of(resp), "Hello")
 
 
@@ -375,7 +375,7 @@ def test_the_date_header_can_be_turned_off() raises:
     var with_date = run_exchange(on.port(), "GET /query?x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     on.stop()
     _ = on.join()
-    assert_true(with_date.find("\r\nDate: ") != -1, with_date)
+    assert_true("\r\nDate: " in with_date, with_date)
     config.date_header = False
     var off = start_server(config)
     var ok = run_exchange(off.port(), "GET /query?x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
@@ -383,9 +383,9 @@ def test_the_date_header_can_be_turned_off() raises:
     off.stop()
     _ = off.join()
     assert_true(ok.startswith("HTTP/1.1 200 OK\r\n"), ok)
-    assert_true(ok.find("Date: ") == -1, ok)
+    assert_true("Date: " not in ok, ok)
     assert_true(missing.startswith("HTTP/1.1 404 "), missing)
-    assert_true(missing.find("Date: ") == -1, missing)
+    assert_true("Date: " not in missing, missing)
 
 
 def test_query_path_and_body_integers() raises:
@@ -410,16 +410,16 @@ def test_pipelined_requests_in_order() raises:
     server.stop()
     _ = server.join()
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 3)
-    var a = resp.find("one")
-    var b = resp.find("two")
-    var c = resp.find("three")
+    var a = resp.find("one").or_else(-1)
+    var b = resp.find("two").or_else(-1)
+    var c = resp.find("three").or_else(-1)
     assert_true(a != -1 and a < b and b < c, resp)
 
 
 def in_order(resp: String, markers: List[String]) -> Bool:
     var at = 0
     for m in markers:
-        var i = resp.find(m, at)
+        var i = resp.find(m, at).or_else(-1)
         if i == -1:
             return False
         at = i + m.byte_length()
@@ -529,7 +529,7 @@ def test_pending_response_sent_before_waiting_for_input() raises:
     _ = server.join()
     assert_false(resp.startswith("NO-FIRST-RESPONSE"), resp)
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
-    assert_true(resp.find("first") < resp.find("second"), resp)
+    assert_true(resp.find("first").or_else(-1) < resp.find("second").or_else(-1), resp)
 
 
 comptime PIPE_EXPECT = "GET /query?one HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
@@ -634,7 +634,7 @@ def test_post_content_length_and_chunked() raises:
     assert_equal(body_of(r2), "abcdefg")
     assert_true(r3.startswith("HTTP/1.1 400 "), r3)
     assert_true(r4.startswith("HTTP/1.1 400 "), r4)
-    assert_true(r2.find("Content-Length: 7\r\n") != -1, r2)
+    assert_true("Content-Length: 7\r\n" in r2, r2)
 
 
 def test_chunked_then_pipelined_request() raises:
@@ -645,7 +645,7 @@ def test_chunked_then_pipelined_request() raises:
     server.stop()
     _ = server.join()
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
-    assert_true(resp.find("\r\n\r\nhi") != -1, resp)
+    assert_true("\r\n\r\nhi" in resp, resp)
     assert_true(resp.endswith("GET"), resp)
 
 
@@ -704,7 +704,7 @@ def test_malformed_and_smuggling_rejected() raises:
     server.stop()
     _ = server.join()
     assert_true(bad_colon.startswith("HTTP/1.1 400 "), bad_colon)
-    assert_true(bad_colon.find("Connection: close") != -1, bad_colon)
+    assert_true("Connection: close" in bad_colon, bad_colon)
     assert_true(cl_te.startswith("HTTP/1.1 400 "), cl_te)
     assert_true(no_host.startswith("HTTP/1.1 400 "), no_host)
     assert_true(v2.startswith("HTTP/1.1 505 "), v2)
@@ -736,7 +736,7 @@ def test_empty_lines_before_a_request_line_are_skipped() raises:
     _ = server.join()
     assert_equal(body_of(one), "Hello")
     assert_true(two.startswith("HTTP/1.1 400 "), two)
-    assert_true(between.find("\r\n\r\nhiHTTP/1.1 200 OK") != -1, between)
+    assert_true("\r\n\r\nhiHTTP/1.1 200 OK" in between, between)
     assert_true(between.endswith("Hello"), between)
     assert_true(bare_lf.startswith("HTTP/1.1 400 "), bare_lf)
     assert_true(bare_cr.startswith("HTTP/1.1 400 "), bare_cr)
@@ -853,9 +853,9 @@ def test_http10_and_head() raises:
     server.stop()
     _ = server.join()
     assert_true(r10.startswith("HTTP/1.1 200 OK"), r10)
-    assert_true(r10.find("Connection: close") != -1, r10)
+    assert_true("Connection: close" in r10, r10)
     assert_equal(body_of(r10), "Hello")
-    assert_true(head.find("Content-Length: 5\r\n") != -1, head)
+    assert_true("Content-Length: 5\r\n" in head, head)
     assert_equal(body_of(head), "")
 
 
@@ -866,7 +866,7 @@ def test_response_splitting_blocked_and_404() raises:
     var missing = run_exchange(p, "GET /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
-    assert_true(evil.find("Injected") == -1, evil)
+    assert_true("Injected" not in evil, evil)
     assert_equal(body_of(evil), "ok")
     assert_true(missing.startswith("HTTP/1.1 404 Not Found"), missing)
 
@@ -894,11 +894,11 @@ def test_pipelined_mix_of_requests_in_any_pieces() raises:
     for r in results:
         var at = 0
         for want in ["a=1", "second", "hello", "b=22", "abc", "GET", "c=333"]:
-            var head_end = r.find("\r\n\r\n", at)
+            var head_end = r.find("\r\n\r\n", at).or_else(-1)
             assert_true(head_end >= 0, r)
-            var n_at = r.find("Content-Length: ", at)
+            var n_at = r.find("Content-Length: ", at).or_else(-1)
             assert_true(n_at >= 0 and n_at < head_end, r)
-            var n_end = r.find("\r\n", n_at)
+            var n_end = r.find("\r\n", n_at).or_else(-1)
             var n = atol(r[byte = n_at + 16 : n_end])
             assert_equal(String(r[byte = head_end + 4 : head_end + 4 + n]), want)
             at = head_end + 4 + n
@@ -910,7 +910,7 @@ def test_large_response() raises:
     var resp = run_exchange(server.port(), "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     server.stop()
     _ = server.join()
-    assert_true(resp.find("Content-Length: 100000\r\n") != -1)
+    assert_true("Content-Length: 100000\r\n" in resp)
     assert_equal(body_of(resp).byte_length(), 100_000)
 
 
@@ -960,7 +960,7 @@ __async def unhurried(port: Int, req: String, before_ms: Int, between_ms: Int) -
             continue
         buf_commit(buf, r.n)
         var text = buf_string(buf)
-        var end = text.find("\r\n\r\n")
+        var end = text.find("\r\n\r\n").or_else(-1)
         if end >= 0:
             head = 0 if text.startswith("HTTP/1.1 200 ") else -2
             body = text.byte_length() - end - 4
@@ -985,7 +985,7 @@ def test_a_timeout_too_long_for_the_clock_is_no_timeout() raises:
     # a millisecond or two less: a time already past, so the first wait that
     # had the timeout on it failed at once.) What shows it is what the client
     # is answered, not how long anything took.
-    for ms in [Int.MAX, 1 << 58, Int.MAX - 1]:
+    for ms in [Int.max, 1 << 58, Int.max - 1]:
         # A connection that sends nothing at first is kept, and answered when it does.
         var idle = ServerConfig.default()
         idle.idle_timeout_ms = ms
@@ -1073,7 +1073,7 @@ def dechunk(body: String) -> String:
     var out = String()
     var i = 0
     while True:
-        var eol = body.find("\r\n", i)
+        var eol = body.find("\r\n", i).or_else(-1)
         if eol < 0:
             return "BAD-CHUNKING"
         var size = 0
@@ -1095,8 +1095,8 @@ def test_streaming_response_chunked() raises:
     var ms = (now_ns_outside() - t0) // 1_000_000
     server.stop()
     _ = server.join()
-    assert_true(resp.find("Transfer-Encoding: chunked\r\n") != -1, resp)
-    assert_true(resp.find("Content-Length") == -1, resp)
+    assert_true("Transfer-Encoding: chunked\r\n" in resp, resp)
+    assert_true("Content-Length" not in resp, resp)
     assert_equal(dechunk(body_of(resp)), "head;t0;t1;t2;t3;")
     assert_true(ms >= 150, String("stream took only ", ms, " ms"))
 
@@ -1109,7 +1109,7 @@ def test_keepalive_continues_after_stream() raises:
     server.stop()
     _ = server.join()
     assert_equal(count(resp, "HTTP/1.1 200 OK"), 2)
-    assert_true(resp.find("0\r\n\r\nHTTP/1.1 200 OK") != -1, resp)
+    assert_true("0\r\n\r\nHTTP/1.1 200 OK" in resp, resp)
     assert_true(resp.endswith("GET"), resp)
 
 
@@ -1118,8 +1118,8 @@ def test_streaming_http10_close_delimited() raises:
     var resp = run_exchange(server.port(), "GET /stream HTTP/1.0\r\n\r\n")
     server.stop()
     _ = server.join()
-    assert_true(resp.find("Transfer-Encoding") == -1, resp)
-    assert_true(resp.find("Connection: close") != -1, resp)
+    assert_true("Transfer-Encoding" not in resp, resp)
+    assert_true("Connection: close" in resp, resp)
     assert_equal(body_of(resp), "head;t0;t1;t2;t3;")
 
 

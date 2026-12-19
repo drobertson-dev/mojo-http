@@ -241,11 +241,11 @@ struct _ServeArgs(Movable):
         self.app_drop = app_drop
         self.resolve = resolve
         self.workers = workers
-        var m = alloc(Layout[_CtlPool](count=workers))
+        var m = alloc(Layout[_CtlPool](length=workers))
         for i in range(workers):
             m.unsafe_ptr().unsafe_offset(i).unsafe_write(_CtlPool())
         self.pools = Int(m^.unsafe_leak())
-        var st = alloc(Layout[_Stats](count=workers))
+        var st = alloc(Layout[_Stats](length=workers))
         for i in range(workers):
             st.unsafe_ptr().unsafe_offset(i).unsafe_write(_Stats())
         self.stats = Int(st^.unsafe_leak())
@@ -289,9 +289,9 @@ def _stop_accepting(args: Int, worker: Int):
         # share (connections already in its backlog are refused).
         SharedListener(a[].own_fds[worker]).close()
         a[].own_fds[worker] = -1
-        _ = a[].accepting.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = a[].accepting.fetch_sub[ordering=Ordering.acquire_release](1)
         return
-    if a[].accepting.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+    if a[].accepting.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         SharedListener(a[].fd).close()
         a[].fd_closed = True
         if a[].unix_path.byte_length() > 0:
@@ -490,7 +490,7 @@ def _conns_closed_step(ctx: Int, resumed: Bool) -> Int:
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
-    var deadline = _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+    var deadline = _ArgsPtr(unsafe_from_address=cx[].args)[].drain_deadline.load[ordering=Ordering.acquire]()
     if deadline <= ex[].now():
         return ERR_TIMED_OUT
     cx[].watch = ex[].begin_wait()
@@ -657,7 +657,7 @@ def _shed(ctx: Int, need: Int, kernel: Bool, mut worth: Int, mut left: Int) -> I
         quic = sums[1]
     left += quic
     if count > 0:
-        _ = _StatsPtr(unsafe_from_address=cx[].stats)[].shed.fetch_add[ordering=Ordering.RELAXED](count)
+        _ = _StatsPtr(unsafe_from_address=cx[].stats)[].shed.fetch_add[ordering=Ordering.relaxed](count)
     return count
 
 
@@ -1339,7 +1339,7 @@ struct HttpServer(Movable):
         var a = _ArgsPtr(unsafe_from_address=self._args)
         var grace = grace_ms if grace_ms >= 0 else a[].config.shutdown_grace_ms
         var deadline = grace_deadline_ns(monotonic_ns(), grace)
-        var current = a[].drain_deadline.load[ordering=Ordering.ACQUIRE]()
+        var current = a[].drain_deadline.load[ordering=Ordering.acquire]()
         while deadline < current:
             if a[].drain_deadline.compare_exchange(current, deadline):
                 break
@@ -1362,17 +1362,17 @@ struct HttpServer(Movable):
         var closed = 0
         for i in range(p[].workers):
             var st = _StatsPtr(unsafe_from_address=p[].stats).unsafe_offset(i)
-            t.accepted += st[].accepted.load[ordering=Ordering.RELAXED]()
-            closed += st[].closed.load[ordering=Ordering.RELAXED]()
-            t.requests += st[].requests.load[ordering=Ordering.RELAXED]()
-            t.aborted += st[].aborted.load[ordering=Ordering.RELAXED]()
-            t.body_bytes += st[].body_bytes.load[ordering=Ordering.RELAXED]()
-            t.s1xx += st[].s1xx.load[ordering=Ordering.RELAXED]()
-            t.s2xx += st[].s2xx.load[ordering=Ordering.RELAXED]()
-            t.s3xx += st[].s3xx.load[ordering=Ordering.RELAXED]()
-            t.s4xx += st[].s4xx.load[ordering=Ordering.RELAXED]()
-            t.s5xx += st[].s5xx.load[ordering=Ordering.RELAXED]()
-            t.shed += st[].shed.load[ordering=Ordering.RELAXED]()
+            t.accepted += st[].accepted.load[ordering=Ordering.relaxed]()
+            closed += st[].closed.load[ordering=Ordering.relaxed]()
+            t.requests += st[].requests.load[ordering=Ordering.relaxed]()
+            t.aborted += st[].aborted.load[ordering=Ordering.relaxed]()
+            t.body_bytes += st[].body_bytes.load[ordering=Ordering.relaxed]()
+            t.s1xx += st[].s1xx.load[ordering=Ordering.relaxed]()
+            t.s2xx += st[].s2xx.load[ordering=Ordering.relaxed]()
+            t.s3xx += st[].s3xx.load[ordering=Ordering.relaxed]()
+            t.s4xx += st[].s4xx.load[ordering=Ordering.relaxed]()
+            t.s5xx += st[].s5xx.load[ordering=Ordering.relaxed]()
+            t.shed += st[].shed.load[ordering=Ordering.relaxed]()
         t.connections = t.accepted - closed
         return t
 
@@ -1405,11 +1405,11 @@ struct HttpServer(Movable):
         var pools = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=p[].pools)
         for i in range(p[].workers):
             pools.unsafe_offset(i).unsafe_deinit_pointee()
-        dealloc(ThinAllocation(unsafe_owned_ptr=pools).unsafe_with_layout(Layout[_CtlPool](count=p[].workers)))
+        dealloc(ThinAllocation(unsafe_owned_ptr=pools).unsafe_with_layout(Layout[_CtlPool](length=p[].workers)))
         var stats = _StatsPtr(unsafe_from_address=p[].stats)
         for i in range(p[].workers):
             stats.unsafe_offset(i).unsafe_deinit_pointee()
-        dealloc(ThinAllocation(unsafe_owned_ptr=stats).unsafe_with_layout(Layout[_Stats](count=p[].workers)))
+        dealloc(ThinAllocation(unsafe_owned_ptr=stats).unsafe_with_layout(Layout[_Stats](length=p[].workers)))
         if p[].share != 0:
             core_share_free(p[].share)
         p.unsafe_deinit_pointee()

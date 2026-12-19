@@ -155,7 +155,7 @@ def test_a_time_to_live_too_long_for_the_clock_is_kept() raises:
     # used to come round to no time at all or less, and the entry was gone at once.)
     var cache = MemoryCache(1000)
     var out = List[UInt8]()
-    for ttl in [Int.MAX, 1 << 58, Int.MAX - 1]:
+    for ttl in [Int.max, 1 << 58, Int.max - 1]:
         cache.set("kept", "x".as_bytes(), ttl)
         assert_true(cache.get("kept", out), String(ttl))
         cache.remove("kept")

@@ -210,7 +210,7 @@ def let_go(var call: GrpcClientCall):
 
 @no_inline
 def count_in(text: StringSpan) -> Int:
-    var at = text.find(": ")
+    var at = text.find(": ").or_else(-1)
     if at < 0:
         return -1
     try:

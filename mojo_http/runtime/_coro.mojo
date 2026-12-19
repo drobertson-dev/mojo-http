@@ -80,7 +80,7 @@ def adopt(
 
     Args:
         coro: The coroutine returned by calling an `__async def`.
-        result_slot: Address of uninitialized storage for `coro.type`.
+        result_slot: Address of uninitialized storage for `coro.T`.
         cb: Called with `payload` when the coroutine completes.
         payload: Opaque value handed to `cb` (the task record address).
 
@@ -88,7 +88,7 @@ def adopt(
         The frame address. The frame has not run yet.
     """
     coro._set_result_slot(
-        Pointer[coro.type, MutUntrackedOrigin](unsafe_from_address=result_slot)
+        Pointer[coro.T, MutUntrackedOrigin](unsafe_from_address=result_slot)
     )
     var ctx = coro._get_ctx[_Ctx]()
     ctx[].cb = cb
@@ -107,7 +107,7 @@ def adopt_raising(
     `Error` to `error_slot` instead of a result; check with `frame_raised`.
     """
     coro._set_result_slot(
-        Pointer[coro.type, MutUntrackedOrigin](unsafe_from_address=result_slot),
+        Pointer[coro.T, MutUntrackedOrigin](unsafe_from_address=result_slot),
         Pointer[Error, MutUntrackedOrigin](unsafe_from_address=error_slot),
     )
     var ctx = coro._get_ctx[_Ctx]()

@@ -43,7 +43,7 @@ __async def _park(w: WaiterPtr):
     @always_inline
     def body(hdl: AnyCoroutine) {var}:
         var ctx = Pointer[_ChildCtx, MutUntrackedOrigin](
-            _mlir_value=__mlir_op.`co.get_callback_ptr`[
+            kgen_pointer=__mlir_op.`co.get_callback_ptr`[
                 _type=__mlir_type[`!kgen.pointer<`, _ChildCtx, `>`]
             ](hdl)
         )
@@ -110,14 +110,14 @@ def opaque_resume(h: AnyCoroutine):
 
 @no_inline
 def opaque_alloc() -> Int:
-    var a = alloc(Layout[UInt8](count=64))
+    var a = alloc(Layout[UInt8](length=64))
     return Int(a^.unsafe_leak())
 
 
 @no_inline
 def opaque_free(p: Int):
     var ptr = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p)
-    dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](count=64)))
+    dealloc(ThinAllocation(unsafe_owned_ptr=ptr).unsafe_with_layout(Layout[UInt8](length=64)))
 
 
 __async def parker(n: Int, w: WaiterPtr) -> Int:

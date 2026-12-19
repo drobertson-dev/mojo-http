@@ -84,10 +84,10 @@ struct EventBuffer(Movable):
 
     def __init__(out self, bytes: Int):
         self._count = (bytes + 7) // 8
-        self._words = alloc(Layout[UInt64](count=self._count)).into_thin()
+        self._words = alloc(Layout[UInt64](length=self._count)).into_thin()
 
     def __deinit__(deinit self):
-        dealloc(self._words^.unsafe_with_layout(Layout[UInt64](count=self._count)))
+        dealloc(self._words^.unsafe_with_layout(Layout[UInt64](length=self._count)))
 
     @always_inline
     def addr(self) -> Int:

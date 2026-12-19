@@ -104,9 +104,9 @@ def parse_head_mode(
 
 
 def valid_head(
-    raw: StringSlice,
-    method: StringSlice,
-    path: StringSlice,
+    raw: StringSpan,
+    method: StringSpan,
+    path: StringSpan,
     framing: Int = BODY_NONE,
     length: Int = 0,
     keep: Bool = True,
@@ -152,7 +152,7 @@ def valid_head(
     _ = bytes^
 
 
-def bad_head(raw: StringSlice, error: Int, limits: Limits = Limits()) raises:
+def bad_head(raw: StringSpan, error: Int, limits: Limits = Limits()) raises:
     var bytes = String(raw)
     var address = Int(bytes.unsafe_ptr())
     var size = bytes.byte_length()
@@ -380,14 +380,14 @@ def test_head_limits_and_linear_scan() raises:
     var boundary = full.parse(address, bytes.byte_length()).consumed
     var exact = HeadParser(Limits(max_head=boundary))
     assert_equal(exact.parse(address, bytes.byte_length()).status, COMPLETE)
-    bad_head(StringSlice(bytes), ERR_HEAD_LIMIT, Limits(max_head=boundary - 1))
-    bad_head(StringSlice(bytes), ERR_LINE_LIMIT, Limits(max_line=4))
+    bad_head(StringSpan(bytes), ERR_HEAD_LIMIT, Limits(max_head=boundary - 1))
+    bad_head(StringSpan(bytes), ERR_LINE_LIMIT, Limits(max_line=4))
     bad_head(
         "GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\r\n",
         ERR_FIELD_LIMIT,
         Limits(max_fields=1),
     )
-    bad_head(StringSlice(bytes), ERR_LIMITS, Limits(max_fields=65))
+    bad_head(StringSpan(bytes), ERR_LIMITS, Limits(max_fields=65))
     var linear = HeadParser()
     for i in range(boundary + 1):
         _ = linear.parse(address, i)
@@ -400,7 +400,7 @@ def test_head_limits_and_linear_scan() raises:
     assert_equal(input.parse(address, 4).error, ERR_INPUT)
     # A retained prefix may move; earlier bytes must remain identical. Free the
     # first allocation after a partial header, then finish from a new address.
-    var prefix = alloc(Layout[UInt8](count=20))
+    var prefix = alloc(Layout[UInt8](length=20))
     var original = Pointer[UInt8, ImmUntrackedOrigin](
         unsafe_from_address=address
     )
@@ -496,8 +496,8 @@ def decode_body(
 
 
 def valid_body(
-    raw: StringSlice,
-    expected: StringSlice,
+    raw: StringSpan,
+    expected: StringSpan,
     consumed: Int,
     framing: Int = BODY_CHUNKED,
     body_length: Int = 0,
@@ -526,7 +526,7 @@ def valid_body(
     _ = bytes^
 
 
-def bad_body(raw: StringSlice, error: Int, limits: Limits = Limits()) raises:
+def bad_body(raw: StringSpan, error: Int, limits: Limits = Limits()) raises:
     var bytes = String(raw)
     for mode in range(4):
         var result = decode_mode(
@@ -553,7 +553,7 @@ def test_bodies() raises:
         '3 ; foo = "a\\"b";flag\r\nabc\r\n000; final=yes\r\nX-Checksum:'
         " 42\r\n\r\n"
     )
-    valid_body(StringSlice(extended), "abc", extended.byte_length())
+    valid_body(StringSpan(extended), "abc", extended.byte_length())
     var parser = BodyParser(BODY_LENGTH, 2)
     assert_equal(parser.finish().error, ERR_INCOMPLETE)
     parser.reset(BODY_NONE, 0)
@@ -720,7 +720,7 @@ def test_exact_allocation_boundaries() raises:
             unsafe_from_address=address
         )
         for size in range(1, length + 1):
-            var allocation = alloc(Layout[UInt8](count=size))
+            var allocation = alloc(Layout[UInt8](length=size))
             var pointer = allocation.unsafe_ptr()
             for i in range(size):
                 pointer[unsafe_offset=i] = original[unsafe_offset=i]

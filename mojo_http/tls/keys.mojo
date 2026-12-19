@@ -85,9 +85,10 @@ def hkdf_expand_label(
     for i in range(label.byte_length()):
         p[unsafe_offset=9 + i] = lb[i]
     p[unsafe_offset=3 + label_len] = UInt8(context_len)
-    var ctx = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=context)
-    for i in range(context_len):
-        p[unsafe_offset=4 + label_len + i] = ctx[unsafe_offset=i]
+    if context_len > 0:  # (no context comes as address 0, which is no pointer)
+        var ctx = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=context)
+        for i in range(context_len):
+            p[unsafe_offset=4 + label_len + i] = ctx[unsafe_offset=i]
     var ok = hkdf_expand(dst, length, s.digest, secret, s.hash_len, Int(p), 4 + label_len + context_len)
     _ = info^  # keep alive: the Int address does not extend its lifetime
     return ok

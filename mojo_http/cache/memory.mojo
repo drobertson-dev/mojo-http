@@ -76,7 +76,7 @@ def _lock(s: _ShardPtr):
     var spins = 0
     while True:
         var expected = 0
-        if s[].lock.compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, 1):
+        if s[].lock.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
             return
         spins += 1
         if spins > 64:
@@ -84,7 +84,7 @@ def _lock(s: _ShardPtr):
 
 
 def _unlock(s: _ShardPtr):
-    s[].lock.store[ordering=Ordering.RELEASE](0)
+    s[].lock.store[ordering=Ordering.release](0)
 
 
 def _mix(x: UInt64) -> UInt64:
@@ -150,11 +150,11 @@ struct MemoryCache(ImplicitlyCopyable):
 
     def __init__(out self, *, copy: Self):
         self._store = copy._store
-        _ = _StorePtr(unsafe_from_address=self._store)[].refs.fetch_add[ordering=Ordering.ACQUIRE_RELEASE](1)
+        _ = _StorePtr(unsafe_from_address=self._store)[].refs.fetch_add[ordering=Ordering.acquire_release](1)
 
     def __deinit__(deinit self):
         var p = _StorePtr(unsafe_from_address=self._store)
-        if p[].refs.fetch_sub[ordering=Ordering.ACQUIRE_RELEASE](1) == 1:
+        if p[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
             p.unsafe_deinit_pointee()
             dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_Store].single()))
 
