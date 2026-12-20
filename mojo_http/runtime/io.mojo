@@ -328,6 +328,19 @@ def src_at(addr: Int) -> SrcPtr:
     return SrcPtr(unsafe_from_address=addr)
 
 
+@always_inline
+def _drop_front(mut queue: List[Int], n: Int):
+    """Discard the first n items in place. Keep both the suffix and the
+    storage when the same queue is needed again on the next turn."""
+    var left = len(queue) - n
+    if left == 0:
+        queue.clear()
+        return
+    for j in range(left):
+        queue[j] = queue[j + n]
+    queue.shrink(left)
+
+
 comptime _OP_ORPHAN = 8
 """One last send on a closed source. gen is its deadline, or -1 once cancelled.
 The operation keeps its original sequence and buffer until completion."""
@@ -802,14 +815,7 @@ struct IoDriver(Movable):
                 else:
                     s[].rx_off += c
             if k > 0:
-                if k == len(s[].rx_q):
-                    s[].rx_q.clear()
-                else:
-                    # What's left moves down, in the list's own room.
-                    var rest = len(s[].rx_q) - k
-                    for j in range(rest):
-                        s[].rx_q[j] = s[].rx_q[j + k]
-                    s[].rx_q.shrink(rest)
+                _drop_front(s[].rx_q, k)
             return n
         if s[].rx_end != 1:
             return s[].rx_end
@@ -1304,18 +1310,19 @@ struct IoDriver(Movable):
     def _rearm(mut self, now: Bool = False):
         """Receives to arm again, and sends that found the submission queue
         full, armed and issued now (`now`: as `_tx_issue`'s)."""
-        if len(self.rx_retry) > 0:
-            var retry = List[Int]()
-            swap(retry, self.rx_retry)
-            for k in range(len(retry)):
-                var src = retry[k]
+        # Each queue may grow as we walk it. Visit just the original
+        # entries. Anything requeued after a full submission queue stays
+        # in order for the next pass.
+        var retry = len(self.rx_retry)
+        if retry > 0:
+            for k in range(retry):
+                var src = self.rx_retry[k]
                 var s = src_at(src)
                 if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_end == 1:
                     self._arm_recv(src)
+            _drop_front(self.rx_retry, retry)
         var kicked = len(self.tx_kick)
         if kicked > 0:
-            # In place (every send comes through here: the list keeps its storage).
-            # One that finds the submission queue full goes back on the end.
             for k in range(kicked):
                 var src = self.tx_kick[k]
                 var s = src_at(src)
@@ -1323,13 +1330,7 @@ struct IoDriver(Movable):
                 s[].tx_thru = 0
                 if s[].open and s[].uring and s[].tx_op == 0 and s[].tx_err == 0:
                     self._tx_issue(src, now)
-            if len(self.tx_kick) == kicked:
-                self.tx_kick.clear()
-            else:
-                var again = List[Int](capacity=len(self.tx_kick) - kicked)
-                for k in range(kicked, len(self.tx_kick)):
-                    again.append(self.tx_kick[k])
-                self.tx_kick = again^
+            _drop_front(self.tx_kick, kicked)
 
     def _rx_sweep(mut self):
         """Before the executor polls: ring buffers a source has held unread for

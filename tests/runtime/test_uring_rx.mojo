@@ -117,6 +117,43 @@ def test_a_reader_far_behind_stops_its_receive() raises:
     drop_ring(io)
 
 
+def test_retries_keep_just_the_unissued_work_in_order() raises:
+    var io = IoDriver()
+    driver_with_ring(io)
+    var r = _ring_at(io.ring)
+    var first = io._new_source(0, 0, True)
+    var last = io._new_source(0, 0, True)
+    var done = io._new_source(0, 0, True)
+    src_at(done)[].rx_end = 0
+    for src in [first, done, last]:
+        io.rx_retry.append(src)
+        if src != done:
+            src_at(src)[].tx_pend.append_str("pending")
+        io._tx_kick(src)
+    # No entries, even after a submit. Nothing was queued to the kernel.
+    var entries = r[].sq_entries
+    r[].sq_entries = 0
+    for _ in range(3):
+        io._rearm()
+        assert_equal(len(io.rx_retry), 2)
+        assert_equal(io.rx_retry[0], first)
+        assert_equal(io.rx_retry[1], last)
+        assert_equal(len(io.tx_kick), 2)
+        assert_equal(io.tx_kick[0], first)
+        assert_equal(io.tx_kick[1], last)
+        assert_equal(r[].queued, 0)
+    r[].sq_entries = entries
+    io._rearm()
+    assert_equal(r[].queued, 4)
+    assert_equal(len(io.rx_retry), 0)
+    assert_equal(len(io.tx_kick), 0)
+    for src in [first, last]:
+        assert_true(src_at(src)[].rx_op != 0 and src_at(src)[].tx_op != 0)
+    io._rearm()
+    assert_equal(r[].queued, 4)
+    drop_ring(io)
+
+
 def main() raises:
     var suite = TestSuite.discover_tests[__functions_in_module()]()
     comptime if not CompilationTarget.is_linux():
