@@ -9,7 +9,7 @@ from std.os import makedirs, remove, rmdir
 
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, Static, Stream
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.compress import _eligible, accepts_gzip, coding_q, compressible_type
+from mojo_http.http.compress import _eligible, _qualities, accepts_gzip, coding_q, compressible_type
 from mojo_http.http.response import ResponseFields
 from mojo_http.http.server import Conn
 from mojo_http.net import connect
@@ -398,6 +398,20 @@ def ae(text: StringSpan) -> Bool:
 
 def q(text: StringSpan, coding: StringSpan) -> Int:
     return coding_q(Int(text.unsafe_ptr()), text.byte_length(), coding)
+
+
+def test_qualities_together() raises:
+    var terms: List[String] = [
+        "", "br", " BR ;q=0.3", "br;q=0", "*", "*;q=0.02", "gzip", "GZIP;Q=1.000",
+        "gzip;q=0", "gzip;q=bad", "gzip;v=2; q=0.234", "x-gzip", "deflate",
+    ]
+    for a in terms:
+        for b in terms:
+            for c in terms:
+                var offer = String(a, ", ", b, ",", c)
+                var qb, qg = _qualities[True](Int(offer.unsafe_ptr()), offer.byte_length(), "br", "gzip")
+                assert_equal(qb, q(offer, "br"), offer)
+                assert_equal(qg, q(offer, "gzip"), offer)
 
 
 def ct(text: StringSpan) -> Bool:

@@ -137,9 +137,9 @@ from mojo_http.platform.fs import (
 )
 
 from .app import App, Endpoint, ResponseInfo
-from .buffer import ByteBuf, bytes_equal
-from .compress import coding_q
-from .parser import byte
+from .buffer import ByteBuf, bytes_equal, copy_bytes
+from .compress import _qualities
+from .parser import byte, sendable_value
 from .response import append_http_date
 from .server import Request, Response
 from .shared import shared_bytes, shared_new, shared_release, shared_retain
@@ -237,37 +237,36 @@ struct Static[A: App](App):
 
 # --------------------------------------------------------------- the cache
 
-comptime _META = 168
-"""A served file's block: these bytes about it, then its bytes (cached) or
-its canonical path (read from the disk for each response)."""
+# The block owns the file's fields and its contents together. First
+# these words, then the field lines, then the file bytes (or its
+# canonical path, when the file is opened for every request).
 comptime _M_OWNER = 0
-"""The `_Cache` that made the block."""
 comptime _M_FLAGS = 8
-comptime _M_CODING = 16
-comptime _M_TYPE = 24
-"""Content-Type: a static string's address, then its length."""
-comptime _M_TYPE_LEN = 32
+comptime _M_VALIDATORS = 16
+"""Length of the first two lines, ETag and Last-Modified."""
+comptime _M_COMMON = 24
+"""Length through the last field included on a 304."""
+comptime _M_LINES = 32
+"""Length of all the field lines, including type and any encoding."""
 comptime _M_SIZE = 40
 comptime _M_MTIME = 48
 comptime _M_MTIME_NS = 56
 comptime _M_INO = 64
 comptime _M_DATA = 72
-"""How many bytes follow the metadata."""
 comptime _M_ETAG_LEN = 80
-comptime _M_ETAG = 88
-"""The ETag's text (`_etag`, at most 37 bytes), made once when the block
-is, as the Last-Modified date's is: not for each response."""
-comptime _M_DATE = 128
-comptime _DATE_LEN = 29
-"""An IMF-fixdate's length."""
-comptime _M_ROOT = 160
-"""The length of the root the file was found under: that much of its
-canonical path, which a file read from the disk is held to each time it's
-opened."""
+comptime _M_ROOT = 88
+"""Length of the root prefix, checked again on an open from disk."""
+comptime _FIELDS = 96
+comptime _TAG_PREFIX = "ETag: "
+comptime _DATE_PREFIX = "\r\nLast-Modified: "
 comptime _F_BYTES = 1
 """The file's bytes follow (else its canonical path)."""
-comptime _F_VARY = 2
-"""Responses say `Vary: Accept-Encoding`."""
+
+
+@always_inline
+def _payload(block: Int) -> Int:
+    return _FIELDS + _get(block, _M_LINES)
+
 
 comptime _IDENTITY = 0
 comptime _BR = 1
@@ -690,13 +689,46 @@ struct _Cache(Movable):
             close_file(fd)
             self.unwatch(r)
             return False
+        # All field names and fixed values are literals. Check the
+        # variable bytes once, before this block can be selected.
+        var tag = _etag(info)
+        var date = ByteBuf(32)
+        append_http_date(date, info.mtime)
+        if (
+            not sendable_value(Int(tag.unsafe_ptr()), tag.byte_length())
+            or not sendable_value(date.read_ptr(), date.readable())
+            or not sendable_value(Int(type.unsafe_ptr()), type.byte_length())
+        ):
+            close_file(fd)
+            self.unwatch(r)
+            return False
+        var fields = ByteBuf(256)
+        fields.append_str(_TAG_PREFIX)
+        fields.append_str(tag)
+        fields.append_str(_DATE_PREFIX)
+        fields.append(date.read_ptr(), date.readable())
+        _ = date^
+        fields.append_str("\r\n")
+        var validators = fields.readable()
+        fields.append_str("Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\n")
+        if self.precompressed:
+            fields.append_str("Vary: Accept-Encoding\r\n")
+        var common = fields.readable()
+        fields.append_str("Content-Type: ")
+        fields.append(Int(type.unsafe_ptr()), type.byte_length())
+        fields.append_str("\r\n")
+        if coding == _BR:
+            fields.append_str("Content-Encoding: br\r\n")
+        elif coding == _GZIP:
+            fields.append_str("Content-Encoding: gzip\r\n")
+        var payload = _FIELDS + fields.readable()
         var keep = info.size <= self.file_max and self.used + info.size <= self.budget
         var b = 0
         if keep:
-            b = shared_new(_META + info.size)
+            b = shared_new(payload + info.size)
             var got = 0
             while got < info.size:
-                var n = pread(fd, shared_bytes(b) + _META + got, info.size - got, got)
+                var n = pread(fd, shared_bytes(b) + payload + got, info.size - got, got)
                 if n <= 0:
                     break
                 got += n
@@ -705,39 +737,26 @@ struct _Cache(Movable):
                 keep = False
         close_file(fd)
         if not keep:
-            b = shared_new(_META + canonical.byte_length())
+            b = shared_new(payload + canonical.byte_length())
             unsafe_memcpy(
-                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _META),
+                dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + payload),
                 src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(canonical.unsafe_ptr())),
                 count=canonical.byte_length(),
             )
         _put(b, _M_OWNER, self.owner)
-        _put(b, _M_FLAGS, (_F_BYTES if keep else 0) | (_F_VARY if self.precompressed else 0))
-        _put(b, _M_CODING, coding)
-        _put(b, _M_TYPE, Int(type.unsafe_ptr()))
-        _put(b, _M_TYPE_LEN, type.byte_length())
+        _put(b, _M_FLAGS, _F_BYTES if keep else 0)
+        _put(b, _M_VALIDATORS, validators)
+        _put(b, _M_COMMON, common)
+        _put(b, _M_LINES, fields.readable())
+        copy_bytes(shared_bytes(b) + _FIELDS, fields.read_ptr(), fields.readable())
+        _ = fields^
         _put(b, _M_SIZE, info.size)
         _put(b, _M_MTIME, info.mtime)
         _put(b, _M_MTIME_NS, info.mtime_ns)
         _put(b, _M_INO, info.ino)
         _put(b, _M_DATA, info.size if keep else canonical.byte_length())
         _put(b, _M_ROOT, root.byte_length())
-        var tag = _etag(info)
         _put(b, _M_ETAG_LEN, tag.byte_length())
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_ETAG),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(tag.unsafe_ptr())),
-            count=tag.byte_length(),
-        )
-        var date = ByteBuf(32)
-        append_http_date(date, info.mtime)
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(b) + _M_DATE),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=date.read_ptr()),
-            count=_DATE_LEN,
-        )
-        _ = tag^
-        _ = date^
         if keep:
             self.used += info.size
         self.reps[r].info = info
@@ -828,8 +847,7 @@ struct _Cache(Movable):
             var ae = req.header("accept-encoding")
             if ae.byte_length() > 0:
                 var p = Int(ae.unsafe_ptr())
-                var qb = coding_q(p, ae.byte_length(), "br")
-                var qg = coding_q(p, ae.byte_length(), "gzip")
+                var qb, qg = _qualities[True](p, ae.byte_length(), "br", "gzip")
                 if qb > 0 and qb >= qg and self.twin(i, root, _BR, gen):
                     block = self.reps[3 * i + _BR].block
                 elif qg > 0 and self.twin(i, root, _GZIP, gen):
@@ -1098,15 +1116,17 @@ def _parse_range(spec: StringSpan, size: Int, mut start: Int, mut end: Int) -> I
 
 
 @no_inline
-def _validators(req: Request, res: Response, block: Int, etag: StringSpan, last_modified: StringSpan) -> Bool:
-    """The fields every file response has, its validators among them;
-    whether the request's conditions make it a 304."""
-    res.header("ETag", etag)
-    res.header("Last-Modified", last_modified)
-    res.header("Accept-Ranges", "bytes")
-    res.header("X-Content-Type-Options", "nosniff")
-    if (_get(block, _M_FLAGS) & _F_VARY) != 0:
-        res.header("Vary", "Accept-Encoding")
+def _validators(
+    req: Request, res: Response, block: Int, etag: StringSpan, last_modified: StringSpan, changed: Bool = False,
+) -> Bool:
+    """Emit the fields shared with a 304. For a file that changed
+    between lookup and open, replace the two validators."""
+    var skip = 0
+    if changed:
+        res.header("ETag", etag)
+        res.header("Last-Modified", last_modified)
+        skip = _get(block, _M_VALIDATORS)
+    res._file_fields(shared_bytes(block) + _FIELDS + skip, _get(block, _M_COMMON) - skip)
     var cache = req.param("*static-cache")
     if cache.byte_length() > 0:
         res.header("Cache-Control", cache)
@@ -1126,7 +1146,7 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
     if (_get(block, _M_FLAGS) & _F_BYTES) == 0:
         # Opened again by its path, and held to the root again: the path was
         # inside it when the block was made, and this descriptor must be.
-        var path = _bytes_view(shared_bytes(block) + _META, _get(block, _M_DATA))
+        var path = _bytes_view(shared_bytes(block) + _payload(block), _get(block, _M_DATA))
         fd = open_read(path)
         if fd >= 0 and not descriptor_under(fd, path[byte = 0 : _get(block, _M_ROOT)]):
             close_file(fd)
@@ -1141,29 +1161,28 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
     var not_modified: Bool
     if same:
         # Made with the block: nothing to format, nothing allocated.
+        var lines = shared_bytes(block) + _FIELDS
+        var tag_len = _get(block, _M_ETAG_LEN)
+        var date_at = _TAG_PREFIX.byte_length() + tag_len + _DATE_PREFIX.byte_length()
         not_modified = _validators(
             req,
             res,
             block,
-            _bytes_view(shared_bytes(block) + _M_ETAG, _get(block, _M_ETAG_LEN)),
-            _bytes_view(shared_bytes(block) + _M_DATE, _DATE_LEN),
+            _bytes_view(lines + _TAG_PREFIX.byte_length(), tag_len),
+            _bytes_view(lines + date_at, _get(block, _M_VALIDATORS) - date_at - 2),
         )
     else:
         # Changed since it was found (a file served from the disk).
         var modified = ByteBuf(32)
         append_http_date(modified, info.mtime)
-        not_modified = _validators(req, res, block, _etag(info), modified.to_string())
+        not_modified = _validators(req, res, block, _etag(info), modified.to_string(), changed=True)
     if not_modified:
         if fd >= 0:
             close_file(fd)
         res.status(304)
         return _Plan(-1, 0, 0)
-    res.header("Content-Type", _bytes_view(_get(block, _M_TYPE), _get(block, _M_TYPE_LEN)))
-    var coding = _get(block, _M_CODING)
-    if coding == _BR:
-        res.header("Content-Encoding", "br")
-    elif coding == _GZIP:
-        res.header("Content-Encoding", "gzip")
+    var common = _get(block, _M_COMMON)
+    res._file_fields(shared_bytes(block) + _FIELDS + common, _get(block, _M_LINES) - common)
     var start = 0
     var end = info.size - 1
     var ranged = 0
@@ -1203,7 +1222,7 @@ def _serve_cached(req: Request, res: Response):
         return
     var plan = _prepare(req, res, block)
     if plan.source == _FROM_BLOCK:
-        res._shared_body(block, _META + plan.offset, plan.length)
+        res._shared_body(block, _payload(block) + plan.offset, plan.length)
 
 
 __async def _serve_file(req: Request, res: Response) -> Int:
@@ -1219,7 +1238,7 @@ __async def _serve_file(req: Request, res: Response) -> Int:
     if source == _FROM_BLOCK:
         # The request holds the block until it's over (`on_response`).
         while left > 0:
-            var n = __await res.send_shared(block, _META + offset, left)
+            var n = __await res.send_shared(block, _payload(block) + offset, left)
             if n <= 0:
                 return 1  # the client went away
             offset += n

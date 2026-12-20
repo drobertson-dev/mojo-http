@@ -146,9 +146,15 @@ def _q_value(p: Int, start: Int, end: Int) -> Int:
 
 
 def coding_q(p: Int, n: Int, coding: StringSpan) -> Int:
+    """A coding's quality, in thousandths."""
+    return _qualities[False](p, n, coding, "")[0]
+
+
+def _qualities[pair: Bool](p: Int, n: Int, coding: StringSpan, other: StringSpan) -> Tuple[Int, Int]:
     """How much an `Accept-Encoding` value wants `coding` (RFC 9110 12.5.3),
     in thousandths: its own q, else `*`'s, else 0."""
     var named = -1
+    var second = -1
     var star = -1
     var i = 0
     while i < n:
@@ -164,11 +170,12 @@ def coding_q(p: Int, n: Int, coding: StringSpan) -> Int:
         var nl = name_end - start
         if nl == coding.byte_length() and eq_ignore_case(p + start, nl, coding):
             named = _q_value(p, name_end, end)
+        elif pair and nl == other.byte_length() and eq_ignore_case(p + start, nl, other):
+            second = _q_value(p, name_end, end)
         elif nl == 1 and _b(p + start) == 42:  # *
             star = _q_value(p, name_end, end)
-    if named >= 0:
-        return named
-    return max(star, 0)
+    var fallback = max(star, 0)
+    return (named if named >= 0 else fallback, second if second >= 0 else fallback)
 
 
 def accepts_gzip(p: Int, n: Int) -> Bool:

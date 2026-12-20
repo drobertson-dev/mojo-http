@@ -1057,6 +1057,18 @@ struct Response(TrivialRegisterPassable):
             return
         c[].resp_headers.append_field(Int(name.unsafe_ptr()), name.byte_length(), vp, vn)
 
+    def _file_fields(self, lines: Int, n: Int):
+        """The static handler's field lines, checked when the file
+        block is made. Like header(), subject to the whole head limit."""
+        var a = self._open()
+        if a == 0:
+            return
+        var c = _conn(a)
+        if c[].resp_headers.readable() + n > _MAX_RESPONSE_FIELDS:
+            c[].resp_overflow = True
+            return
+        c[].resp_headers.append(lines, n)
+
     def trailer(self, name: StringSpan, value: StringSpan):
         """Add a field to send after the body: HTTP/2's and HTTP/3's
         trailing HEADERS, HTTP/1.1's last chunk (a buffered body is sent

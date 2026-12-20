@@ -880,6 +880,59 @@ def test_replaced_files_are_freed() raises:
     assert_true(grew < 8 * 1024 * 1024, String("peak RSS grew ", grew, " bytes"))
 
 
+def test_file_fields_count_toward_the_response_limit() raises:
+    # Leave room for the common fields including Cache-Control. The
+    # Content-Type added only to the complete response tips it over.
+    setup()
+    var policy = "x" * (64 * 1024 - 160)
+    var site = Static(Router(), ROOT, cache_control=policy)
+    var server = HttpServer.start(site^, "127.0.0.1", 0, workers=1)
+    var p = server.port()
+    var same = get(p, req("GET", "/a.txt", "If-None-Match: *\r\n"))
+    var full = get(p, req("HEAD", "/a.txt"))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_true(same.head.startswith("HTTP/1.1 304 "))
+    assert_equal(same.field("Cache-Control"), policy)
+    assert_true(full.head.startswith("HTTP/1.1 500 "))
+
+
+def test_replacing_a_twin_replaces_its_fields() raises:
+    setup()
+    write_file(ROOT + "/entry.css", "body {}")
+    write_file(ROOT + "/entry.css.gz", "first")
+    var server = start_precompressed()
+    var p = server.port()
+    var ae = String("Accept-Encoding: *;q=0.1, gzip\r\n")
+    var first = get(p, req("GET", "/entry.css", ae))
+    var tag = first.field("ETag")
+    var condition = String(ae, "If-None-Match: ", tag, "\r\n")
+    var same = get(p, req("GET", "/entry.css", condition))
+    write_file(ROOT + "/entry.css.gz", "replacement")
+    var changed = get(p, req("GET", "/entry.css", condition))
+    var head = get(p, req("HEAD", "/entry.css", ae))
+    server.stop()
+    _ = server.join()
+    remove(ROOT + "/entry.css.gz")
+    remove(ROOT + "/entry.css")
+    teardown()
+    assert_equal(first.text(), "first")
+    assert_true(same.head.startswith("HTTP/1.1 304 "), same.head)
+    assert_equal(same.field("ETag"), tag)
+    assert_equal(same.field("Vary"), "Accept-Encoding")
+    assert_equal(same.field("Content-Type"), "MISSING")
+    assert_equal(same.field("Content-Encoding"), "MISSING")
+    assert_equal(changed.text(), "replacement")
+    assert_true(changed.field("ETag") != tag)
+    assert_equal(changed.field("Content-Length"), "11")
+    assert_equal(changed.field("Content-Type"), first.field("Content-Type"))
+    assert_equal(changed.field("Content-Encoding"), "gzip")
+    assert_equal(head.field("Content-Length"), "11")
+    assert_equal(head.field("ETag"), changed.field("ETag"))
+    assert_equal(len(head.body), 0)
+
+
 def test_precompressed_twins() raises:
     """`precompressed=True`: the twin the client's Accept-Encoding prefers
     (brotli on a tie), with the original's type, its own validators and
