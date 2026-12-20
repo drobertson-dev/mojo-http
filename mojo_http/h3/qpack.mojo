@@ -19,7 +19,19 @@ referenced, the rest literal, each string Huffman-coded (HPACK's code)
 when that is shorter.
 """
 
-from mojo_http.h2.hpack import HpackTables, append_prefixed_int, append_string_literal, prefixed_int
+from mojo_http.h2.hpack import (
+    PSEUDO_METHOD,
+    PSEUDO_PATH,
+    PSEUDO_SCHEME,
+    PSEUDO_AUTHORITY,
+    INDEXED_METHOD,
+    INDEXED_SCHEME,
+    INDEXED_PATH,
+    HpackTables,
+    append_prefixed_int,
+    append_string_literal,
+    prefixed_int,
+)
 from mojo_http.http.ascii import same_ascii
 from mojo_http.http.buffer import ByteBuf, bytes_equal
 
@@ -325,6 +337,7 @@ struct QpackTables(Movable):
             return False
         return bytes_equal(self.base + self.info[3 * a], self.base + self.info[3 * b], n)
 
+    @always_inline
     def entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
         name = self.base + self.info[3 * index]
         name_len = self.info[3 * index + 1]
@@ -378,10 +391,24 @@ def _string(t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut out: 
 
 
 @always_inline
-def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
+def _pseudo[indexed: Bool](index: Int) -> Int:
+    """QPACK static indices 0, 1 and 15 through 23. A literal uses just the name."""
+    if index == 0:
+        return PSEUDO_AUTHORITY
+    if index == 1:
+        return INDEXED_PATH if indexed else PSEUDO_PATH
+    if index < 22:
+        return INDEXED_METHOD if indexed else PSEUDO_METHOD
+    return INDEXED_SCHEME if indexed else PSEUDO_SCHEME
+
+
+@always_inline
+def qpack_decode[request: Bool = False](t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
     """Decode the field section at `p` (`n` bytes): field bytes onto `out`,
-    four Ints per field onto `fields` (offsets from `out`'s base). QPACK_OK,
-    QPACK_TOO_LARGE, or QPACK_DECOMPRESSION_FAILED."""
+    four Ints per field onto `fields` (offsets from `out`'s base). As in
+    HPACK, `request` lets `build_request_head` recognize a pseudo-header
+    by a negative name offset. Returns QPACK_OK, QPACK_TOO_LARGE, or
+    QPACK_DECOMPRESSION_FAILED."""
     var pos = 0
     var ric = 0
     var delta = 0
@@ -404,9 +431,12 @@ def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: L
             var sn = 0
             var sv = 0
             t.entry(index, sn, name_len, sv, value_len)
-            name_off = out.end
-            out.reserve(name_len + value_len)
-            out.append(sn, name_len)
+            if request and (index <= 1 or 15 <= index <= 23):
+                name_off = _pseudo[True](index)
+            else:
+                name_off = out.end
+                out.reserve(name_len + value_len)
+                out.append(sn, name_len)
             value_off = out.end
             out.append(sv, value_len)
         elif (first & 0xC0) == 0x40:
@@ -417,8 +447,11 @@ def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: L
             var sv = 0
             var svl = 0
             t.entry(index, sn, name_len, sv, svl)
-            name_off = out.end
-            out.append(sn, name_len)
+            if request and (index <= 1 or 15 <= index <= 23):
+                name_off = _pseudo[False](index)
+            else:
+                name_off = out.end
+                out.append(sn, name_len)
             value_off = out.end
             if not _string(t, p, n, pos, 7, out):
                 return QPACK_DECOMPRESSION_FAILED

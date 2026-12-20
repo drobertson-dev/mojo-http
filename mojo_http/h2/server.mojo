@@ -158,6 +158,14 @@ from .frame import (
 )
 from .frame import COMPRESSION_ERROR as H2_COMPRESSION_ERROR
 from .hpack import (
+    PSEUDO_METHOD,
+    PSEUDO_PATH,
+    PSEUDO_SCHEME,
+    PSEUDO_AUTHORITY,
+    INDEXED_METHOD,
+    INDEXED_SCHEME,
+    INDEXED_PATH,
+    PSEUDO_PROTOCOL,
     COMPRESSION_ERROR,
     HPACK_OK,
     LIST_ABUSIVE,
@@ -1060,6 +1068,21 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     return ok
 
 
+def _literal_pseudo(p: Int, n: Int) -> Int:
+    """The same identifiers as the decoders use for static names, or 0."""
+    if _eq(p, n, ":method"):
+        return PSEUDO_METHOD
+    if _eq(p, n, ":path"):
+        return PSEUDO_PATH
+    if _eq(p, n, ":scheme"):
+        return PSEUDO_SCHEME
+    if _eq(p, n, ":authority"):
+        return PSEUDO_AUTHORITY
+    if _eq(p, n, ":protocol"):
+        return PSEUDO_PROTOCOL
+    return 0
+
+
 def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http3: Bool = False) -> Bool:
     """A request's decoded fields (bytes in the context's inbuf, four Ints
     each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
@@ -1100,30 +1123,34 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http
         var nl = f[unsafe_offset=4 * k + 1]
         var vo = f[unsafe_offset=4 * k + 2]
         var vl = f[unsafe_offset=4 * k + 3]
-        if nl > 0 and _b(base + no) == 0x3A:
+        if no < 0 or (nl > 0 and _b(base + no) == 0x3A):
+            # Static names and literal names share ordering, duplicate
+            # and value checks. An indexed method or scheme has a
+            # known token or ASCII scheme from the RFC table.
+            var kind = no if no < 0 else _literal_pseudo(base + no, nl)
             if first_regular != nf:
                 return False  # pseudo-header after a regular field
             # is_token, target_valid and host_valid already require
             # ASCII. Only scheme and protocol need a separate UTF-8 pass.
-            if _eq(base + no, nl, ":method"):
+            if kind == PSEUDO_METHOD or kind == INDEXED_METHOD:
                 # A token, as an HTTP/1.1 request line holds (RFC 9110 9.1):
                 # whatever forwards this request writes it into one.
-                if method >= 0 or not is_token(base + vo, vl):
+                if method >= 0 or (kind != INDEXED_METHOD and not is_token(base + vo, vl)):
                     return False
                 method = k
-            elif _eq(base + no, nl, ":path"):
+            elif kind == PSEUDO_PATH or kind == INDEXED_PATH:
                 if path >= 0 or vl == 0:
                     return False
                 path = k
-            elif _eq(base + no, nl, ":scheme"):
-                if scheme >= 0 or not utf8_valid(base + vo, vl):
+            elif kind == PSEUDO_SCHEME or kind == INDEXED_SCHEME:
+                if scheme >= 0 or (kind != INDEXED_SCHEME and not utf8_valid(base + vo, vl)):
                     return False
                 scheme = k
-            elif _eq(base + no, nl, ":authority"):
+            elif kind == PSEUDO_AUTHORITY:
                 if authority >= 0 or not host_valid(base + vo, vl):
                     return False
                 authority = k
-            elif _eq(base + no, nl, ":protocol"):
+            elif kind == PSEUDO_PROTOCOL:
                 if protocol >= 0 or vl == 0 or not utf8_valid(base + vo, vl):
                     return False
                 protocol = k
@@ -1320,7 +1347,7 @@ def _decode_head(h: H2Ptr, i: Int, end_stream: Bool, bad_dep: Bool, blk: Int, n:
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
     h[].fields.clear()
-    var code = h[].dec.decode(_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
+    var code = h[].dec.decode[True](_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
     if end_stream:
         s[].state = _RESPONDING
         s[].deadline = -1

@@ -3,7 +3,9 @@
 Decoding turns a header block into field bytes appended to a `ByteBuf`, with
 4 ints per field (name offset, name length, value offset, value length, from
 the buffer's base: the layout of `RequestHead.headers`), and no allocation
-per field. The dynamic table keeps its entries' bytes in one buffer, oldest
+per field. For the server's request heads only, a negative name offset
+identifies a pseudo-header whose name was in the static table.
+The dynamic table keeps its entries' bytes in one buffer, oldest
 first, compacted when the end is reached; eviction drops from the front.
 Huffman strings decode a byte at a time with a state table built
 from the RFC's code (tables.mojo), once per process.
@@ -324,6 +326,33 @@ def _hex(c: Int) -> Int:
     return c - 48 if c <= 57 else c - 87
 
 
+# HPACK and QPACK can identify request pseudo-headers directly from
+# their static tables. Use the name offset for this while building the
+# request head. Values still belong to the request and both lengths
+# still count towards its size. INDEXED means the value was static too.
+# These markers never appear in RequestHead.headers or in trailers.
+comptime PSEUDO_METHOD = -1
+comptime PSEUDO_PATH = -2
+comptime PSEUDO_SCHEME = -3
+comptime PSEUDO_AUTHORITY = -4
+comptime INDEXED_METHOD = -5
+comptime INDEXED_SCHEME = -6
+comptime INDEXED_PATH = -7
+comptime PSEUDO_PROTOCOL = -8  # classified from a literal name
+
+
+@always_inline
+def _pseudo[indexed: Bool](index: Int) -> Int:
+    """HPACK static indices 1 through 7. A literal uses just the name."""
+    if index == 1:
+        return PSEUDO_AUTHORITY
+    if index < 4:
+        return INDEXED_METHOD if indexed else PSEUDO_METHOD
+    if index < 6:
+        return INDEXED_PATH if indexed else PSEUDO_PATH
+    return INDEXED_SCHEME if indexed else PSEUDO_SCHEME
+
+
 struct HpackDecoder(Movable):
     """One connection's decoding state: the dynamic table."""
 
@@ -436,12 +465,15 @@ struct HpackDecoder(Movable):
         pos += length
         return True
 
-    def decode(
+    def decode[request: Bool = False](
         mut self, t: HpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int
     ) -> Int:
         """Decode the header block at `p` (n bytes): field bytes onto `out`,
         4 ints per field onto `fields` (offsets from `out`'s base, so `out`
         must have no consumed bytes: growing it would compact them away).
+        With `request`, a pseudo-header can have a negative name offset
+        for `build_request_head`. An incremental literal always needs
+        the name bytes for the dynamic table.
         HPACK_OK, LIST_TOO_LARGE (consistent; over `max_list`, measured as
         RFC 9113 does: name + value + 32 per field), LIST_ABUSIVE or
         COMPRESSION_ERROR."""
@@ -476,6 +508,10 @@ struct HpackDecoder(Movable):
                     # Dynamic entries store the name immediately before
                     # the value, so the two can go in as one span.
                     out.append(name, name_len + value_len)
+                elif request and index <= 7:
+                    name_off = _pseudo[True](index)
+                    value_off = out.end
+                    out.append(value, value_len)
                 else:
                     out.reserve(name_len + value_len)
                     out.append(name, name_len)
@@ -490,10 +526,14 @@ struct HpackDecoder(Movable):
                     var value = 0
                     if not self._lookup(t, index, name, name_len, value, value_len):
                         return COMPRESSION_ERROR
-                    out.append(name, name_len)
-                elif not self._string(t, p, n, pos, out):
-                    return COMPRESSION_ERROR
-                name_len = out.end - name_off
+                    if request and index <= 7 and not incremental:
+                        name_off = _pseudo[False](index)
+                    else:
+                        out.append(name, name_len)
+                else:
+                    if not self._string(t, p, n, pos, out):
+                        return COMPRESSION_ERROR
+                    name_len = out.end - name_off
                 value_off = out.end
                 if not self._string(t, p, n, pos, out):
                     return COMPRESSION_ERROR

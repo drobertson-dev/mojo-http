@@ -793,7 +793,7 @@ def _on_headers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
     hs[].ctx = _ctx_get(env, Int(hs), q[].peer)
     var sc = _conn(hs[].ctx)
     h[].fields.clear()
-    var code = qpack_decode(_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), sc[].inbuf, h[].fields, cx[].config.max_head)
+    var code = qpack_decode[True](_tables(cx)[], hs[].block.read_ptr(), hs[].block.readable(), sc[].inbuf, h[].fields, cx[].config.max_head)
     hs[].block.clear()
     hs[].headers_done = True
     if code == QPACK_DECOMPRESSION_FAILED:
