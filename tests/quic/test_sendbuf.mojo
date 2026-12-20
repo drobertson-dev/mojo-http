@@ -62,6 +62,51 @@ def test_lost_after_partly_acked() raises:
     assert_equal(chunk(s, 100), "")
 
 
+def test_a_frame_needs_credit_only_for_new_bytes() raises:
+    var s = SendBuffer()
+    write(s, "abcdefghij")
+    var off = 0
+    var lost = False
+    # Stream credit, then connection credit, limits the new data.
+    assert_equal(s._frame_range(4, 10, off, lost), 4)
+    assert_equal(off, 0)
+    assert_false(lost)
+    s._sent_frame(off, 4, False, lost)
+    assert_equal(s._frame_range(10, 2, off, lost), 2)
+    assert_equal(off, 4)
+    s._sent_frame(off, 2, False, lost)
+    assert_equal(s._frame_range(6, 4, off, lost), -1)
+    assert_equal(s._frame_range(10, 0, off, lost), -1)
+
+    # With both limits exhausted, retry a lost range over two frames.
+    s.on_lost(1, 5, False)
+    assert_equal(s._frame_range(6, 0, off, lost), 5)
+    assert_equal(off, 1)
+    assert_true(lost)
+    s._sent_frame(off, 3, False, lost)
+    assert_equal(s._frame_range(6, 0, off, lost), 2)
+    assert_equal(off, 4)
+    assert_true(lost)
+    s._sent_frame(off, 2, False, lost)
+    assert_equal(s._frame_range(6, 0, off, lost), -1)
+    assert_equal(s._frame_range(10, 4, off, lost), 4)
+    assert_equal(off, 6)
+    assert_false(lost)
+    s._sent_frame(off, 4, False, lost)
+
+    # An empty FIN and a lost FIN both go through at zero credit.
+    s.finish()
+    for attempt in range(2):
+        if attempt > 0:
+            s.on_lost(10, 0, True)
+        assert_equal(s._frame_range(10, 0, off, lost), 0)
+        assert_equal(off, 10)
+        assert_false(lost)
+        s._sent_frame(off, 0, True, lost)
+        assert_equal(s._frame_range(10, 0, off, lost), -1)
+
+
+
 def test_fin_alone() raises:
     var s = SendBuffer()
     write(s, "xy")

@@ -168,22 +168,33 @@ struct SendBuffer(Movable):
         return self.pieces[k] + self.pieces[k + 1] - offset
 
     @always_inline
+    def _frame_range(self, limit: Int, credit: Int, mut offset: Int, mut lost: Bool) -> Int:
+        """Bytes available for one frame before the packet size limit.
+        -1 if blocked or empty, 0 for FIN alone. Only new bytes count
+        against the stream limit and the remaining connection credit."""
+        lost = not self.lost.is_empty()
+        if lost:
+            offset = self.lost.start(0)
+            return self.lost.end(0) - offset
+        if self.next_new < self.end:
+            offset = self.next_new
+            var n = min(min(self.end, limit) - offset, credit)
+            return n if n > 0 else -1
+        if self.fin and not self.fin_sent:
+            offset = self.end
+            return 0
+        return -1
+
+    @always_inline
     def next_range(self, room: Int, mut offset: Int, mut length: Int) -> Bool:
         """A range of stream offsets for one frame, independent of the
         storage holding those bytes. Lost data goes before new data."""
-        if not self.lost.is_empty():
-            offset = self.lost.start(0)
-            length = min(self.lost.end(0) - offset, room)
-            return length > 0
-        if self.next_new < self.end:
-            offset = self.next_new
-            length = min(self.end - self.next_new, room)
-            return length > 0
-        if self.fin and not self.fin_sent:
-            offset = self.end
-            length = 0
-            return True
-        return False
+        var lost = False
+        var n = self._frame_range(self.end, self.end, offset, lost)
+        if n < 0:
+            return False
+        length = min(n, room) if n > 0 else 0
+        return length > 0 or n == 0
 
     def next_chunk(self, room: Int, mut offset: Int, mut length: Int) -> Bool:
         """As `next_range`, limited to one contiguous run at `at(offset)`."""
@@ -213,13 +224,19 @@ struct SendBuffer(Movable):
         """Whether the chunk [offset, offset + length) should carry FIN."""
         return self.fin and offset + length == self.end
 
-    def sent(mut self, offset: Int, length: Int):
-        """The chunk went out (in a packet that recovery now tracks)."""
-        if not self.lost.is_empty():
+    @always_inline
+    def _sent_frame(mut self, offset: Int, length: Int, fin: Bool, lost: Bool):
+        """Mark the selected range sent. A retransmission can only
+        cover bytes already counted against flow control."""
+        if lost:
             self.lost.remove(offset, offset + length)
         self.next_new = max(self.next_new, offset + length)
-        if self.fin_with(offset, length):
+        if fin:
             self.fin_sent = True
+
+    def sent(mut self, offset: Int, length: Int):
+        """The chunk went out (in a packet that recovery now tracks)."""
+        self._sent_frame(offset, length, self.fin_with(offset, length), not self.lost.is_empty())
 
     def on_acked(mut self, offset: Int, length: Int, fin: Bool):
         """A chunk's packet was acknowledged: its bytes needn't be kept."""
