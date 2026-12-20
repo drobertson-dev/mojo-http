@@ -2011,7 +2011,32 @@ def _answers(resp: String) raises -> List[String]:
         at = b + n
 
 
-def test_a_router_remembers_without_mixing_answers_up() raises:
+def test_router_preserves_registration_order() raises:
+    # The literal and wildcard chains interleave. The fallback, a
+    # parameter and a rest can all have the same first segment.
+    var r = Router()
+    r.get("/fixed", _get_a)
+    r.get("/a/*rest", _rest)
+    r.get("/:id", _item)
+    r.get("/other", _put_a)
+    r.get("/:a/p/:b", _pair)
+    r.get("/other/p/y", _put_a)
+    r.get("/other/*rest", _rest)
+    r.get("/*rest", _post_a)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var req = String()
+    for path in ["/fixed", "/other", "/a", "/a/b", "/other/p/y", "/other/z", "/", "/else/y"]:
+        req += String("GET ", path, " HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "GET /fixed HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    var got = _answers(resp)
+    var want: List[String] = ["get a", "other", "[]", "[b]", "other+y", "[z]", "post a", "post a", "get a"]
+    assert_equal(got, want)
+
+
+def test_router_repeated_paths_and_parameters() raises:
     var r = Router()
     r.get("/a", _get_a)
     r.post("/a", _post_a)
@@ -2025,7 +2050,6 @@ def test_a_router_remembers_without_mixing_answers_up() raises:
     var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
     var req = String()
     var want = List[String]()
-    # Twice over, so that the second time round comes from what it remembers.
     for _ in range(2):
         for i in range(6):
             req += "GET /a HTTP/1.1\r\nHost: t\r\n\r\n"
@@ -2036,15 +2060,14 @@ def test_a_router_remembers_without_mixing_answers_up() raises:
             want.append("put a")
             req += String("GET /items/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String(i))
-            # Parameters come from where they are in this request's path: two (their
-            # places are remembered), three (the pattern is walked again), the rest.
+            # Parameters of different lengths, including a rest segment.
             req += String("GET /u/x", i, "/p/y", i * 7, " HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String("x", i, "+y", i * 7))
             req += String("GET /t/", i, "/bb/c", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String(i, "+bb+c", i))
             req += String("GET /f/d", i, "/e HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String("[d", i, "/e]"))
-        # More paths than it has room for: each answer is still its own.
+        # Repeated route with a different parameter each time.
         for i in range(40):
             req += String("GET /twice/", i, " HTTP/1.1\r\nHost: t\r\n\r\n")
             want.append(String(i * 2))
