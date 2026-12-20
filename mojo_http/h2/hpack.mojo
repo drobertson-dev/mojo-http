@@ -668,6 +668,7 @@ struct HpackEncoder(Movable):
         self.update_low = -1
         self.update_to = -1
 
+    @always_inline
     def field(
         mut self,
         mut out: ByteBuf,
@@ -689,11 +690,29 @@ struct HpackEncoder(Movable):
                 append_string_literal(out, t, name, name_len, 7, 0, True)
             append_string_literal(out, t, value, value_len, 7, 0, False)
             return
+        # Equal-length values are common. Sample one byte to separate them,
+        # then verify the complete name and value against a live entry.
         var bucket = (name_len * 5 + value_len) & 31
+        if value_len > 0:
+            bucket = (bucket ^ _b(value + (value_len >> 1))) & 31
         var delta = self.inserted - self.direct[bucket] + 1
         if delta <= self.count and self._matches(self._slot(delta), name, name_len, value, value_len):
             append_prefixed_int(out, STATIC_ENTRIES + delta, 7, 0x80)
             return
+        self._field_after_miss(out, t, name, name_len, value, value_len, static_name, bucket)
+
+    @no_inline
+    def _field_after_miss(
+        mut self,
+        mut out: ByteBuf,
+        t: HpackTables,
+        name: Int,
+        name_len: Int,
+        value: Int,
+        value_len: Int,
+        static_name: Int,
+        bucket: Int,
+    ):
         # Sent before? The index finds the entry by (name, value) without
         # scanning the table (most fields a response repeats, and most it
         # doesn't, like a file's ETag, decided in one probe or a few).

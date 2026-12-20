@@ -358,6 +358,41 @@ def test_encoder_dynamic_table() raises:
     _ = second^
 
 
+def test_encoder_first_probe_collisions_and_eviction() raises:
+    var t = HpackTables()
+    var e = HpackEncoder()
+    var d = HpackDecoder()
+    # Equal lengths and the same byte in the middle give one bucket.
+    # Distinct values and names must still produce distinct entries.
+    var names: List[String] = ["X-Test", "x-test", "x-next", "X-TEST"]
+    var values: List[String] = ["abc", "xbc", "abc", "abc"]
+    var want = "x-test: abc\nx-test: xbc\nx-next: abc\nx-test: abc\n"
+    assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
+    assert_equal(e.count, 3)
+    var again = enc_block(e, t, names, values)
+    assert_equal(again.readable(), 4)
+    assert_equal(dec_block(d, t, again), want)
+    _ = again^
+
+    var secret: List[String] = ["CoOkIe"]
+    var text: List[String] = ["abc"]
+    for _ in range(2):
+        var block = enc_block(e, t, secret, text)
+        var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=block.read_ptr())
+        assert_equal(Int(p[]) & 0xF0, 0x10)
+        assert_equal(dec_block(d, t, block), "cookie: abc\n")
+        assert_equal(e.count, 3)
+        _ = block^
+
+    e.set_peer_limit(0)
+    assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
+    assert_equal(e.count, 0)
+    e.set_peer_limit(4096)
+    assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
+    assert_equal(e.count, 3)
+    assert_equal(e.used, d.used)
+
+
 def test_encoder_wrap_and_case_folding() raises:
     # A small dynamic table. Fill, wrap the ring many times, shrink, grow
     # and reindex. The same field with different ASCII case must hit even
