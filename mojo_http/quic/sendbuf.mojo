@@ -17,10 +17,11 @@ Bytes can also come from a shared block (`write_shared`, a cached file's:
 mojo_http/http/shared.mojo): the buffer keeps a reference to the block, not
 a copy, until those bytes are acknowledged. Then the stream's bytes are
 `pieces`, each in `buf` or in a block, and a chunk never spans two
-(`contiguous`), so `at` always gives one run of bytes.
+(`contiguous`), so `at` always gives one run of bytes. A frame may span
+several pieces when copied with `copy_range`.
 """
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 
 from .ranges import RangeSet
@@ -146,11 +147,14 @@ struct SendBuffer(Movable):
         return k
 
     def at(self, offset: Int) -> Int:
-        """The address of the byte at stream offset `offset` (kept); the
-        run from it is `contiguous(offset)` long."""
+        """The address of the byte at stream offset `offset` (kept). The
+        run from it is `contiguous(offset)` bytes long."""
         if len(self.pieces) == 0:
             return self.buf.read_ptr() + (offset - self.base)
-        var k = self._piece(offset)
+        return self._piece_address(self._piece(offset), offset)
+
+    @always_inline
+    def _piece_address(self, k: Int, offset: Int) -> Int:
         var into = offset - self.pieces[k]
         if self.pieces[k + 2] == _BLOCK:
             return shared_bytes(self.pieces[k + 3]) + self.pieces[k + 4] + into
@@ -163,23 +167,47 @@ struct SendBuffer(Movable):
         var k = self._piece(offset)
         return self.pieces[k] + self.pieces[k + 1] - offset
 
-    def next_chunk(mut self, room: Int, mut offset: Int, mut length: Int) -> Bool:
-        """What to send next, at most `room` bytes and within one run
-        (`contiguous`): lost bytes first, then new ones. False if there's
-        nothing (a FIN alone gives a 0-length chunk at the end)."""
+    @always_inline
+    def next_range(self, room: Int, mut offset: Int, mut length: Int) -> Bool:
+        """A range of stream offsets for one frame, independent of the
+        storage holding those bytes. Lost data goes before new data."""
         if not self.lost.is_empty():
             offset = self.lost.start(0)
-            length = min(self.lost.end(0) - offset, room, self.contiguous(offset))
+            length = min(self.lost.end(0) - offset, room)
             return length > 0
         if self.next_new < self.end:
             offset = self.next_new
-            length = min(self.end - self.next_new, room, self.contiguous(offset))
+            length = min(self.end - self.next_new, room)
             return length > 0
         if self.fin and not self.fin_sent:
             offset = self.end
             length = 0
             return True
         return False
+
+    def next_chunk(self, room: Int, mut offset: Int, mut length: Int) -> Bool:
+        """As `next_range`, limited to one contiguous run at `at(offset)`."""
+        if not self.next_range(room, offset, length):
+            return False
+        if length > 0 and len(self.pieces) > 0:
+            length = min(length, self.contiguous(offset))
+        return True
+
+    def copy_range(self, dest: Int, offset: Int, length: Int):
+        """Copy a range into one frame, even across piece boundaries."""
+        if length == 0:
+            return
+        if len(self.pieces) == 0:
+            copy_bytes(dest, self.buf.read_ptr() + (offset - self.base), length)
+            return
+        var k = self._piece(offset)
+        var written = 0
+        while written < length:
+            var at = offset + written
+            var n = min(self.pieces[k] + self.pieces[k + 1] - at, length - written)
+            copy_bytes(dest + written, self._piece_address(k, at), n)
+            written += n
+            k += _P
 
     def fin_with(self, offset: Int, length: Int) -> Bool:
         """Whether the chunk [offset, offset + length) should carry FIN."""

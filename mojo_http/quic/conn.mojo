@@ -574,6 +574,7 @@ struct QuicConn(Movable):
     have been: an update of ours waits for an ACK of one (6.1) and comes
     after _KEY_UPDATE_PACKETS."""
     var payload: ByteBuf
+    """Frames staged ahead of STREAM data, which goes straight to the datagram."""
     var probe_ping: Bool
     var probe_again: Int
     """Datagrams still to carry a handshake probe's flight again: a lost one then costs
@@ -2234,6 +2235,10 @@ struct QuicConn(Movable):
         """`_packet`'s frames, then the packet protected after the header
         at `dst`: its length, or 0."""
         var eliciting = False
+        var streams = 0
+        # fixed includes the header up to the packet number, the packet
+        # number itself and the tag. The payload starts just past the header.
+        var body = dst + (fixed - TAG_LEN)
         if self.close_pending:
             self._close_frame(level)
         elif self.path_sending != 0:
@@ -2276,17 +2281,21 @@ struct QuicConn(Movable):
                 items.append(n)
                 eliciting = True
             if level == QUIC_APP and cc:
-                self._app_frames(budget, items, eliciting, first_stream)
+                streams = self._app_frames(body, budget, items, eliciting, first_stream)
             if self.probe_ping and self.recovery.probe_space == space and not eliciting:
                 _put_var(self.payload, PING)
                 eliciting = True
-        if self.payload.readable() == 0:
+        # STREAM frames are already in the packet, after any control
+        # frames. If any went out, the packet is eliciting and there's
+        # no probe PING to insert before them.
+        var prefix = self.payload.readable()
+        var plen = prefix + streams
+        if plen == 0:
             return 0
         if eliciting and self.recovery.probe_space == space and not self.pmtu_sending and self.path_sending == 0:
             self.probe_ping = False
         # Padding: room for the header protection sample, and the 1200
         # bytes an ack-eliciting Initial's datagram needs.
-        var plen = self.payload.readable()
         var want = max(plen, 4 - pn_len)
         if pad_to > 0:
             want = max(want, pad_to - fixed)
@@ -2294,9 +2303,7 @@ struct QuicConn(Movable):
             want = budget  # exactly full: the burst keeps one size
         want = min(want, budget)
         if want > plen:
-            self.payload.reserve(want - plen)
-            unsafe_memset(self.payload.unsafe_tail(), 0, want - plen)
-            self.payload.end += want - plen
+            unsafe_memset(Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=body + plen), 0, want - plen)
             plen = want
         # After the header: Length, packet number; then the payload; then
         # seal.
@@ -2308,7 +2315,8 @@ struct QuicConn(Movable):
             p[unsafe_offset=at] = UInt8((pn >> (8 * (pn_len - 1 - i))) & 0xFF)
             at += 1
         var header_len = at
-        _copy(dst + at, self.payload.read_ptr(), plen)
+        if prefix > 0:
+            _copy(body, self.payload.read_ptr(), prefix)
         var size = self.tx[level].seal(dst, header_len, pn_len, pn, plen)
         if size < 0:
             return 0
@@ -2370,7 +2378,9 @@ struct QuicConn(Movable):
             eliciting = True
         self.stream_frames_due = left
 
-    def _app_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool, first_stream: Int):
+    def _app_frames(mut self, body: Int, budget: Int, mut items: List[Int], mut eliciting: Bool, first_stream: Int) -> Int:
+        """Stage control frames in payload. Put STREAM frames directly
+        in the datagram after them and return just the latter's length."""
         if self.handshake_done_pending:
             _put_var(self.payload, HANDSHAKE_DONE)
             self.handshake_done_pending = False
@@ -2414,21 +2424,24 @@ struct QuicConn(Movable):
             self._stream_frames(budget, items, eliciting)
         # STREAM frames: each stream's lost bytes, then new ones, within
         # the client's limits for it and for the connection.
+        var prefix = self.payload.readable()
+        var at = prefix
         for i in range(first_stream, len(self.streams)):
             while True:
                 # A full packet has no room for any further stream.
-                if budget - self.payload.readable() <= 32:
-                    return
+                if budget - at <= 32:
+                    return at - prefix
                 if not self._stream_can_send(i):
                     break
                 var s = Pointer(to=self.streams[i])
                 # The frame's header, at most: its type, the stream ID, an
                 # offset no larger than the stream's end, a length of two
                 # bytes (a packet holds less than 16 KiB).
-                var room = budget - self.payload.readable() - 3 - varint_size(s[].id) - varint_size(s[].send.end)
+                comptime assert PMTU_MAX < 16384, "a STREAM length fits in two bytes"
+                var room = budget - at - 3 - varint_size(s[].id) - varint_size(s[].send.end)
                 var off = 0
                 var n = 0
-                if not s[].send.next_chunk(room, off, n):
+                if not s[].send.next_range(room, off, n):
                     break
                 var is_new = off + n > s[].send.next_new
                 if is_new:
@@ -2438,16 +2451,22 @@ struct QuicConn(Movable):
                         if n == 0 and not (s[].send.fin and off == s[].send.end):
                             break
                 var fin = s[].send.fin_with(off, n)
-                _put_var(self.payload, STREAM | 0x04 | 0x02 | (1 if fin else 0))
-                _put_var(self.payload, s[].id)
-                _put_var(self.payload, off)
-                _put_var(self.payload, n)
-                self.payload.append(s[].send.at(off), n)
+                # off <= end, and n <= room. Even a retransmission
+                # cannot need more bytes than the header allowed above.
+                var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=body + at)
+                p[] = UInt8(STREAM | (0x04 if off != 0 else 0) | 0x02 | Int(fin))
+                at += 1
+                at += put_varint(body + at, s[].id)
+                if off != 0:
+                    at += put_varint(body + at, off)
+                at += put_varint(body + at, n)
+                if n > 0:
+                    s[].send.copy_range(body + at, off, n)
+                    at += n
                 if is_new:
                     self.sent_data += off + n - max(off, s[].send.next_new)
                 s[].send.sent(off, n)
-                items.append(_ITEM_STREAM_FIN if fin else _ITEM_STREAM)
-                items.append(s[].id)
-                items.append(off)
-                items.append(n)
+                var record: Array[Int, 4] = [_ITEM_STREAM_FIN if fin else _ITEM_STREAM, s[].id, off, n]
+                items.extend(Span(record))
                 eliciting = True
+        return at - prefix

@@ -223,8 +223,7 @@ struct Recovery(Movable):
         self._trim_items(space)
         self._trim_sent(space)
         var at = self.spaces[space].items_base + len(self.spaces[space].items)
-        for k in range(len(items)):
-            self.spaces[space].items.append(items[k])
+        self.spaces[space].items.extend(Span(items))
         self.spaces[space].sent.append(SentPacket(pn, space, now, size, ack_eliciting, in_flight, at, len(items), marked))
         if self.probes > 0 and ack_eliciting:
             self.probes -= 1
