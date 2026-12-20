@@ -89,20 +89,29 @@ def frame_stream(p: Int) -> Int:
 
 
 def append_frame_header(mut out: ByteBuf, length: Int, kind: Int, flags: Int, stream: Int):
-    out.reserve(FRAME_HEADER + length)
-    out.append_byte(UInt8((length >> 16) & 255))
-    out.append_byte(UInt8((length >> 8) & 255))
-    out.append_byte(UInt8(length & 255))
-    out.append_byte(UInt8(kind))
-    out.append_byte(UInt8(flags))
-    append_u32(out, stream & 0x7FFFFFFF)
+    out.reserve(FRAME_HEADER + (length if 0 <= length <= 0xFFFFFF else 0))
+    var h = out.unsafe_tail()
+    h[unsafe_offset=0] = UInt8((length >> 16) & 255)
+    h[unsafe_offset=1] = UInt8((length >> 8) & 255)
+    h[unsafe_offset=2] = UInt8(length & 255)
+    h[unsafe_offset=3] = UInt8(kind)
+    h[unsafe_offset=4] = UInt8(flags)
+    _put_u32(h.unsafe_offset(5), stream & 0x7FFFFFFF)
+    out.commit(FRAME_HEADER)
+
+
+@always_inline
+def _put_u32(p: MutPointer[UInt8, ...], v: Int):
+    p[unsafe_offset=0] = UInt8((v >> 24) & 255)
+    p[unsafe_offset=1] = UInt8((v >> 16) & 255)
+    p[unsafe_offset=2] = UInt8((v >> 8) & 255)
+    p[unsafe_offset=3] = UInt8(v & 255)
 
 
 def append_u32(mut out: ByteBuf, v: Int):
-    out.append_byte(UInt8((v >> 24) & 255))
-    out.append_byte(UInt8((v >> 16) & 255))
-    out.append_byte(UInt8((v >> 8) & 255))
-    out.append_byte(UInt8(v & 255))
+    out.reserve(4)
+    _put_u32(out.unsafe_tail(), v)
+    out.commit(4)
 
 
 def append_setting(mut out: ByteBuf, id: Int, value: Int):

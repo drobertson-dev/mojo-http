@@ -36,6 +36,22 @@ from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
 
 
+def test_frame_header_writes_one_header() raises:
+    # Headers at odd offsets, including a buffer that needs to grow.
+    for n in [0, 1, 255, 256, 0x11017]:
+        var b = ByteBuf(3)
+        b.append_str("abc")
+        append_frame_header(b, n, HEADERS, FLAG_END_HEADERS, 0xF1234567)
+        assert_equal(b.readable(), 12)
+        var p = b.read_ptr() + 3
+        assert_equal(frame_length(p), n)
+        assert_equal(frame_type(p), HEADERS)
+        assert_equal(frame_flags(p), FLAG_END_HEADERS)
+        assert_equal(u32(p + 5), 0x71234567)
+        assert_true(b.writable() >= n)
+        _ = b^
+
+
 # ------------------------------------------------------------ server side
 
 __async def ticker(s: Stream) -> Int:
