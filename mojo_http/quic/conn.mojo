@@ -1147,10 +1147,8 @@ struct QuicConn(Movable):
         if ok:
             # Their records stay in the recovery's lists until the next
             # packet is sent: read them now.
-            for i in range(len(acked)):
-                self._items(acked[i], True)
-            for i in range(len(lost)):
-                self._items(lost[i], False)
+            self._items(acked, True)
+            self._items(lost, False)
             self._black_hole()
             # One arriving after a newer one has smaller counts, and that's no failure.
             if level == QUIC_APP and self.recovery.spaces[_space(level)].largest_acked > largest_before:
@@ -1159,14 +1157,29 @@ struct QuicConn(Movable):
         swap(lost, self.lost)
         return 0 if ok else PROTOCOL_VIOLATION
 
-    def _items(mut self, p: SentPacket, acked: Bool):
-        """Retire (acknowledged) or resend (lost) what a packet carried."""
+    def _items(mut self, packets: List[SentPacket], acked: Bool):
+        """Process the recovery records of acknowledged or lost packets.
+        A single ACK may cover many packets in sequence. Their records
+        stay in send order until the next packet is sent in this space."""
+        var i = 0
+        while i < len(packets):
+            var space = packets[i].space
+            var at = packets[i].item_at
+            var n = packets[i].item_n
+            i += 1
+            # Never include a record skipped by the ACK.
+            while acked and i < len(packets) and packets[i].space == space and packets[i].item_at == at + n:
+                n += packets[i].item_n
+                i += 1
+            self._item_range(space, at, n, acked)
+
+    def _item_range(mut self, space: Int, at: Int, n: Int, acked: Bool):
         var k = 0
-        while k + 3 < p.item_n:
-            var kind = self.recovery.item(p.space, p.item_at + k)
-            var a = self.recovery.item(p.space, p.item_at + k + 1)
-            var b = self.recovery.item(p.space, p.item_at + k + 2)
-            var c = self.recovery.item(p.space, p.item_at + k + 3)
+        while k + 3 < n:
+            var kind = self.recovery.item(space, at + k)
+            var a = self.recovery.item(space, at + k + 1)
+            var b = self.recovery.item(space, at + k + 2)
+            var c = self.recovery.item(space, at + k + 3)
             k += 4
             if kind == _ITEM_CRYPTO:
                 if acked:
@@ -1174,6 +1187,19 @@ struct QuicConn(Movable):
                 else:
                     self.crypto_tx[a].on_lost(b, c, False)
             elif kind == _ITEM_STREAM or kind == _ITEM_STREAM_FIN:
+                # One continuous stream range, even when it spans packets.
+                # Stop on FIN, gaps, duplicates, or any intervening frame.
+                while acked and kind == _ITEM_STREAM and k + 3 < n:
+                    var next = self.recovery.item(space, at + k)
+                    if next != _ITEM_STREAM and next != _ITEM_STREAM_FIN:
+                        break
+                    if self.recovery.item(space, at + k + 1) != a:
+                        break
+                    if self.recovery.item(space, at + k + 2) != b + c:
+                        break
+                    c += self.recovery.item(space, at + k + 3)
+                    kind = next
+                    k += 4
                 var i = self.find_stream(a)
                 if i >= 0:
                     if acked:
@@ -1614,8 +1640,7 @@ struct QuicConn(Movable):
             swap(lost, self.lost)
             lost.clear()
             var what = self.recovery.on_timeout(now, lost)
-            for i in range(len(lost)):
-                self._items(lost[i], False)
+            self._items(lost, False)
             swap(lost, self.lost)
             self._black_hole()
             if what == TIMEOUT_PROBE:

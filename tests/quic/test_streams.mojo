@@ -9,7 +9,7 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, STREAM_WINDOW, QuicConn
+from mojo_http.quic.conn import _ITEM_STREAM, _ITEM_STREAM_FIN, _ITEM_MAX_DATA, CONN_WINDOW, STREAM_WINDOW, QuicConn
 from mojo_http.quic.frames import (
     FINAL_SIZE_ERROR,
     FLOW_CONTROL_ERROR,
@@ -23,7 +23,7 @@ from mojo_http.quic.frames import (
     read_frame,
 )
 from mojo_http.quic.packet import ONE_RTT
-from mojo_http.quic.recovery import APP_SPACE
+from mojo_http.quic.recovery import APP_SPACE, SentPacket
 from mojo_http.tls.session import QUIC_APP, TlsConfig, quic_output
 
 comptime _CERT = "tests/tls/data/test_ecdsa_cert.pem"
@@ -371,6 +371,64 @@ def test_held_counts_handshake_output_once_as_it_moves() raises:
     assert_equal(c.held(), 5)
     c.crypto_rx[QUIC_APP].consume(2)
     assert_equal(c.held(), 3)
+    _ = config^
+
+
+def test_recovery_items_across_packet_boundaries() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var a = _open(c, 0)
+    var b = _open(c, 4)
+    var data: StringSpan = "abcdefghijkl"
+    for i in range(2):
+        c.stream_write(i, Int(data.unsafe_ptr()), 12)
+        c.stream_finish(i)
+        c.streams[i].send.sent(0, 12)
+    var parts = List[Int]()
+    for pn in range(8):
+        parts.clear()
+        if pn == 2:
+            parts.append(_ITEM_MAX_DATA)
+            parts.append(0)
+            parts.append(0)
+            parts.append(0)
+        # A gap in the packets we acknowledge below leaves [4, 6)
+        # unacknowledged in stream 0. A duplicate range follows the FIN.
+        var stream = 0 if pn < 7 else 4
+        var offset = 2 * pn if pn < 6 else 0
+        parts.append(_ITEM_STREAM_FIN if pn == 5 or pn == 7 else _ITEM_STREAM)
+        parts.append(stream)
+        parts.append(offset)
+        parts.append(2 if pn < 7 else 12)
+        c.recovery.on_packet_sent(APP_SPACE, pn, pn + 1, 100, True, parts)
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    for pn in range(8):
+        if pn == 2:
+            lost.append(c.recovery.spaces[APP_SPACE].sent[pn])
+        else:
+            acked.append(c.recovery.spaces[APP_SPACE].sent[pn])
+    c.max_data_pending = False
+    c._items(acked, True)
+    assert_false(c.max_data_pending)
+    assert_equal(c.streams[a].send.base, 4)
+    assert_true(c.streams[a].send.acked.covers(6, 12))
+    assert_true(c.streams[a].send.fin_acked)
+    assert_false(c.streams[a].send.all_acked())
+    assert_true(c.streams[b].send.all_acked())
+    c._items(lost, False)
+    assert_true(c.max_data_pending)
+    assert_true(c.streams[a].send.lost.covers(4, 6))
+    var off = 0
+    var n = 0
+    assert_true(c.streams[a].send.next_range(128, off, n))
+    assert_equal(off, 4)
+    assert_equal(n, 2)
+    c.streams[a].send.sent(off, n)
+    c._items(lost, True)
+    assert_true(c.streams[a].send.all_acked())
+    assert_equal(c.streams[a].send.base, 12)
     _ = config^
 
 
