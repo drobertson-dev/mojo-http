@@ -334,6 +334,11 @@ struct H2(Movable):
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
+    var prepared: Int
+    """Complete requests at the end of active, decoded in wire order and
+    awaiting dispatch. No further frames are handled until they run."""
+    var last_code: Int
+    """The first header error stops the batch, so only its last can fail."""
     var last_id: Int
     var open_count: Int
     var started: Int
@@ -438,6 +443,8 @@ struct H2(Movable):
         self.num = ByteBuf(0)
         self.resets = List[Int]()
         self.reset_pos = 0
+        self.prepared = 0
+        self.last_code = HPACK_OK
         self.last_id = 0
         self.open_count = 0
         self.started = 0
@@ -734,7 +741,6 @@ def _open_slot(h: H2Ptr, sid: Int) -> Int:
     s[].deadline = deadline_after(_now(h), h[].request_ns)
     h[].active.append(i)
     h[].open_count += 1
-    h[].started += 1
     return i
 
 
@@ -1286,29 +1292,38 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
         if _discard_block(h, blk, n) >= 0:
             _reset_live(h, sid, REFUSED_STREAM)
         return
+    var result = _decode_head(h, i, end_stream, bad_dep, blk, n)
+    _accept_head(h, i, end_stream, result)
+
+
+def _decode_head(h: H2Ptr, i: Int, end_stream: Bool, bad_dep: Bool, blk: Int, n: Int) -> Int:
+    """Decode once, advancing the HPACK table even for a stream we reject."""
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
     h[].fields.clear()
     var code = h[].dec.decode(_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
-    if code == COMPRESSION_ERROR:
-        _release(h, i)
-        _fail(h, H2_COMPRESSION_ERROR)
-        return
-    if code == LIST_ABUSIVE:
-        _release(h, i)
-        _fail(h, ENHANCE_YOUR_CALM)
-        return
     if end_stream:
         s[].state = _RESPONDING
         s[].deadline = -1
-    if bad_dep:
-        _stream_error(h, i, PROTOCOL_ERROR)
-        return
-    if code == LIST_TOO_LARGE:
-        _simple(h, i, 431)
-        return
-    if not _build_head(h, i):
-        _stream_error(h, i, PROTOCOL_ERROR)
+    if code == COMPRESSION_ERROR or code == LIST_ABUSIVE:
+        return code
+    if bad_dep or (code == HPACK_OK and not _build_head(h, i)):
+        return PROTOCOL_ERROR
+    return code
+
+
+def _accept_head(h: H2Ptr, i: Int, end_stream: Bool, code: Int):
+    var s = _slot(h, i)
+    var sc = _conn(s[].ctx)
+    h[].started += 1
+    if code != HPACK_OK:
+        if code == PROTOCOL_ERROR:
+            _stream_error(h, i, PROTOCOL_ERROR)
+        elif code == LIST_TOO_LARGE:
+            _simple(h, i, 431)
+        else:
+            _release(h, i)
+            _fail(h, H2_COMPRESSION_ERROR if code == COMPRESSION_ERROR else ENHANCE_YOUR_CALM)
         return
     if sc[].ext_connect == EXT_OTHER:
         _simple(h, i, 501)  # an extended CONNECT for a protocol we don't speak (RFC 9220 3)
@@ -1893,6 +1908,56 @@ def _on_goaway(h: H2Ptr, p: Int, n: Int, sid: Int):
         h[].closing = _ABORTING
 
 
+def _prepare_requests(h: H2Ptr, p: Int, avail: Int) -> Int:
+    """Decode consecutive single-frame requests together while the HPACK
+    decoder and parser are hot. Leave padding, priorities, continuations,
+    trailers and refusals to the general frame reader. Return bytes taken."""
+    if h[].hb_stream != 0 or not h[].settings_seen or h[].closing != _RUNNING or h[].goaway_sent:
+        return 0
+    var sid = h[].last_id
+    var pos = 0
+    while avail - pos >= FRAME_HEADER:
+        var at = p + pos
+        var n = frame_length(at)
+        if n > DEFAULT_MAX_FRAME or n > avail - pos - FRAME_HEADER or frame_type(at) != HEADERS:
+            break
+        var flags = frame_flags(at)
+        comptime both = FLAG_END_HEADERS | FLAG_END_STREAM
+        if (flags & (both | FLAG_PADDED | FLAG_PRIORITY)) != both:
+            break
+        var stream = frame_stream(at)
+        if stream <= sid or (stream & 1) == 0:
+            break
+        var i = _open_slot(h, stream)
+        if i < 0:
+            break
+        sid = stream
+        pos += FRAME_HEADER + n
+        h[].prepared += 1
+        h[].last_code = _decode_head(h, i, True, False, at + FRAME_HEADER, n)
+        if h[].last_code != HPACK_OK:
+            break
+    return pos
+
+
+def _run_prepared(h: H2Ptr):
+    """Admit streams in order. A handler can close the connection, and
+    a large response can pause dispatch until the next write. The slots
+    hold no task or deadline before admission and remain the last active
+    ones even if completed streams ahead of them are swept."""
+    while h[].prepared > 0 and h[].closing != _ABORTING and _pending(h) < _OUT_HIGH:
+        var i = h[].active[len(h[].active) - h[].prepared]
+        h[].prepared -= 1
+        var code = h[].last_code if h[].prepared == 0 else HPACK_OK
+        h[].last_id = _slot(h, i)[].id
+        if h[].closing == _RUNNING:
+            _accept_head(h, i, True, code)
+        else:
+            _release(h, i)
+            if code == COMPRESSION_ERROR or code == LIST_ABUSIVE:
+                _fail(h, H2_COMPRESSION_ERROR if code == COMPRESSION_ERROR else ENHANCE_YOUR_CALM)
+
+
 def _frames(h: H2Ptr) -> Bool:
     """Handle the complete frames in the input buffer (while output isn't
     congested). True if any were."""
@@ -1911,6 +1976,10 @@ def _frames(h: H2Ptr) -> Bool:
         h[].preface_done = True
         progress = True
     while h[].closing != _ABORTING and _pending(h) < _OUT_HIGH:
+        if h[].prepared > 0:
+            _run_prepared(h)
+            progress = True
+            continue
         var avail = c[].inbuf.readable()
         if avail < FRAME_HEADER:
             break
@@ -1921,8 +1990,12 @@ def _frames(h: H2Ptr) -> Bool:
             break
         if avail < FRAME_HEADER + n:
             break
-        _on_frame(h, p + FRAME_HEADER, n, frame_type(p), frame_flags(p), frame_stream(p))
-        c[].inbuf.consume(FRAME_HEADER + n)
+        var kind = frame_type(p)
+        var used = _prepare_requests(h, p, avail) if kind == HEADERS else 0
+        if used == 0:
+            _on_frame(h, p + FRAME_HEADER, n, kind, frame_flags(p), frame_stream(p))
+            used = FRAME_HEADER + n
+        c[].inbuf.consume(used)
         progress = True
     return progress
 

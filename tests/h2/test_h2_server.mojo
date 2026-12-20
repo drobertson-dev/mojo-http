@@ -10,6 +10,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.h2.frame import (
+    COMPRESSION_ERROR,
     DATA,
     FLAG_END_HEADERS,
     FLAG_END_STREAM,
@@ -83,6 +84,11 @@ def handler(req: Request, res: Response):
     elif path == "/stream":
         res.text("head;")
         res.stream[ticker]()
+    elif path == "/bye":
+        res.close_connection()
+        res.text("bye")
+    elif path == "/large-field":
+        res.header("X-Large", String("~") * 15000)
     elif path == "/endless":
         res.stream[endless]()
     else:
@@ -496,11 +502,8 @@ def test_h2c_without_the_date_header() raises:
 
 
 def test_h2c_repeated_responses() raises:
-    """The response block cache (`_send_headers`): a repeat of the last
-    response reuses its block; one that changes the table (a new field)
-    invalidates it, and the repeats after that are encoded afresh, then
-    reused again. One decoder reads every block in order, as a client's
-    does, so a stale index would decode to the wrong fields."""
+    """One decoder reads the blocks in order as a client does. Repeated
+    fields and changes to the dynamic table must both decode correctly."""
     var server = start_server()
     var c = Client()
     var paths = List[String]()
@@ -525,6 +528,98 @@ def test_h2c_repeated_responses() raises:
             assert_true("content-type: text/plain\n" in r.fields, r.fields)
         else:
             assert_equal(r.status, "404")
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def _goaway_id(addr: Int) -> Int:
+    var p = buf_ptr(addr)
+    var end = p + buf_len(addr)
+    while end - p >= 9:
+        var n = frame_length(p)
+        if n > end - p - 9:
+            break
+        if frame_type(p) == GOAWAY and n >= 8:
+            return u32(p + 9) & 0x7FFFFFFF
+        p += 9 + n
+    return -1
+
+
+def test_h2_requests_after_a_close_are_not_admitted() raises:
+    for by_policy in [False, True]:
+        var cfg = ServerConfig.default()
+        cfg.h2 = True
+        cfg.max_requests_per_conn = 2 if by_policy else 0
+        var server = HttpServer.start(handler, "127.0.0.1", 0, workers=1, config=cfg)
+        var c = Client()
+        c.request(1, "GET", "/")
+        c.request(3, "GET", "/" if by_policy else "/bye")
+        c.request(5, "GET", "/")
+        var resp = run(server.port(), c.addr, goaway=False)
+        var st = server.stats()
+        server.stop()
+        _ = server.join()
+        var error = -1
+        assert_equal(_goaway_id(resp), 3)
+        assert_equal(parse(resp, 1, error).body, "Hello")
+        assert_equal(parse(resp, 3, error).body, "Hello" if by_policy else "bye")
+        assert_equal(parse(resp, 5, error).status, "")
+        assert_equal(error, 0)
+        assert_equal(st.requests, 2)
+        free_buf(c.addr)
+        free_buf(resp)
+
+
+def test_h2_header_error_follows_earlier_requests() raises:
+    var server = start_server()
+    var c = Client()
+    c.request(1, "HEAD", "/")
+    var b = BufPtr(unsafe_from_address=c.addr)
+    append_frame_header(b[], 1, HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3)
+    b[].append_byte(0x80)  # indexed field, index zero
+    c.request(5, "GET", "/")
+    var resp = run(server.port(), c.addr, goaway=False)
+    server.stop()
+    _ = server.join()
+    var error = -1
+    var first = parse(resp, 1, error)
+    assert_true(first.ended)
+    assert_equal(first.status, "200")
+    assert_equal(error, COMPRESSION_ERROR)
+    assert_equal(parse(resp, 5, error).status, "")
+    free_buf(c.addr)
+    free_buf(resp)
+
+
+def test_h2_complete_requests_resume_after_a_write() raises:
+    # Enough output to stop reading halfway through the requests. Each
+    # stream ends with its response head so its slot can be swept at once.
+    var server = start_server()
+    var c = Client()
+    for i in range(28):
+        c.request(1 + 2 * i, "HEAD", "/large-field")
+    c.request(57, "GET", "/")
+    var resp = run(server.port(), c.addr, deadline_ms=10000)
+    var st = server.stats()
+    server.stop()
+    _ = server.join()
+    assert_equal(st.requests, 29)
+    var p = buf_ptr(resp)
+    var end = p + buf_len(resp)
+    var sid = 1
+    while end - p >= 9:
+        var n = frame_length(p)
+        assert_true(n <= end - p - 9)
+        if frame_type(p) == HEADERS:
+            assert_equal(frame_stream(p), sid)
+            if sid < 57:
+                assert_true(n >= 15000)
+                assert_true((frame_flags(p) & FLAG_END_STREAM) != 0)
+            sid += 2
+        p += 9 + n
+    assert_equal(sid, 59)
+    var error = -1
+    assert_equal(parse(resp, 57, error).body, "Hello")
     free_buf(c.addr)
     free_buf(resp)
 
