@@ -4620,3 +4620,70 @@ All six attempts completed without request failures. The best rate rose
 7.58 of eight logical CPUs on the fastest attempt and p99 varied more
 across the three runs. The client has little spare capacity at these
 rates. These are local measurements on one host.
+
+## HTTP/2 on four logical CPUs
+
+On 20 December 2026 we compared two later revisions with the original
+Mojo 1.3 checkout `9710545`. All used its pinned compiler, the same Arena
+application and the default server settings. The server ran on CPUs 0–3
+of a Ryzen 7 9800X3D under WSL2. The load generator ran on separate cores
+on the same machine. The client used the request lists from HTTP Arena
+`3433ebf3` over loopback.
+
+Each row is a fresh server. The table follows run order within each
+comparison. Rates divide successful completions by the elapsed duration
+reported by h2load, including setup. The last column is the container's
+CPU time over the measurement window. Divide by completions to get the
+cost per response. Changes below use the geometric mean of the ratios
+from each round. They include all changes since `9710545`.
+
+### JSON at 4,096 connections
+
+The client used CPUs 8–15. We sampled socket progress on CPU 6 every two
+seconds starting at second one. Each run started without a warmup.
+
+```sh
+h2load -i /requests/json-h2c-uris.txt -p h2c -c 4096 -t 8 -m 32 -D 13s
+```
+
+| Round | Revision | Seconds | Completed | Requests/s | p99 (ms) | Server CPU (µs) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `9710545` | 13.17 | 18,842,144 | 1,430,686.7 | 118.96 | 51,779,505 |
+| 1 | `b753024` | 13.17 | 26,927,258 | 2,044,590.6 | 83.22 | 51,496,789 |
+| 2 | `b753024` | 13.22 | 27,131,936 | 2,052,340.1 | 77.25 | 51,505,446 |
+| 2 | `9710545` | 13.20 | 18,774,752 | 1,422,329.7 | 115.93 | 51,822,219 |
+
+All four runs finished without errors. Throughput rose 43.6% and server
+CPU time per response fell 30.8%. Request p99 fell 31.7%.
+
+### Static files at 1,024 connections
+
+The client used CPUs 4–15. We first ran the same command with `-D 2s`
+to warm the server. Each build occupied each position once in a six-build
+rotation. This table includes the original checkout and `40e7735` from
+each round.
+
+```sh
+h2load -i /requests/static-h2-uris.txt -H 'Accept-Encoding: br;q=1, gzip;q=0.8' \
+  -c 1024 -t 64 -m 32 -D 8s
+```
+
+| Round | Revision | Seconds | Completed | Requests/s | p99 (ms) | Server CPU (µs) |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `9710545` | 8.12 | 3,319,239 | 408,773.3 | 123.60 | 32,133,081 |
+| 1 | `40e7735` | 8.14 | 4,970,090 | 610,576.2 | 61.90 | 32,242,246 |
+| 2 | `40e7735` | 8.17 | 4,984,402 | 610,085.9 | 62.95 | 32,258,950 |
+| 2 | `9710545` | 8.12 | 3,355,397 | 413,226.2 | 122.71 | 32,166,445 |
+| 3 | `40e7735` | 8.13 | 4,925,870 | 605,888.1 | 63.28 | 32,201,883 |
+| 3 | `9710545` | 8.12 | 3,372,782 | 415,367.2 | 128.17 | 32,116,389 |
+| 4 | `9710545` | 8.12 | 3,364,473 | 414,344.0 | 124.85 | 32,200,303 |
+| 4 | `40e7735` | 8.13 | 4,982,743 | 612,883.5 | 60.50 | 32,241,539 |
+| 5 | `40e7735` | 8.13 | 4,965,538 | 610,767.3 | 59.64 | 32,181,026 |
+| 5 | `9710545` | 8.14 | 3,386,949 | 416,087.1 | 120.65 | 32,174,910 |
+| 6 | `9710545` | 8.12 | 3,409,708 | 419,914.8 | 119.51 | 32,063,112 |
+| 6 | `40e7735` | 8.13 | 4,935,778 | 607,106.8 | 61.02 | 32,230,359 |
+
+All twelve runs finished without errors. Throughput rose 47.0% and server
+CPU time per response fell 31.9%. Request p99 fell 50.1%. These local
+measurements use fewer server CPUs and a different processor from the
+published Arena runs.
