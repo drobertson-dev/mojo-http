@@ -507,6 +507,22 @@ def build_label(config: dict) -> str:
     raise Stop("The selection does not name the validation it passed.")
 
 
+def archive_time(label: str) -> int:
+    """Use a stable time from setup, including for a custom --label."""
+    stamp = re.search(r"\d{8}T\d{6}", label)
+    try:
+        if stamp:
+            start = datetime.datetime.strptime(stamp.group(), "%Y%m%dT%H%M%S")
+            return int(start.replace(tzinfo=datetime.timezone.utc).timestamp())
+        status = BUILD / "results" / f"{label}-application/status.json"
+        start = datetime.datetime.fromisoformat(json.loads(status.read_text())["started_utc"])
+        if start.utcoffset() is None:
+            raise ValueError("expected a time zone in started_utc")
+        return int(start.timestamp())
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise Stop(f"Cannot read the validated build time for {label}: {error}") from error
+
+
 def upstream_file(source: Path, revision: str, name: str) -> bytes:
     """A file as upstream has it at the pinned revision (not the patched
     working tree's)."""
@@ -532,8 +548,7 @@ def pack(args: argparse.Namespace) -> None:
         if args.pin:
             raise Stop("The pinned archive is the one without debug sections: --keep-debug and --pin do not go together.")
         name += "-debug"
-    if not re.search(r"\d{8}T\d{6}", label):
-        raise Stop(f"The validated build's label has no time in it: {label}")
+    when = archive_time(label)
     lock_path = ROOT / config["lock_file"]
     with lock_path.open("a+") as lock:
         try:
@@ -651,7 +666,7 @@ def pack(args: argparse.Namespace) -> None:
     print("PASS staged toolchain:", ", ".join(shown), flush=True)
 
     archive = DIST / (name + ".tar.xz")
-    write_archive(stage, name, archive, label)
+    write_archive(stage, name, archive, when)
     digest = sha(archive)
     record = {"archive": archive.name, "sha256": digest, "size": archive.stat().st_size,
               "contents_sha256": sums(stage), "validated_build": label,
@@ -682,13 +697,9 @@ def gcc_of(glibcxx: str | None) -> str:
     return table.get(glibcxx or "", "?")
 
 
-def write_archive(stage: Path, name: str, archive: Path, label: str) -> None:
+def write_archive(stage: Path, name: str, archive: Path, when: int) -> None:
     """The same bytes for the same files: names in order, one fixed time
     (the validated build's), no owner."""
-    stamp = re.search(r"(\d{8})T(\d{6})", label)
-    when = int(datetime.datetime.strptime(stamp.group(1) + stamp.group(2), "%Y%m%d%H%M%S")
-               .replace(tzinfo=datetime.timezone.utc).timestamp())
-
     def entry(info: tarfile.TarInfo) -> tarfile.TarInfo:
         info.uid = info.gid = 0
         info.uname = info.gname = ""
