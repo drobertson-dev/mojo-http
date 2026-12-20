@@ -96,7 +96,7 @@ server's code.
 | | |
 |---|---|
 | Upstream | `https://github.com/modular/modular.git`, tag `mojo/v1.3.0`, revision `10bc34d0f7556a865a901890a862fc7d1e4fe06b` (Apache-2.0 WITH LLVM-exception) |
-| `patches/mojo-1.3/` | 51 patches to the compiler and the standard library, applied in `series` order (a patch keeps the number it had on 1.2.0) |
+| `patches/mojo-1.3/` | 54 patches to the compiler and the standard library, applied in `series` order (a patch keeps the number it had on 1.2.0) |
 | `patches/linux/` | one patch to the Linux driver (an external ASAN runtime is linked first) |
 | `toolchain.lock.json` | the pin: the revision, each patch's hash, and the hash every patched source file must have afterwards, per platform |
 | `sanitizer.toml`, `sanitizer.lock` | the compiler-rt the ASAN checks link (a pixi environment of its own) |
@@ -168,7 +168,9 @@ check and both sets of hashes. `--keep-debug` packs the validated bytes
 untouched (an archive of 217 MiB, named `...-debug`, which is never the
 pinned one). Packing the same selection twice on one machine gives the
 same archive, byte for byte (the xz library's version decides the
-compressed bytes).
+compressed bytes). The archive timestamp comes from the build label.
+When a custom `toolchain-setup --label` omits that timestamp, the packer
+uses the start time recorded by application validation.
 
 It needs glibc 2.35 and GCC 12's libstdc++ (read from the binaries at
 packing, and stated in the manifest), and a `cc` to link with.
