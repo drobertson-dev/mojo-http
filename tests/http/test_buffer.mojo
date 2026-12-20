@@ -184,6 +184,50 @@ def test_a_field_made_of_its_own_bytes() raises:
     assert_equal(d.to_string(), "x-namethe value of it, which is this longx-name: the value of it, which is this long\r\n")
 
 
+def test_pool_grows_into_a_returned_buffer() raises:
+    var pool = BufPool()
+    var large = ByteBuf(2048)
+    var target = large.ptr()
+    large.append_str("old contents")
+    pool.give(large)
+    var b = ByteBuf(0)
+    pool.reserve(b, 350)
+    var first = b.ptr()
+    assert_equal(b.cap, 512)
+    b.append_str("abcde")
+    b.consume(2)
+    pool.reserve(b, 1400)
+    assert_equal(b.ptr(), target)
+    assert_equal(b.to_string(), "cde")
+    assert_true(b.writable() >= 1400)
+    var again = ByteBuf(0)
+    pool.take(again, 512)
+    assert_equal(again.ptr(), first)
+    assert_equal(again.readable(), 0)
+
+
+def test_pool_reserve_compacts_before_growing() raises:
+    var pool = BufPool()
+    var b = ByteBuf(512)
+    var start = b.ptr()
+    b.append_str("abcdefghij")
+    b.consume(8)
+    pool.reserve(b, 510)
+    assert_equal(b.to_string(), "ij")
+    assert_equal(b.ptr(), start)
+    assert_equal(b.writable(), 510)
+    pool.reserve(b, 510)
+    assert_equal(b.to_string(), "ij")
+    b.consume(2)
+    pool.reserve(b, 1024)
+    assert_equal(b.readable(), 0)
+    assert_true(b.writable() >= 1024)
+    b.append_str("above the pool limit")
+    pool.reserve(b, 512 * 1024)
+    assert_equal(b.to_string(), "above the pool limit")
+    assert_true(b.writable() >= 512 * 1024)
+
+
 def test_take_gives_storage_only_if_none() raises:
     var pool = BufPool()
     var b = ByteBuf(0)

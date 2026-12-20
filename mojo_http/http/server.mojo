@@ -1027,11 +1027,10 @@ comptime _MIN_INPUT = 512
 
 
 def conn_borrow_input(c: ConnPtr, n: Int):
-    """Room for `n` bytes of input, from the worker's pool (`http/buffer.mojo`). A response's
-    buffers come when it starts (`conn_borrow_response`, `_begin_response`), since a handler
-    that waits on something first has no use for them meanwhile. `resp_trailers` and
-    `stream_out`, which most requests never touch, grow from nothing if used."""
-    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take(c[].inbuf, n, reach=0)
+    """Make room for incoming bytes. When a head is followed by a
+    larger body, the pool lends a larger buffer and gets the first one
+    back for the next head. Response buffers come when needed."""
+    exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.reserve(c[].inbuf, n)
 
 
 def conn_borrow_response(c: ConnPtr):
@@ -1107,9 +1106,8 @@ def _recv(c: ConnPtr, want: Int) -> Int:
         var queued = conn_tx(c)[].queued(c[].src, c[].gen, c[].tx_state)
         if queued >= 0:
             room = min(want, max(queued, _MIN_INPUT))  # never 0: a read of 0 is the end
-    if c[].inbuf.cap == 0:
+    if c[].inbuf.writable() < room:
         conn_borrow_input(c, room)
-    c[].inbuf.reserve(room)
     var n = conn_tx(c)[].recv(c[].src, c[].gen, c[].tx_state, c[].inbuf.write_ptr(), c[].inbuf.writable())
     if n > 0:
         c[].inbuf.commit(n)
@@ -2002,7 +2000,7 @@ def _begin_task(c: ConnPtr, end: Int, avail: Int):
         # into. Not for a request that reads nothing more: an idle
         # connection's buffer stays small, which matters at tens of
         # thousands held.
-        c[].inbuf.reserve(32 * 1024)
+        conn_borrow_input(c, 32 * 1024)
     elif c[].watch_off:
         # A WebSocket's handshake (`_head_arrived`): the same, for its frames.
         # _take consumes the payload as it arrives, keeping at most a

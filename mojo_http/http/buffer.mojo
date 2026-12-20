@@ -523,6 +523,28 @@ struct BufPool(Movable):
             k += 1
         buf = ByteBuf(1 << (c + _CLASS_MIN))
 
+    def reserve(mut self, mut buf: ByteBuf, n: Int):
+        """Room for `n` more bytes, preserving unread bytes as ByteBuf.reserve does.
+        A larger buffer can come from the pool, and the next read can use
+        the smaller one we give back. Outside the pool, keep the buffer's
+        ordinary growth policy."""
+        if buf.writable() >= n:
+            return
+        if buf.cap == 0:
+            self.take(buf, n, reach=0)
+            return
+        var live = buf.readable()
+        var need = live + n
+        if need <= buf.cap or _class_for(need) < 0:
+            buf.reserve(n)
+            return
+        var larger = ByteBuf(0)
+        self.take(larger, need, reach=0)
+        if live:
+            larger.append(buf.read_ptr(), live)
+        self.give(buf)
+        swap(buf, larger)
+
     @always_inline
     def give_set(mut self, mut a: ByteBuf, mut b: ByteBuf, mut c: ByteBuf) -> Bool:
         """Take three buffers back together, dropping what's in them (they have
