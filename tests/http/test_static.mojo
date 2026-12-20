@@ -12,7 +12,7 @@ from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep
 
-from mojo_http.http import HttpServer, Request, Response, Router, Static
+from mojo_http.http import App, Endpoint, HttpServer, Request, Response, ResponseInfo, Router, Static
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.static import DEFAULT_CACHE_BYTES, DEFAULT_CACHE_FILE_MAX, content_type, stamps_racy
 from mojo_http.net import connect
@@ -1145,6 +1145,63 @@ def test_a_file_whose_name_isnt_utf8() raises:
     assert_equal(String(content_type(_named("/x/y.", 0xBF))), "application/octet-stream")
     assert_equal(String(content_type("/x.d/y.HtMl")), "text/html; charset=utf-8")
     assert_equal(String(content_type("/x.html/y")), "application/octet-stream")
+
+
+struct WithParameters(App):
+    var files: Static[Router]
+
+    def __init__(out self):
+        self.files = Static(Router(), ROOT, cache_control="private")
+
+    def start(mut self, worker: Int):
+        self.files.start(worker)
+
+    def stop(mut self):
+        self.files.stop()
+
+    def endpoint(mut self, req: Request) -> Endpoint:
+        for _ in range(32):
+            req.add_param("tag", "kept")
+        return self.files.endpoint(req)
+
+    def on_response(mut self, req: Request, info: ResponseInfo):
+        self.files.on_response(req, info)
+
+
+def test_static_with_full_parameters() raises:
+    """A wrapper can use every path parameter. The file and its policy
+    must still reach the handler."""
+    setup()
+    var server = HttpServer.start(WithParameters(), "127.0.0.1", 0, workers=1)
+    var r = get(server.port(), req("GET", "/a.txt"))
+    server.stop()
+    _ = server.join()
+    teardown()
+    assert_equal(r.text(), "hello, file")
+    assert_equal(r.field("Cache-Control"), "private")
+
+
+def test_keepalive_across_nested_directories() raises:
+    """One worker reuses a request record for a streamed file, a cached
+    file from a different mount and a regular request."""
+    setup()
+    var router = Router()
+    router.get("/api", api)
+    var inner = Static(router^, ROOT, prefix="/one", cache_control="no-cache", cache_file_max=0)
+    var outer = Static(inner^, ROOT, prefix="/two", cache_control="private")
+    var server = HttpServer.start(outer^, "127.0.0.1", 0, workers=1)
+    var pipeline = String("GET /one/a.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+    pipeline += "GET /two/sub/b.css HTTP/1.1\r\nHost: t\r\n\r\n"
+    pipeline += req("GET", "/api")
+    var r = get(server.port(), pipeline)
+    server.stop()
+    _ = server.join()
+    teardown()
+    var body = r.text()
+    assert_equal(r.field("Cache-Control"), "no-cache")
+    assert_true(body.startswith("hello, file"), body)
+    assert_true("\r\nCache-Control: private\r\n" in body, body)
+    assert_true("body{}" in body and body.endswith("api"), body)
 
 
 def test_keepalive_across_files() raises:

@@ -190,7 +190,6 @@ struct Static[A: App](App):
         var mem = alloc(Layout[_Cache].single())
         mem.unsafe_ptr().unsafe_write(_Cache(self.cache_bytes, self.cache_file_max, self.precompressed))
         self.cache = Int(mem^.unsafe_leak())
-        _cache(self.cache)[].owner = self.cache
         if watchable(self.root):
             _cache(self.cache)[].watch_start(self.root)
         self.app.start(worker)
@@ -206,11 +205,6 @@ struct Static[A: App](App):
             self.cache = 0
 
     def on_response(mut self, req: Request, info: ResponseInfo):
-        # The request's reference to the block it was served from (taken
-        # by `endpoint`; a nested Static's block is that one's to drop).
-        var block = _block_of(req)
-        if block != 0 and _get(block, _M_OWNER) == self.cache:
-            shared_release(block)
         self.app.on_response(req, info)
 
     def head_hook(self) -> Bool:
@@ -223,12 +217,7 @@ struct Static[A: App](App):
         var m = req.method()
         if (m == "GET" or m == "HEAD") and self.cache != 0:
             var block = _cache(self.cache)[].pick(self.root, self.prefix, req)
-            if block != 0:
-                # The handler is a plain function: it finds the block and
-                # the Cache-Control from parameters (the request holds the
-                # block until `on_response`; the string is this instance's).
-                req.add_param(_BLOCK_PARAM, _block_view(block))
-                req.add_param("*static-cache", self.cache_control)
+            if block != 0 and req._hold_file(block, self.cache_control):
                 if (_get(block, _M_FLAGS) & _F_BYTES) != 0:
                     return Endpoint._shared_task[_serve_file](_serve_cached)
                 return Endpoint.task[_serve_file]()
@@ -240,23 +229,22 @@ struct Static[A: App](App):
 # The block owns the file's fields and its contents together. First
 # these words, then the field lines, then the file bytes (or its
 # canonical path, when the file is opened for every request).
-comptime _M_OWNER = 0
-comptime _M_FLAGS = 8
-comptime _M_VALIDATORS = 16
+comptime _M_FLAGS = 0
+comptime _M_VALIDATORS = 8
 """Length of the first two lines, ETag and Last-Modified."""
-comptime _M_COMMON = 24
+comptime _M_COMMON = 16
 """Length through the last field included on a 304."""
-comptime _M_LINES = 32
+comptime _M_LINES = 24
 """Length of all the field lines, including type and any encoding."""
-comptime _M_SIZE = 40
-comptime _M_MTIME = 48
-comptime _M_MTIME_NS = 56
-comptime _M_INO = 64
-comptime _M_DATA = 72
-comptime _M_ETAG_LEN = 80
-comptime _M_ROOT = 88
+comptime _M_SIZE = 32
+comptime _M_MTIME = 40
+comptime _M_MTIME_NS = 48
+comptime _M_INO = 56
+comptime _M_DATA = 64
+comptime _M_ETAG_LEN = 72
+comptime _M_ROOT = 80
 """Length of the root prefix, checked again on an open from disk."""
-comptime _FIELDS = 96
+comptime _FIELDS = 88
 comptime _TAG_PREFIX = "ETag: "
 comptime _DATE_PREFIX = "\r\nLast-Modified: "
 comptime _F_BYTES = 1
@@ -275,7 +263,6 @@ comptime _GZIP = 2
 comptime _MAX_ENTRIES = 4096
 """Distinct request paths a worker remembers; past that it starts over (a
 path can be spelled many ways: `%61` for `a`)."""
-comptime _BLOCK_PARAM = "*static-file"
 comptime _MAX_WATCHED = 1024
 """Directories a worker watches, at most; past that it checks with `stat`
 again."""
@@ -312,19 +299,6 @@ def _bytes_view(addr: Int, n: Int) -> StringSpan[ImmUntrackedOrigin]:
             length=n,
         )
     )
-
-
-def _block_view(block: Int) -> StringSpan[ImmUntrackedOrigin]:
-    """A parameter carrying a block: a view whose address is the block's
-    (never read as text)."""
-    return _bytes_view(block, 1)
-
-
-def _block_of(req: Request) -> Int:
-    """The block the request is served from, or 0 (none, or the request is
-    over)."""
-    var v = req.param(_BLOCK_PARAM)
-    return Int(v.unsafe_ptr()) if v.byte_length() == 1 else 0
 
 
 def _meta_info(block: Int) -> FileInfo:
@@ -405,7 +379,6 @@ struct _Cache(Movable):
     var budget: Int
     var file_max: Int
     var precompressed: Bool
-    var owner: Int
     var watch: Int
     """The inotify instance watching every directory a cached file's path
     goes through (`dirs`) and each cached file itself (`_Rep.wd`); -1 if
@@ -437,7 +410,6 @@ struct _Cache(Movable):
         self.budget = budget
         self.file_max = file_max
         self.precompressed = precompressed
-        self.owner = 0
         self.watch = -1
         self.dirs = List[String]()
         self.wds = List[Int]()
@@ -743,7 +715,6 @@ struct _Cache(Movable):
                 src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=Int(canonical.unsafe_ptr())),
                 count=canonical.byte_length(),
             )
-        _put(b, _M_OWNER, self.owner)
         _put(b, _M_FLAGS, _F_BYTES if keep else 0)
         _put(b, _M_VALIDATORS, validators)
         _put(b, _M_COMMON, common)
@@ -1127,7 +1098,7 @@ def _validators(
         res.header("Last-Modified", last_modified)
         skip = _get(block, _M_VALIDATORS)
     res._file_fields(shared_bytes(block) + _FIELDS + skip, _get(block, _M_COMMON) - skip)
-    var cache = req.param("*static-cache")
+    var cache = req._file_policy()
     if cache.byte_length() > 0:
         res.header("Cache-Control", cache)
     var inm = req.header("if-none-match")
@@ -1216,7 +1187,7 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
 def _serve_cached(req: Request, res: Response):
     """For a block containing the bytes, when the transport can take all
     of them at once. The plan is the same as for a streaming send."""
-    var block = _block_of(req)
+    var block = req._file()
     if block == 0:
         res.status(500)
         return
@@ -1226,7 +1197,7 @@ def _serve_cached(req: Request, res: Response):
 
 
 __async def _serve_file(req: Request, res: Response) -> Int:
-    var block = _block_of(req)
+    var block = req._file()
     if block == 0:
         return 1  # the request is already over
     var plan = _prepare(req, res, block)
@@ -1236,7 +1207,7 @@ __async def _serve_file(req: Request, res: Response) -> Int:
     if source == -1:
         return 0
     if source == _FROM_BLOCK:
-        # The request holds the block until it's over (`on_response`).
+        # The request holds the block until the response hook returns.
         while left > 0:
             var n = __await res.send_shared(block, _payload(block) + offset, left)
             if n <= 0:
