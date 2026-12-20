@@ -684,11 +684,30 @@ def _find(h: H2Ptr, sid: Int) -> Int:
     # no scan (the common case, every request's HEADERS).
     if sid > h[].last_id:
         return -1
-    for k in range(len(h[].active)):
-        var i = h[].active[k]
-        var s = _slot(h, i)
-        if s[].id == sid and s[].state != _FREE:
-            return i
+    # With consecutive stream IDs the offset from the newest one
+    # gives the position. Otherwise fall back to the ordered search.
+    var guess = len(h[].active) - 1 - ((h[].last_id - sid) >> 1)
+    if guess >= 0:
+        var index = h[].active[guess]
+        var slot = _slot(h, index)
+        if slot[].id == sid:
+            return index if slot[].state != _FREE else -1
+    # Active streams are appended in increasing ID order. A release
+    # leaves its ID intact until the next sweep, which is stable and
+    # precedes any reuse of the slot.
+    var lo = 0
+    var hi = len(h[].active)
+    while lo < hi:
+        var mid = (lo + hi) >> 1
+        var pos = h[].active[mid]
+        var entry = _slot(h, pos)
+        var number = entry[].id
+        if number == sid:
+            return pos if entry[].state != _FREE else -1
+        if number < sid:
+            lo = mid + 1
+        else:
+            hi = mid
     return -1
 
 

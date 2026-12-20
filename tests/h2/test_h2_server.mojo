@@ -624,6 +624,51 @@ def test_h2_complete_requests_resume_after_a_write() raises:
     free_buf(resp)
 
 
+def test_h2c_data_finds_each_stream_across_gaps_and_slot_reuse() raises:
+    var server = start_server()
+    var c = Client()
+    var b = BufPtr(unsafe_from_address=c.addr)
+    var ids = List[Int]()
+    for k in range(88):
+        # Gap in the middle, consecutive IDs on each side.
+        var sid = 2 * k + 1 + (256 if k >= 44 else 0)
+        var block = ByteBuf(128)
+        c._field(block, ":method", "POST")
+        c._field(block, ":scheme", "http")
+        c._field(block, ":authority", "example.test")
+        c._field(block, ":path", "/echo")
+        append_frame_header(b[], block.readable(), HEADERS, FLAG_END_HEADERS, sid)
+        b[].append(block.read_ptr(), block.readable())
+        _ = block^
+        if k % 9 == 5:
+            # The next HEADERS can reuse this slot.
+            append_frame_header(b[], 4, RST_STREAM, 0, sid)
+            for _ in range(4):
+                b[].append_byte(0)
+        else:
+            ids.append(sid)
+    for i in range(len(ids)):
+        # Each live stream gets a prefix in order and a suffix in reverse.
+        var part = String(ids[i], "-")
+        append_frame_header(b[], part.byte_length(), DATA, 0, ids[i])
+        b[].append_str(part)
+    for i in range(len(ids) - 1, -1, -1):
+        var part = String(i)
+        append_frame_header(b[], part.byte_length(), DATA, FLAG_END_STREAM, ids[i])
+        b[].append_str(part)
+    var resp = run(server.port(), c.addr)
+    server.stop()
+    _ = server.join()
+    for i in range(len(ids)):
+        var goaway = -1
+        var r = parse(resp, ids[i], goaway)
+        assert_equal(r.status, "200", String("stream ", ids[i]))
+        assert_true(r.ended and r.reset == -1)
+        assert_equal(r.body, String(ids[i], "-", i))
+    free_buf(c.addr)
+    free_buf(resp)
+
+
 def test_h2c_streams_side_by_side() raises:
     var server = start_server()
     var c = Client()
