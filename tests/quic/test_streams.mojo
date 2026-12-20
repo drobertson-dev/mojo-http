@@ -9,7 +9,7 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
-from mojo_http.quic.conn import _ITEM_STREAM_FIN, CONN_WINDOW, STREAM_WINDOW, QuicConn
+from mojo_http.quic.conn import _ITEM_STREAM, _ITEM_STREAM_FIN, _ITEM_MAX_DATA, CONN_WINDOW, STREAM_WINDOW, QuicConn
 from mojo_http.quic.frames import (
     FINAL_SIZE_ERROR,
     FLOW_CONTROL_ERROR,
@@ -20,9 +20,10 @@ from mojo_http.quic.frames import (
     STREAM_DATA_BLOCKED,
     STREAM_STATE_ERROR,
     Frame,
+    read_frame,
 )
 from mojo_http.quic.packet import ONE_RTT
-from mojo_http.quic.recovery import APP_SPACE
+from mojo_http.quic.recovery import APP_SPACE, SentPacket
 from mojo_http.tls.session import QUIC_APP, TlsConfig, quic_output
 
 comptime _CERT = "tests/tls/data/test_ecdsa_cert.pem"
@@ -262,6 +263,8 @@ def test_a_full_packet_leaves_the_next_stream_for_later() raises:
     var b = _open(c, 4)
     var d = _open(c, 8)
     var body = List[UInt8](length=300, fill=65)
+    for i in range(len(body)):
+        body[i] = UInt8(i & 255)
     c.max_data_peer = 301
     c.streams[a].send_limit = 0
     c.stream_write(a, Int(body.unsafe_ptr()), 1)
@@ -271,13 +274,35 @@ def test_a_full_packet_leaves_the_next_stream_for_later() raises:
     c.stream_finish(d)  # only a FIN
     var items = List[Int]()
     var eliciting = False
-    c._app_frames(128, items, eliciting, 0)
+    # A pending control frame precedes the STREAM data. The writer
+    # leaves its space alone until the control frames are copied in.
+    c.payload.append_byte(1)
+    var packet = List[UInt8](length=1202, fill=42)
+    var dest = Int(packet.unsafe_ptr()) + 1
+    var n = c._app_frames(dest, 128, items, eliciting, 0)
+    var prefix = c.payload.readable()
+    assert_true(prefix > 0 and n > 0 and n + prefix <= 128)
+    assert_equal(Int(packet[prefix]), 42)
+    assert_equal(Int(packet[129]), 42)
+    var f = Frame.empty()
+    assert_equal(read_frame(dest, prefix + n, prefix, f), prefix + n)
+    assert_true(f.type == STREAM and f.a == 4 and f.b == 0 and not f.fin)
+    var first = f.data_len
+    for i in range(first):
+        assert_equal(packet[1 + f.data + i], body[i])
     assert_true(eliciting)
     assert_equal(c.streams[a].send.next_new, 0)
     assert_true(0 < c.streams[b].send.next_new < 300)
     assert_false(c.streams[d].send.fin_sent)
     c.payload.clear()
-    c._app_frames(1200, items, eliciting, b)
+    n = c._app_frames(dest, 1200, items, eliciting, b)
+    var k = read_frame(dest, c.payload.readable() + n, c.payload.readable(), f)
+    assert_true(k > 0 and f.type == STREAM and f.a == 4 and f.b == first and f.fin)
+    assert_equal(first + f.data_len, len(body))
+    for i in range(f.data_len):
+        assert_equal(packet[1 + f.data + i], body[first + i])
+    assert_equal(read_frame(dest, c.payload.readable() + n, k, f), c.payload.readable() + n)
+    assert_true(f.type == STREAM and f.a == 8 and f.b == 0 and f.data_len == 0 and f.fin)
     assert_true(c.streams[b].send.fin_sent)
     assert_true(c.streams[d].send.fin_sent)
     assert_equal(c.sent_data, 300)
@@ -286,11 +311,20 @@ def test_a_full_packet_leaves_the_next_stream_for_later() raises:
     c.streams[a].send_limit = 1
     c.streams[b].send.on_lost(7, 17, False)
     c.payload.clear()
-    c._app_frames(1200, items, eliciting, 0)
+    n = c._app_frames(dest, 1200, items, eliciting, 0)
+    k = read_frame(dest, c.payload.readable() + n, c.payload.readable(), f)
+    assert_true(k > 0 and f.type == STREAM and f.a == 0 and f.b == 0 and f.data_len == 1)
+    assert_equal(read_frame(dest, c.payload.readable() + n, k, f), c.payload.readable() + n)
+    assert_true(f.type == STREAM and f.a == 4 and f.b == 7 and f.data_len == 17 and not f.fin)
+    for i in range(f.data_len):
+        assert_equal(packet[1 + f.data + i], body[7 + i])
+    assert_equal(Int(packet[0]), 42)
+    assert_equal(Int(packet[1201]), 42)
     assert_equal(c.streams[a].send.next_new, 1)
     assert_true(c.streams[b].send.lost.is_empty())
     assert_equal(c.sent_data, 301)
     _ = body^
+    _ = packet^
     _ = config^
 
 
@@ -337,6 +371,64 @@ def test_held_counts_handshake_output_once_as_it_moves() raises:
     assert_equal(c.held(), 5)
     c.crypto_rx[QUIC_APP].consume(2)
     assert_equal(c.held(), 3)
+    _ = config^
+
+
+def test_recovery_items_across_packet_boundaries() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var a = _open(c, 0)
+    var b = _open(c, 4)
+    var data: StringSpan = "abcdefghijkl"
+    for i in range(2):
+        c.stream_write(i, Int(data.unsafe_ptr()), 12)
+        c.stream_finish(i)
+        c.streams[i].send.sent(0, 12)
+    var parts = List[Int]()
+    for pn in range(8):
+        parts.clear()
+        if pn == 2:
+            parts.append(_ITEM_MAX_DATA)
+            parts.append(0)
+            parts.append(0)
+            parts.append(0)
+        # A gap in the packets we acknowledge below leaves [4, 6)
+        # unacknowledged in stream 0. A duplicate range follows the FIN.
+        var stream = 0 if pn < 7 else 4
+        var offset = 2 * pn if pn < 6 else 0
+        parts.append(_ITEM_STREAM_FIN if pn == 5 or pn == 7 else _ITEM_STREAM)
+        parts.append(stream)
+        parts.append(offset)
+        parts.append(2 if pn < 7 else 12)
+        c.recovery.on_packet_sent(APP_SPACE, pn, pn + 1, 100, True, parts)
+    var acked = List[SentPacket]()
+    var lost = List[SentPacket]()
+    for pn in range(8):
+        if pn == 2:
+            lost.append(c.recovery.spaces[APP_SPACE].sent[pn])
+        else:
+            acked.append(c.recovery.spaces[APP_SPACE].sent[pn])
+    c.max_data_pending = False
+    c._items(acked, True)
+    assert_false(c.max_data_pending)
+    assert_equal(c.streams[a].send.base, 4)
+    assert_true(c.streams[a].send.acked.covers(6, 12))
+    assert_true(c.streams[a].send.fin_acked)
+    assert_false(c.streams[a].send.all_acked())
+    assert_true(c.streams[b].send.all_acked())
+    c._items(lost, False)
+    assert_true(c.max_data_pending)
+    assert_true(c.streams[a].send.lost.covers(4, 6))
+    var off = 0
+    var n = 0
+    assert_true(c.streams[a].send.next_range(128, off, n))
+    assert_equal(off, 4)
+    assert_equal(n, 2)
+    c.streams[a].send.sent(off, n)
+    c._items(lost, True)
+    assert_true(c.streams[a].send.all_acked())
+    assert_equal(c.streams[a].send.base, 12)
     _ = config^
 
 

@@ -83,6 +83,46 @@ def refs(b: Int) -> Int:
     return Pointer[Int, MutUntrackedOrigin](unsafe_from_address=b)[]
 
 
+def _range(mut s: SendBuffer, room: Int) -> String:
+    var off = 0
+    var n = 0
+    if not s.next_range(room, off, n):
+        return ""
+    var data = List[UInt8](length=n + 2, fill=33)
+    s.copy_range(Int(data.unsafe_ptr()) + 1, off, n)
+    var text = String(off, "+", n, ":")
+    for i in range(len(data)):
+        text += chr(Int(data[i]))
+    if s.fin_with(off, n):
+        text += "|fin"
+    s.sent(off, n)
+    return text^
+
+
+def test_frame_across_a_shared_piece() raises:
+    var b = block_of("0123456789")
+    var s = SendBuffer()
+    write(s, "HDR")
+    s.write_shared(b, 2, 6)
+    write(s, "tail")
+    s.finish()
+    assert_equal(_range(s, 13), "0+13:!HDR234567tail!|fin")
+    s.on_lost(0, 13, True)
+    assert_equal(_range(s, 6), "0+6:!HDR234!")
+    assert_equal(_range(s, 20), "6+7:!567tail!|fin")
+    s.on_acked(6, 7, True)
+    s.on_acked(0, 1, False)
+    assert_equal(refs(b), 2)
+    s.on_lost(0, 13, True)
+    assert_equal(_range(s, 20), "1+5:!DR234!")
+    s.on_acked(1, 5, False)
+    assert_true(s.all_acked())
+    assert_equal(refs(b), 1)
+    assert_equal(s.buf.readable(), 0)
+    assert_equal(len(s.pieces), 0)
+    shared_release(b)
+
+
 def test_shared_blocks() raises:
     """A header in the buffer, a block's bytes by reference, then more of
     the buffer's: chunks stop at each piece's edge and read the right
@@ -131,6 +171,14 @@ def test_shared_blocks() raises:
 
 
 def test_acks_in_any_order_against_the_bytes() raises:
+    _acks_in_any_order(False)
+
+
+def test_ranges_across_pieces_under_loss() raises:
+    _acks_in_any_order(True)
+
+
+def _acks_in_any_order(pieces: Bool) raises:
     """800 bytes written in pieces, sent in chunks, the chunks acknowledged
     in order and out of it, some lost and sent again: every byte still kept
     is the message's own, and once every chunk is acknowledged none is."""
@@ -140,6 +188,10 @@ def test_acks_in_any_order_against_the_bytes() raises:
         for i in range(800):
             msg.append(UInt8((i * 13 + round) % 251))
         var p = Int(msg.unsafe_ptr())
+        var block = shared_new(len(msg))
+        var copy = List[UInt8](length=122, fill=255)
+        for i in range(len(msg)):
+            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=shared_bytes(block) + i)[] = msg[i]
         var s = SendBuffer()
         var written = 0
         var out = List[Int]()  # (offset, length) of chunks sent, not yet acknowledged or lost
@@ -152,15 +204,28 @@ def test_acks_in_any_order_against_the_bytes() raises:
             var r = Int((x >> 33) % 1000)
             if op == 0 and written < 800:
                 var n = min(1 + r % 100, 800 - written)
-                s.write(p + written, n)
+                if pieces and (r & 1) == 1:
+                    s.write_shared(block, written, n)
+                else:
+                    s.write(p + written, n)
                 written += n
             elif op == 1:
                 var off = 0
                 var n = 0
-                if s.next_chunk(1 + r % 120, off, n):
+                var room = 1 + r % 120
+                var take = s.next_range(room, off, n) if pieces else s.next_chunk(room, off, n)
+                if take:
+                    assert_true(0 < n <= room)
+                    var src = s.at(off)
+                    if pieces:
+                        src = Int(copy.unsafe_ptr()) + 1
+                        copy[n + 1] = 255
+                        s.copy_range(src, off, n)
+                        assert_equal(Int(copy[0]), 255)
+                        assert_equal(Int(copy[n + 1]), 255)
                     for i in range(n):
                         assert_equal(
-                            Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=s.at(off) + i)[]),
+                            Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src + i)[]),
                             Int(msg[off + i]),
                             String("round ", round, " byte ", off + i),
                         )
@@ -183,6 +248,9 @@ def test_acks_in_any_order_against_the_bytes() raises:
                 _ = out.pop()
         assert_equal(s.end, 800)
         assert_true(s.all_acked())
+        assert_equal(refs(block), 1)
+        shared_release(block)
+        _ = copy^
         _ = msg^
 
 

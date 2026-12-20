@@ -116,6 +116,26 @@ def test_string_lists_with_a_following_field() raises:
             assert_equal(out.to_string(), want)
 
 
+def test_string_list_at_the_end_of_the_buffer() raises:
+    # A list on its own has no model reservation. Leave exactly enough
+    # room for each length, one byte too little, or just the separator.
+    for n in range(35):
+        var plain = String("a") * n
+        for extra in ["", "\n", "\"", "\\", "é"]:
+            var sample = plain + extra
+            var cases: List[List[String]] = [[], [sample.copy()], ["", sample.copy(), "tail"], [sample.copy(), ""]]
+            for items in cases:
+                var want = String("live")
+                encode(items, want)
+                for room in [0, 1, n + 3, n + 4, n + 5, want.byte_length() - 4]:
+                    var out = ByteBuf(32 + room)
+                    out.append_str(String("x") * (out.cap - 4 - room))
+                    out.append_str("live")
+                    out.consume(out.readable() - 4)
+                    encode_bytes(items, out)
+                    assert_equal(out.to_string(), want)
+
+
 def test_model_fields() raises:
     var tags = List[String]()
     tags.append("x")
@@ -243,6 +263,34 @@ def test_nested_reservations_survive_growth_and_compaction() raises:
                 assert_equal(out.to_string(), want)
         _ = group^
     _ = raw^
+
+
+@fieldwise_init
+struct Switch(Copyable):
+    var enabled: Bool
+
+
+@fieldwise_init
+struct Payload(Copyable):
+    var nested: RawJson
+
+
+def test_key_stores_fit_the_reservation() raises:
+    # The first name takes ten bytes. For fields alone its Boolean leaves
+    # just five more. Inside an object the brace gives it a sixth.
+    var fields = ByteBuf(15)
+    encode_fields_bytes(Switch(False), fields)
+    assert_equal(_bytes(fields), '"enabled":false')
+    var obj = ByteBuf(17)
+    encode_bytes(Switch(True), obj)
+    assert_equal(_bytes(obj), '{"enabled":true}')
+    # An unbounded field takes care of its own storage. There is only
+    # room for the key before the value grows the buffer.
+    var value = String("[1,2]")
+    var raw = ByteBuf(9)
+    encode_fields_bytes(Payload(RawJson(value)), raw)
+    assert_equal(_bytes(raw), '"nested":[1,2]')
+    _ = value^
 
 
 def main() raises:
