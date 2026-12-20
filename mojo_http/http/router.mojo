@@ -278,24 +278,33 @@ struct Router(App):
                 self._tb()[].segs.append(_PARAM)
                 self._tb()[].segs.append(p + i + 1)
                 self._tb()[].segs.append(j - i - 1)
+                count += 1
             elif lead == byte["*"]():
                 self._tb()[].segs.append(_REST)
                 self._tb()[].segs.append(p + i + 1)
                 self._tb()[].segs.append(j - i - 1)
                 count += 1
                 break  # the rest of the pattern is ignored
+            elif count > 0 and self._tb()[].segs[3 * (first + count - 1)] == _LIT:
+                # Adjacent literals, including their intervening slash,
+                # form one contiguous run in the pattern and in the path.
+                var k = 3 * (first + count - 1)
+                self._tb()[].segs[k + 2] = p + j - self._tb()[].segs[k + 1]
             else:
                 self._tb()[].segs.append(_LIT)
                 self._tb()[].segs.append(p + i)
                 self._tb()[].segs.append(j - i)
-            count += 1
+                count += 1
             i = j + 1
             if j == n - 1 and j > 0:
-                # A pattern ending in "/": its last segment is empty.
-                self._tb()[].segs.append(_LIT)
-                self._tb()[].segs.append(p + n)
-                self._tb()[].segs.append(0)
-                count += 1
+                var last = 3 * (first + count - 1)
+                if self._tb()[].segs[last] == _LIT:
+                    self._tb()[].segs[last + 2] += 1
+                else:
+                    self._tb()[].segs.append(_LIT)
+                    self._tb()[].segs.append(p + n)
+                    self._tb()[].segs.append(0)
+                    count += 1
         var t = self._tb()
         var index = len(t[].routes)
         var tail = t[].first[bucket]
@@ -346,13 +355,14 @@ struct Router(App):
         add its parameters to `req`."""
         ref r = self._tb()[].routes[k]
         var base = Int(self._tb()[].arena.unsafe_ptr())
-        var pos = 1 if n > 0 and _byte(path, 0) == byte["/"]() else 0
+        var pos = 0
         if r.seg_count == 0:
             return pos >= n
+        var seg = self._tb()[].segs.unsafe_ptr().unsafe_offset(3 * r.seg_first)
         for s in range(r.seg_count):
-            var kind = self._tb()[].segs[3 * (r.seg_first + s)]
-            var off = self._tb()[].segs[3 * (r.seg_first + s) + 1]
-            var sl = self._tb()[].segs[3 * (r.seg_first + s) + 2]
+            var kind = seg[unsafe_offset=3 * s]
+            var off = seg[unsafe_offset=3 * s + 1]
+            var sl = seg[unsafe_offset=3 * s + 2]
             if kind == _REST:
                 if record and sl > 0:
                     var rest = min(pos, n)
@@ -424,7 +434,7 @@ struct Router(App):
             var take = self._method_ok(k, mp, mn, head)
             if r.literal < 0:
                 var mark = req._param_mark() if take else 0
-                if not self._match(k, p, n, req, take):
+                if not self._match(k, p + start, n - start, req, take):
                     if take:
                         req._undo_params(mark)
                     continue

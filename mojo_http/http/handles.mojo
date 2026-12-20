@@ -446,6 +446,7 @@ struct Request(TrivialRegisterPassable):
             return _view(p, 0)
         return _view(p + i + 1, n - i - 1)
 
+    @always_inline
     def query_param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """The query parameter `name`'s last value as it came, percent-escapes and
         all, else empty (`api`'s `Query[T]` decodes and checks them)."""
@@ -686,6 +687,7 @@ struct Request(TrivialRegisterPassable):
         var b = self.chunk_bytes()
         return _text(Int(b.unsafe_ptr()), len(b))
 
+    @always_inline
     def param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """A path parameter the application recorded (`add_param`; the
         router's `:name` segments), else empty."""
@@ -735,6 +737,7 @@ struct Request(TrivialRegisterPassable):
             while len(c[].params) > mark:
                 _ = c[].params.pop()
 
+    @always_inline
     def add_param(self, name: StringSpan, value: StringSpan):
         """Record a path parameter for `param` (at most 32). `name` must stay
         valid as long as the application does (its own strings); `value` is

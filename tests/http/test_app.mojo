@@ -2054,6 +2054,25 @@ def test_router_failed_capture_is_local_to_the_candidate() raises:
     assert_equal(_answers(resp), want)
 
 
+def test_router_literal_runs() raises:
+    var r = Router()
+    r.get("/a/b/:a/x/y/:b", _pair)
+    r.get("/a/b/:id/x/y/", _item)
+    r.get("/a/b//:a/c//d/:b", _pair)
+    r.get("/foo/bar/:id/x/y/*rest", _rest)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var req = String("GET /a/b/left/x/y/right HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "GET /a/b/12/x/y/ HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /a/b//p/c//d/q HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /foo/bar/z/x/y/u/v HTTP/1.1\r\nHost: t\r\n\r\n"
+    req += "GET /a/b/l/x/y/r HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    var want: List[String] = ["left+right", "12", "p+q", "[u/v]", "l+r"]
+    assert_equal(_answers(resp), want)
+
+
 def test_router_repeated_paths_and_parameters() raises:
     var r = Router()
     r.get("/a", _get_a)
