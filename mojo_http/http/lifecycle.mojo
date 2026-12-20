@@ -97,7 +97,6 @@ from .budget import SHED_FLOOR, WATCH_MS, WATCH_PACE_MS, BudgetWatch
 from .parser import (
     ChunkedDecoder,
     RequestHead,
-    byte,
     eq_ignore_case,
     is_token,
     sendable_value,

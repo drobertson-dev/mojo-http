@@ -64,7 +64,7 @@ from std.sys import size_of
 
 from mojo_http.http.ascii import ascii_prefix
 from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, sendable_value, target_valid, utf8_valid
+from mojo_http.http.parser import eq_ignore_case, host_valid, is_head_method, is_token, sendable_value, target_valid, utf8_valid
 from mojo_http.http.response import ResponseFields, reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -1521,7 +1521,7 @@ def _simple(h: H2Ptr, i: Int, code: Int):
     sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
     sc[].resp_body.clear()
     sc[].resp_body.append_int(code)
-    sc[].resp_body.append_byte(byte[" "]())
+    sc[].resp_body.append_byte(UInt8(ord(" ")))
     sc[].resp_body.append_str(reason_phrase(code))
     sc[].resp_body.append_str("\n")
     _respond(h, i)

@@ -89,11 +89,7 @@ def utf8_valid(p: Int, n: Int) -> Bool:
 
 @always_inline
 def byte[c: StaticString]() -> UInt8:
-    """The ASCII byte `c` as a compile-time constant. On the release
-    compiler, `byte[":"]()` stays a call into the standard library at
-    run time, even on a literal; `byte[":"]()` is folded."""
-    # Not ord(c): on a string that is not a literal it can raise, which a
-    # compile-time initializer may not.
+    """The first byte of a nonempty StaticString known at compile time."""
     comptime v = c.as_bytes()[0]
     return v
 
@@ -162,7 +158,7 @@ def _uri_bytes(p: Int, n: Int, cls: Int) -> Bool:
         if (byte_class(c) & cls) != 0:
             i += 1
             continue
-        if c != byte["%"]() or i + 2 >= n or _hex_value(_byte(p, i + 1)) < 0 or _hex_value(_byte(p, i + 2)) < 0:
+        if c != UInt8(ord("%")) or i + 2 >= n or _hex_value(_byte(p, i + 1)) < 0 or _hex_value(_byte(p, i + 2)) < 0:
             return False
         i += 3
     return True
@@ -239,11 +235,11 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     if n == 0:
         return False
     if _same(method_p, method_n, "CONNECT"):
-        return _byte(p, 0) != byte["/"]() and _uri_bytes(p, n, _HOST)
+        return _byte(p, 0) != UInt8(ord("/")) and _uri_bytes(p, n, _HOST)
     var c = _byte(p, 0)
-    if c == byte["/"]():
+    if c == UInt8(ord("/")):
         return path_query_valid(p, n)
-    if c == byte["*"]() and n == 1:
+    if c == UInt8(ord("*")) and n == 1:
         return _same(method_p, method_n, "OPTIONS")
     var skip: Int
     if n > 7 and eq_ignore_case(p, 7, "http://"):
@@ -253,7 +249,7 @@ def target_valid(p: Int, n: Int, method_p: Int, method_n: Int) -> Bool:
     else:
         return False
     var a = skip
-    while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
+    while a < n and _byte(p, a) != UInt8(ord("/")) and _byte(p, a) != UInt8(ord("?")):
         a += 1
     if a == skip or not host_valid(p + skip, a - skip):
         return False  # (a host and perhaps a port, as a Host field: `Request.host` hands it on)
@@ -264,11 +260,11 @@ def _ip_literal(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p`, what an IP literal's brackets hold, are
     an IPv6 address or RFC 3986's IPvFuture: "v", hex digits, ".", then
     unreserved bytes, sub-delims and colons."""
-    if n > 0 and _lower(_byte(p, 0)) == byte["v"]():
+    if n > 0 and _lower(_byte(p, 0)) == UInt8(ord("v")):
         var i = 1
         while i < n and _hex_value(_byte(p, i)) >= 0:
             i += 1
-        if i == 1 or i + 1 >= n or _byte(p, i) != byte["."]():
+        if i == 1 or i + 1 >= n or _byte(p, i) != UInt8(ord(".")):
             return False
         i += 1
         while i < n:
@@ -282,7 +278,7 @@ def _ip_literal(p: Int, n: Int) -> Bool:
     # on the bytes, before they are anything's text.
     for i in range(n):
         var c = _byte(p, i)
-        if _hex_value(c) < 0 and c != COLON and c != byte["."]():
+        if _hex_value(c) < 0 and c != COLON and c != UInt8(ord(".")):
             return False
     var address = Ipv6(0, 0)
     return parse_ipv6(
@@ -331,7 +327,7 @@ def _port_valid(p: Int, n: Int, at: Int) -> Bool:
         return False
     var i = at + 1
     while i < n:
-        if _byte(p, i) - byte["0"]() > 9:
+        if _byte(p, i) - UInt8(ord("0")) > 9:
             return False
         i += 1
     return True
@@ -342,9 +338,9 @@ def _host_valid_rest(p: Int, n: Int, at: Int) -> Bool:
     """`host_valid`, for a value whose first `at` bytes are a name's and
     whose next is not: an escape in the name, or an IP literal."""
     var i = at
-    if n > 0 and _byte(p, 0) == byte["["]():
+    if n > 0 and _byte(p, 0) == UInt8(ord("[")):
         var close = 1
-        while close < n and _byte(p, close) != byte["]"]():
+        while close < n and _byte(p, close) != UInt8(ord("]")):
             close += 1
         if close == n or not _ip_literal(p + 1, close - 1):
             return False
@@ -354,7 +350,7 @@ def _host_valid_rest(p: Int, n: Int, at: Int) -> Bool:
             var c = _byte(p, i)
             if (byte_class(c) & _REG) != 0:
                 i += 1
-            elif c == byte["%"]() and i + 2 < n and _hex_value(_byte(p, i + 1)) >= 0 and _hex_value(_byte(p, i + 2)) >= 0:
+            elif c == UInt8(ord("%")) and i + 2 < n and _hex_value(_byte(p, i + 1)) >= 0 and _hex_value(_byte(p, i + 2)) >= 0:
                 i += 3
             else:
                 break
@@ -367,14 +363,14 @@ def path_start(p: Int, n: Int, method_p: Int, method_n: Int) -> Int:
     """Where the path of an accepted target (`target_valid`) begins: 0 in
     origin-form and "*", after the authority in absolute-form, or -1 in
     CONNECT's authority-form, which has no path or query."""
-    if n == 0 or _byte(p, 0) == byte["/"]():
+    if n == 0 or _byte(p, 0) == UInt8(ord("/")):
         return 0
     if _same(method_p, method_n, "CONNECT"):
         return -1
-    if _byte(p, 0) == byte["*"]():
+    if _byte(p, 0) == UInt8(ord("*")):
         return 0
-    var a = 7 if _byte(p, 4) == byte[":"]() else 8  # "http://" or "https://"
-    while a < n and _byte(p, a) != byte["/"]() and _byte(p, a) != byte["?"]():
+    var a = 7 if _byte(p, 4) == UInt8(ord(":")) else 8  # "http://" or "https://"
+    while a < n and _byte(p, a) != UInt8(ord("/")) and _byte(p, a) != UInt8(ord("?")):
         a += 1
     return a
 
@@ -458,7 +454,7 @@ def has_byte8(w: UInt64, b: UInt8) -> Bool:
 
 @always_inline
 def _lower(c: UInt8) -> UInt8:
-    return c + 32 if c - byte["A"]() < 26 else c
+    return c + 32 if c - UInt8(ord("A")) < 26 else c
 
 
 @always_inline
@@ -633,9 +629,9 @@ def _parse_decimal(p: Int, n: Int) -> Int:
     var i = 0
     while i < n:
         var c = _byte(p, i)
-        if c < byte["0"]() or c > byte["9"]():
+        if c < UInt8(ord("0")) or c > UInt8(ord("9")):
             return -1
-        v = v * 10 + Int(c - byte["0"]())
+        v = v * 10 + Int(c - UInt8(ord("0")))
         i += 1
     return v
 
@@ -662,7 +658,7 @@ def _content_length_field(p: Int, off: Int, n: Int) -> Int:
     var i = 0
     while i <= n:
         var j = i
-        while j < n and _byte(p, off + j) != byte[","]():
+        while j < n and _byte(p, off + j) != UInt8(ord(",")):
             j += 1
         var s = off + i
         var l = j - i
@@ -680,7 +676,7 @@ def _has_token(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     var i = 0
     while i <= n:
         var j = i
-        while j < n and _byte(p, off + j) != byte[","]():
+        while j < n and _byte(p, off + j) != UInt8(ord(",")):
             j += 1
         var s = off + i
         var l = j - i
@@ -698,7 +694,7 @@ def _has_empty_element(p: Int, off: Int, n: Int) -> Bool:
     var blank = True
     for i in range(n):
         var c = _byte(p, off + i)
-        if c == byte[","]():
+        if c == UInt8(ord(",")):
             if blank:
                 return True
             blank = True
@@ -711,7 +707,7 @@ def _last_token_is(p: Int, off: Int, n: Int, token: StringSpan) -> Bool:
     """Whether the last element of a comma-separated list is `token`."""
     var j = n
     var i = n - 1
-    while i >= 0 and _byte(p, off + i) != byte[","]():
+    while i >= 0 and _byte(p, off + i) != UInt8(ord(",")):
         i -= 1
     var s = off + i + 1
     var l = j - (i + 1)
@@ -765,7 +761,7 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
     # passed: path bytes from a "/" to the space. Anything else (an escape, another
     # form, CONNECT or OPTIONS with their own) is found first and judged whole.
     var judged = False
-    if h[].method_len != 7 and i < end and _byte(p, i) == byte["/"]():
+    if h[].method_len != 7 and i < end and _byte(p, i) == UInt8(ord("/")):
         i = _run_end(p, i, end, _PATH)
         judged = i < end and _byte(p, i) == SP
     if not judged:
@@ -784,20 +780,20 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
     if i + 10 > end:
         return -400
     if not (
-        _byte(p, i) == byte["H"]() and _byte(p, i + 1) == byte["T"]()
-        and _byte(p, i + 2) == byte["T"]() and _byte(p, i + 3) == byte["P"]()
-        and _byte(p, i + 4) == byte["/"]() and _byte(p, i + 6) == byte["."]()
+        _byte(p, i) == UInt8(ord("H")) and _byte(p, i + 1) == UInt8(ord("T"))
+        and _byte(p, i + 2) == UInt8(ord("T")) and _byte(p, i + 3) == UInt8(ord("P"))
+        and _byte(p, i + 4) == UInt8(ord("/")) and _byte(p, i + 6) == UInt8(ord("."))
     ):
         return -400
     var major = _byte(p, i + 5)
     var minor = _byte(p, i + 7)
-    if major < byte["0"]() or major > byte["9"]() or minor < byte["0"]() or minor > byte["9"]():
+    if major < UInt8(ord("0")) or major > UInt8(ord("9")) or minor < UInt8(ord("0")) or minor > UInt8(ord("9")):
         return -400
     if _byte(p, i + 8) != CR or _byte(p, i + 9) != LF:
         return -400
-    if major != byte["1"]():
+    if major != UInt8(ord("1")):
         return -505
-    h[].version_minor = 0 if minor == byte["0"]() else 1
+    h[].version_minor = 0 if minor == UInt8(ord("0")) else 1
     h[].keep_alive = h[].version_minor == 1
     i += 10
 
@@ -846,7 +842,7 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
             host_count += 1
             var t = p + h[].target_off
             var after = 0
-            if _byte(t, 0) != byte["/"]():  # (nearly never: one byte's test for the rest)
+            if _byte(t, 0) != UInt8(ord("/")):  # (nearly never: one byte's test for the rest)
                 after = path_start(t, h[].target_len, p + h[].method_off, h[].method_len)
             if after > 0:
                 # An absolute-form target carries the authority, and a server
@@ -859,7 +855,7 @@ def parse_head_at(p: Int, end: Int, h: HeadPtr) -> Int:
                 # that is no host at all is still an invalid field (3.2).
                 if v_len != 0 and not host_valid(p + v_off, v_len):
                     return -400
-                var scheme = 7 if _byte(t, 4) == byte[":"]() else 8
+                var scheme = 7 if _byte(t, 4) == UInt8(ord(":")) else 8
                 var last = len(h[].headers)
                 h[].headers[last - 2] = h[].target_off + scheme
                 h[].headers[last - 1] = after - scheme
@@ -983,11 +979,11 @@ bytes; a response is read by this code alone, and servers are not all strict."""
 
 @always_inline
 def _hex_value(c: UInt8) -> Int:
-    if c >= byte["0"]() and c <= byte["9"]():
-        return Int(c - byte["0"]())
+    if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
+        return Int(c - UInt8(ord("0")))
     var l = _lower(c)
-    if l >= byte["a"]() and l <= byte["f"]():
-        return Int(l - byte["a"]()) + 10
+    if l >= UInt8(ord("a")) and l <= UInt8(ord("f")):
+        return Int(l - UInt8(ord("a"))) + 10
     return -1
 
 
@@ -1091,11 +1087,11 @@ struct ChunkedDecoder(Movable):
                     i += 1
                 elif self.size_line == 0:
                     return -400
-                elif c == byte[";"]() or c == SP or c == HTAB:
+                elif c == UInt8(ord(";")) or c == SP or c == HTAB:
                     if self.unfold:
                         self.state = _X_LOOSE
                     else:
-                        self.state = _X_NAME0 if c == byte[";"]() else _X_BWS
+                        self.state = _X_NAME0 if c == UInt8(ord(";")) else _X_BWS
                     self.size_line = _MAX_SIZE_DIGITS
                     i += 1
                 elif c == CR:
@@ -1114,7 +1110,7 @@ struct ChunkedDecoder(Movable):
                     if (c < SP and c != HTAB) or c == UInt8(127):
                         return -400
                 elif x == _X_BWS:
-                    if c == byte[";"]():
+                    if c == UInt8(ord(";")):
                         self.state = _X_NAME0
                     elif not ws:
                         return -400
@@ -1124,32 +1120,32 @@ struct ChunkedDecoder(Movable):
                     elif not ws:
                         return -400  # (a bare ";" ends here, at the CR)
                 elif x == _X_NAME or x == _X_NAME_BWS:
-                    if c == byte["="]():
+                    if c == UInt8(ord("=")):
                         self.state = _X_VAL0
-                    elif c == byte[";"]():
+                    elif c == UInt8(ord(";")):
                         self.state = _X_NAME0
                     elif ws:
                         self.state = _X_NAME_BWS
                     elif x == _X_NAME_BWS or not _is_tchar(c):
                         return -400
                 elif x == _X_VAL0:
-                    if c == byte['"']():
+                    if c == UInt8(ord('"')):
                         self.state = _X_QUOTED
                     elif _is_tchar(c):
                         self.state = _X_VAL
                     elif not ws:
                         return -400
                 elif x == _X_VAL:
-                    if c == byte[";"]():
+                    if c == UInt8(ord(";")):
                         self.state = _X_NAME0
                     elif ws:
                         self.state = _X_BWS
                     elif not _is_tchar(c):
                         return -400
                 elif x == _X_QUOTED:
-                    if c == byte['"']():
+                    if c == UInt8(ord('"')):
                         self.state = _X_AFTER
-                    elif c == byte["\\"]():
+                    elif c == UInt8(ord("\\")):
                         self.state = _X_QPAIR
                     elif (c < SP and c != HTAB) or c == UInt8(127):
                         return -400
@@ -1157,7 +1153,7 @@ struct ChunkedDecoder(Movable):
                     if (c < SP and c != HTAB) or c == UInt8(127):
                         return -400
                     self.state = _X_QUOTED
-                elif c == byte[";"]():  # _X_AFTER
+                elif c == UInt8(ord(";")):  # _X_AFTER
                     self.state = _X_NAME0
                 elif ws:
                     self.state = _X_BWS
@@ -1266,7 +1262,7 @@ def parse_decimal(p: Int, n: Int, mut ok: Bool) -> Int:
         i += 1
     while j > i and _is_blank(bp[unsafe_offset=j - 1]):
         j -= 1
-    var negative = i < j and bp[unsafe_offset=i] == byte["-"]()
+    var negative = i < j and bp[unsafe_offset=i] == UInt8(ord("-"))
     if negative:
         i += 1
     ok = i < j and j - i <= 18
@@ -1297,11 +1293,11 @@ def query_value(p: Int, n: Int, name: Int, name_len: Int, mut at: Int, mut lengt
     var end = n
     while end > 0:
         var start = end - 1
-        var stop = start if bp[unsafe_offset=start] == byte["&"]() else end
-        while start > 0 and bp[unsafe_offset=start - 1] != byte["&"]():
+        var stop = start if bp[unsafe_offset=start] == UInt8(ord("&")) else end
+        while start > 0 and bp[unsafe_offset=start - 1] != UInt8(ord("&")):
             start -= 1
         var value = start + name_len
-        if value <= stop and (value == stop or bp[unsafe_offset=value] == byte["="]()):
+        if value <= stop and (value == stop or bp[unsafe_offset=value] == UInt8(ord("="))):
             if bytes_equal(p + start, name, name_len):
                 at = value + 1 if stop > value else value
                 length = stop - at

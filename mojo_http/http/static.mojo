@@ -139,7 +139,7 @@ from mojo_http.platform.fs import (
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf, bytes_equal, copy_bytes
 from .compress import _qualities
-from .parser import byte, sendable_value
+from .parser import sendable_value
 from .response import append_http_date
 from .server import Request, Response
 from .shared import shared_bytes, shared_new, shared_release, shared_retain
@@ -908,23 +908,23 @@ def _decode_path(s: String) -> String:
     var i = 0
     var n = len(b)
     while i <= n:
-        if i == n or b[i] == byte["/"]():
+        if i == n or b[i] == UInt8(ord("/")):
             var seg_len = len(out) - seg_start
             if i < n or seg_len > 0:
                 if seg_len == 0:
                     if i == n:
                         break  # a trailing slash: the directory itself
                     return String()
-                if out[seg_start] == byte["."]():
+                if out[seg_start] == UInt8(ord(".")):
                     return String()
             if i == n:
                 break
-            out.append(byte["/"]())
+            out.append(UInt8(ord("/")))
             seg_start = len(out)
             i += 1
             continue
         var c = b[i]
-        if c == byte["%"]():
+        if c == UInt8(ord("%")):
             if i + 2 >= n:
                 return String()
             var hi = _hex(b[i + 1])
@@ -939,7 +939,7 @@ def _decode_path(s: String) -> String:
             continue
         out.append(c)
         i += 1
-    if len(out) > 0 and out[len(out) - 1] == byte["/"]():
+    if len(out) > 0 and out[len(out) - 1] == UInt8(ord("/")):
         _ = out.pop()
     return String(unsafe_from_utf8=Span(out))
 
@@ -952,9 +952,9 @@ def content_type(path: StringSpan) -> StaticString:
     var dot = -1
     var b = path.as_bytes()
     for i in range(len(b)):
-        if b[i] == byte["."]():
+        if b[i] == UInt8(ord(".")):
             dot = i
-        elif b[i] == byte["/"]():
+        elif b[i] == UInt8(ord("/")):
             dot = -1
     if dot < 0:
         return "application/octet-stream"

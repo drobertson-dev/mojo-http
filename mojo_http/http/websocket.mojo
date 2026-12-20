@@ -148,7 +148,7 @@ from mojo_http.h2.server import h2_ws_accept, h2_ws_input, h2_ws_out
 from mojo_http.h3.server import h3_ws_accept, h3_ws_input, h3_ws_out
 from .buffer import ByteBuf
 from .compress import ws_deflate, ws_inflate
-from .parser import byte, eq_ignore_case, utf8_valid
+from .parser import eq_ignore_case, utf8_valid
 from .response import reason_phrase
 from .server import (
     ConnPtr,
@@ -288,8 +288,8 @@ def base64(p: Int, n: Int) -> String:
         var b2 = _byte(p, i + 2) if i + 2 < n else 0
         out.append(UInt8(_byte(t, b0 >> 2)))
         out.append(UInt8(_byte(t, ((b0 & 3) << 4) | (b1 >> 4))))
-        out.append(UInt8(_byte(t, ((b1 & 15) << 2) | (b2 >> 6))) if i + 1 < n else byte["="]())
-        out.append(UInt8(_byte(t, b2 & 63)) if i + 2 < n else byte["="]())
+        out.append(UInt8(_byte(t, ((b1 & 15) << 2) | (b2 >> 6))) if i + 1 < n else UInt8(ord("=")))
+        out.append(UInt8(_byte(t, b2 & 63)) if i + 2 < n else UInt8(ord("=")))
         i += 3
     return String(unsafe_from_utf8=Span(out))
 
@@ -693,7 +693,7 @@ def _refuse(c: ConnPtr, code: Int):
     c[].resp_headers.append_str("Content-Type: text/plain\r\n")
     c[].resp_body.clear()
     c[].resp_body.append_int(code)
-    c[].resp_body.append_byte(byte[" "]())
+    c[].resp_body.append_byte(UInt8(ord(" ")))
     c[].resp_body.append_str(reason_phrase(code))
     c[].resp_body.append_str("\n")
 

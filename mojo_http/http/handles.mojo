@@ -84,7 +84,6 @@ from .buffer import ByteBuf, bytes_equal
 from .parser import (
     ChunkedDecoder,
     RequestHead,
-    byte,
     eq_ignore_case,
     is_token,
     parse_decimal,
@@ -387,7 +386,7 @@ struct Request(TrivialRegisterPassable):
             var n = c[].head.target_len
             var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=c[].inbuf.ptr() + c[].head.target_off)
             var i = 0
-            while i < n and bp[unsafe_offset=i] != byte["?"]():
+            while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
                 i += 1
             c[].head.query_mark = i
         return c[].head.query_mark
@@ -403,11 +402,11 @@ struct Request(TrivialRegisterPassable):
         var c = _conn(a)
         var p = c[].inbuf.ptr() + c[].head.target_off
         var n = c[].head.target_len
-        if n > 0 and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+        if n > 0 and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != UInt8(ord("/")):
             var m = self.method()
             var s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
             if s > 0:
-                var scheme = 7 if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=4] == byte[":"]() else 8
+                var scheme = 7 if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=4] == UInt8(ord(":")) else 8
                 return _view(p + scheme, s - scheme)  # after "http://" or "https://"
         return self.header("host")
 
@@ -424,7 +423,7 @@ struct Request(TrivialRegisterPassable):
         if n == 0:
             return _view(p, 0)
         var s = 0
-        if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+        if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != UInt8(ord("/")):
             var m = self.method()
             s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
             if s < 0:

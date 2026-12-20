@@ -30,7 +30,6 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from .app import App, AsyncHandler, Endpoint
 from .buffer import bytes_equal
-from .parser import byte
 from .server import Handler, Request, Response
 
 comptime _LIT = 0
@@ -119,10 +118,10 @@ comptime _WILDCARD = 256
 def _bucket(p: Int, n: Int) -> Int:
     """A first literal segment chooses a bucket by its first two bytes.
     A single byte stands alone even when a slash follows it."""
-    if n == 0 or _byte(p, 0) == byte["/"]():
+    if n == 0 or _byte(p, 0) == UInt8(ord("/")):
         return 0
     var h = Int(_byte(p, 0))
-    if n > 1 and _byte(p, 1) != byte["/"]():
+    if n > 1 and _byte(p, 1) != UInt8(ord("/")):
         h = (h * 31 + Int(_byte(p, 1))) & 255
     return h
 
@@ -262,24 +261,24 @@ struct Router(App):
         var n = pattern.byte_length()
         var first = len(self._tb()[].segs) // 3
         var count = 0
-        var i = 1 if n > 0 and self._tb()[].arena[p] == byte["/"]() else 0
+        var i = 1 if n > 0 and self._tb()[].arena[p] == UInt8(ord("/")) else 0
         var literal = p + i
         var bucket = _bucket(Int(self._tb()[].arena.unsafe_ptr()) + literal, n - i)
         while i < n:
             var j = i
-            while j < n and self._tb()[].arena[p + j] != byte["/"]():
+            while j < n and self._tb()[].arena[p + j] != UInt8(ord("/")):
                 j += 1
             var lead = self._tb()[].arena[p + i] if j > i else UInt8(0)
-            if lead == byte[":"]() or lead == byte["*"]():
+            if lead == UInt8(ord(":")) or lead == UInt8(ord("*")):
                 literal = -1
                 if count == 0:
                     bucket = _WILDCARD
-            if lead == byte[":"]():
+            if lead == UInt8(ord(":")):
                 self._tb()[].segs.append(_PARAM)
                 self._tb()[].segs.append(p + i + 1)
                 self._tb()[].segs.append(j - i - 1)
                 count += 1
-            elif lead == byte["*"]():
+            elif lead == UInt8(ord("*")):
                 self._tb()[].segs.append(_REST)
                 self._tb()[].segs.append(p + i + 1)
                 self._tb()[].segs.append(j - i - 1)
@@ -372,14 +371,14 @@ struct Router(App):
                 return False
             if kind == _LIT:
                 # The segment's length and boundary are known.
-                if sl > n - pos or (pos + sl < n and _byte(path, pos + sl) != byte["/"]()):
+                if sl > n - pos or (pos + sl < n and _byte(path, pos + sl) != UInt8(ord("/"))):
                     return False
                 if not bytes_equal(path + pos, base + off, sl):
                     return False
                 pos += sl + 1
                 continue
             var j = pos
-            while j < n and _byte(path, j) != byte["/"]():
+            while j < n and _byte(path, j) != UInt8(ord("/")):
                 j += 1
             if j == pos:
                 return False
@@ -407,14 +406,14 @@ struct Router(App):
         var method = req.method()
         var mp = Int(method.unsafe_ptr())
         var mn = method.byte_length()
-        if n == 1 and _byte(p, 0) == byte["*"]():
+        if n == 1 and _byte(p, 0) == UInt8(ord("*")):
             # `OPTIONS *` names no path: a pattern such as "/:name" is not
             # asked about it. The fallback answers.
             self.last_match = -1
             return self._tb()[].fallback
         var t = self._tb()
         var base = Int(t[].arena.unsafe_ptr())
-        var start = 1 if n > 0 and _byte(p, 0) == byte["/"]() else 0
+        var start = 1 if n > 0 and _byte(p, 0) == UInt8(ord("/")) else 0
         var fixed = t[].first[_bucket(p + start, n - start)]
         var wild = t[].first[_WILDCARD]
         var head = _same(mp, mn, Int("HEAD".ptr()), 4)
