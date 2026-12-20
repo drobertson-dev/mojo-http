@@ -5,14 +5,11 @@ Decoding turns a header block into field bytes appended to a `ByteBuf`, with
 the buffer's base: the layout of `RequestHead.headers`), and no allocation
 per field. The dynamic table keeps its entries' bytes in one buffer, oldest
 first, compacted when the end is reached; eviction drops from the front.
-Huffman strings decode four bits at a time with a state table that
+Huffman strings decode a byte at a time with a state table that
 `HpackTables` builds from the RFC's code (tables.mojo), once per worker.
 
-Encoding is for responses: indexed static entries for the common statuses,
-otherwise literals without indexing, naming a static entry when one
-matches. The peer's dynamic table is never used, so its
-SETTINGS_HEADER_TABLE_SIZE doesn't matter. Strings are Huffman-coded when
-that is shorter.
+The response encoder uses the static and dynamic tables subject to the
+peer's SETTINGS_HEADER_TABLE_SIZE. Strings are Huffman-coded when shorter.
 """
 
 
@@ -38,9 +35,8 @@ comptime _HARD_CAP = 256 * 1024
 """Decoded bytes per block past which decoding stops (an "HPACK bomb":
 small indexes repeating large table entries)."""
 
-comptime _EMIT = UInt32(1 << 8)
-comptime _FAIL = UInt32(1 << 18)
-comptime _ACCEPT = UInt32(1 << 19)
+comptime _FAIL = UInt32(1 << 2)
+comptime _ACCEPT = UInt32(1 << 3)
 
 
 @always_inline
@@ -95,8 +91,9 @@ struct HpackTables(Movable):
     var huff_code: List[UInt32]
     var huff_bits: List[Int]
     var huff_dec: List[UInt32]
-    """256 states x 16 nibbles: next state (8 bits), emit flag, symbol (9
-    bits), fail flag, accepting flag."""
+    """A transition for each state and input byte. Bits 0..1 count
+    symbols, bits 2..3 flag EOS and valid padding, bits 8..15 give the
+    next state and bits 16..31 hold the symbols, low byte first."""
 
     def __init__(out self):
         self.static_base = Int(STATIC_TABLE.ptr())
@@ -154,7 +151,10 @@ struct HpackTables(Movable):
                 break
             accept[c] = True
             node = c
-        self.huff_dec = List[UInt32](capacity=256 * 16)
+        # Build four-bit transitions first. Each can emit at most one
+        # symbol (the shortest code takes five bits). Composing two
+        # transitions saves a second dependent table load for each byte.
+        var half = List[UInt32](capacity=256 * 16)
         for state in range(256):
             for nib in range(16):
                 var at = state
@@ -162,17 +162,27 @@ struct HpackTables(Movable):
                 for k in range(3, -1, -1):
                     var c = child[at * 2 + ((nib >> k) & 1)]
                     if c >= 256:
-                        if c - 256 == 256:
+                        if c == 512:
                             entry |= _FAIL  # EOS in the data
                             break
-                        entry |= _EMIT | (UInt32(c - 256) << 9)
+                        entry |= 1 | (UInt32(c - 256) << 16)
                         at = 0
                     else:
                         at = c
-                entry |= UInt32(at)
+                entry |= UInt32(at) << 8
                 if accept[at]:
                     entry |= _ACCEPT
-                self.huff_dec.append(entry)
+                half.append(entry)
+        self.huff_dec = List[UInt32](unsafe_uninit_length=256 * 256)
+        for i in range(len(half)):
+            var hi = half[i]
+            var base = Int((hi >> 8) & 255) * 16
+            for k in range(16):
+                var lo = half[base + k]
+                var entry = lo
+                if hi & 1:
+                    entry = ((lo & 0xffff) + 1) | (hi & 0xff0000) | ((lo & 0xff0000) << 8)
+                self.huff_dec[i * 16 + k] = entry | (hi & _FAIL)
 
     @always_inline
     def static_entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
@@ -186,31 +196,26 @@ struct HpackTables(Movable):
     def huffman_decode(self, src: Int, n: Int, mut out: ByteBuf) -> Bool:
         """Append the decoded string; False if malformed (EOS, or padding
         that isn't a short run of 1 bits)."""
+        if n == 0:
+            return True
+        # Always write both symbol slots, advancing only by the count.
+        # Even before the last byte, k <= (n - 1) * 8 // 5.
         out.reserve(n * 8 // 5 + 1)
-        var w = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=out.write_ptr())
+        var w = out.unsafe_tail()
+        var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
         var table = self.huff_dec.unsafe_ptr()
-        var state = 0
-        var accepting = True
+        var e = UInt32(0)
         var k = 0
         for i in range(n):
-            var c = _b(src + i)
-            var e = table[unsafe_offset=state * 16 + (c >> 4)]
+            var ix = (e & 0xff00) | UInt32(p[unsafe_offset=i])
+            e = table[unsafe_offset=Int(ix)]
             if e & _FAIL:
                 return False
-            if e & _EMIT:
-                w[unsafe_offset=k] = UInt8((e >> 9) & 255)
-                k += 1
-            state = Int(e & 255)
-            e = table[unsafe_offset=state * 16 + (c & 15)]
-            if e & _FAIL:
-                return False
-            if e & _EMIT:
-                w[unsafe_offset=k] = UInt8((e >> 9) & 255)
-                k += 1
-            state = Int(e & 255)
-            accepting = (e & _ACCEPT) != 0
+            w[unsafe_offset=k] = UInt8((e >> 16) & 255)
+            w[unsafe_offset=k + 1] = UInt8(e >> 24)
+            k += Int(e & 3)
         out.commit(k)
-        return accepting
+        return (e & _ACCEPT) != 0
 
     def huffman_length(self, src: Int, n: Int, lower: Bool) -> Int:
         var bits = 0

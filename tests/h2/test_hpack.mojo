@@ -141,6 +141,35 @@ def test_huffman_every_byte() raises:
     _ = back^
 
 
+def test_huffman_symbol_pairs() raises:
+    # A byte transition can emit zero, one or two symbols. Check their
+    # order across code boundaries and append to a nonempty buffer.
+    var t = HpackTables()
+    var pair = List[UInt8](length=2, fill=0)
+    var coded = ByteBuf(0)
+    var decoded = ByteBuf(1)
+    decoded.append_byte(17)
+    assert_true(t.huffman_decode(0, 0, decoded))
+    assert_equal(decoded.readable(), 1)
+    for a in range(256):
+        pair[0] = UInt8(a)
+        for b in range(256):
+            pair[1] = UInt8(b)
+            coded.clear()
+            t.huffman_encode(Int(pair.unsafe_ptr()), 2, False, coded)
+            decoded.clear()
+            decoded.append_byte(17)
+            assert_true(t.huffman_decode(coded.read_ptr(), coded.readable(), decoded))
+            assert_equal(decoded.readable(), 3)
+            var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=decoded.read_ptr())
+            assert_equal(Int(p[]), 17)
+            assert_equal(Int(p[unsafe_offset=1]), a)
+            assert_equal(Int(p[unsafe_offset=2]), b)
+    _ = decoded^
+    _ = coded^
+    _ = pair^
+
+
 def test_huffman_rfc_strings() raises:
     # RFC 7541 C.4.1: "www.example.com" -> f1e3c2e5f23a6ba0ab90f4ff.
     var t = HpackTables()

@@ -20,7 +20,8 @@ when that is shorter.
 """
 
 from mojo_http.h2.hpack import HpackTables, append_prefixed_int, append_string_literal, prefixed_int
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.ascii import same_ascii
+from mojo_http.http.buffer import ByteBuf, bytes_equal
 
 from .tables import STATIC_ENTRIES, STATIC_TABLE
 
@@ -36,11 +37,6 @@ comptime QPACK_DECODER_STREAM_ERROR = 0x202
 @always_inline
 def _b(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
-
-
-@always_inline
-def _lower(c: Int) -> Int:
-    return c | 32 if c >= 65 and c <= 90 else c
 
 
 comptime _INT_LIMIT = (1 << 62) - 1
@@ -327,10 +323,7 @@ struct QpackTables(Movable):
         var n = self.info[3 * a + 1]
         if self.info[3 * b + 1] != n:
             return False
-        for k in range(n):
-            if _b(self.base + self.info[3 * a] + k) != _b(self.base + self.info[3 * b] + k):
-                return False
-        return True
+        return bytes_equal(self.base + self.info[3 * a], self.base + self.info[3 * b], n)
 
     def entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
         name = self.base + self.info[3 * index]
@@ -348,31 +341,25 @@ struct QpackTables(Movable):
         for h in range(self.length_start[n], self.length_start[n + 1]):
             var head = self.by_length[h]
             var s = self.base + self.info[3 * head]
-            var same = True
-            for k in range(n):
-                if _b(s + k) != _lower(_b(name + k)):
-                    same = False
-                    break
-            if not same:
+            if not same_ascii[True](
+                Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name),
+                Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=s),
+                n,
+            ):
                 continue
             name_index = head
             var i = head
             while i >= 0:
                 if self.info[3 * i + 2] == vn:
                     var v = self.base + self.info[3 * i] + n + 1
-                    var eq = True
-                    for k in range(vn):
-                        if _b(v + k) != _b(value + k):
-                            eq = False
-                            break
-                    if eq:
+                    if bytes_equal(v, value, vn):
                         return i
                 i = self.same_name[i]
             return -1
         return -1
 
 
-def _string(mut t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut out: ByteBuf) -> Bool:
+def _string(t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut out: ByteBuf) -> Bool:
     """A string literal whose length has a `prefix`-bit integer and whose
     Huffman flag is the bit above it."""
     if pos >= n:
@@ -391,7 +378,7 @@ def _string(mut t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut o
 
 
 @always_inline
-def qpack_decode(mut t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
+def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int) -> Int:
     """Decode the field section at `p` (`n` bytes): field bytes onto `out`,
     four Ints per field onto `fields` (offsets from `out`'s base). QPACK_OK,
     QPACK_TOO_LARGE, or QPACK_DECOMPRESSION_FAILED."""
@@ -512,15 +499,9 @@ def qpack_static_field(mut out: ByteBuf, t: QpackTables, index: Int, value: Int,
     var sv = 0
     var svl = 0
     t.entry(index, sn, snl, sv, svl)
-    if svl == value_len:
-        var same = True
-        for k in range(value_len):
-            if _b(sv + k) != _b(value + k):
-                same = False
-                break
-        if same:
-            append_prefixed_int(out, index, 6, 0xC0)
-            return
+    if svl == value_len and bytes_equal(sv, value, svl):
+        append_prefixed_int(out, index, 6, 0xC0)
+        return
     append_prefixed_int(out, index, 4, 0x50)
     append_string_literal(out, t.huff, value, value_len, 7, 0, False, False)
 
