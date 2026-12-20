@@ -13,6 +13,7 @@ peer's SETTINGS_HEADER_TABLE_SIZE. Strings are Huffman-coded when shorter.
 """
 
 
+from std.bit import byte_swap
 from std.ffi import _Global
 from std.memory import bitcast
 from std.os import abort
@@ -240,32 +241,66 @@ struct HpackTables(Movable):
         return (e & _ACCEPT) != 0
 
     def huffman_length(self, src: Int, n: Int, lower: Bool) -> Int:
+        if n == 0:
+            return 0
         var bits = 0
         var p = self._huff[].huff_bits.unsafe_ptr()
+        var data = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
         for i in range(n):
-            var c = _b(src + i)
+            var c = Int(data[unsafe_offset=i])
             bits += p[unsafe_offset=_lower(c) if lower else c]
         return (bits + 7) // 8
 
     def huffman_encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf):
-        out.reserve(self.huffman_length(src, n, lower))
+        self._encode(src, n, lower, out, self.huffman_length(src, n, lower))
+
+    def _encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf, size: Int):
+        """Write the `size` bytes counted by huffman_length. Fewer than
+        32 bits remain before each code, which adds at most 30 more."""
+        if n == 0:
+            return
+        out.reserve(size)
+        var written = self._write_huffman[False](src, n, lower, out.unsafe_tail())
+        out.commit(written)
+
+    @always_inline
+    def _write_huffman[only_shorter: Bool](self, src: Int, n: Int, lower: Bool, dst: MutPointer[UInt8, ...]) -> Int:
+        """There is space at dst for the encoded length. With only_shorter,
+        space for n bytes suffices. Stop if the complete encoding cannot
+        beat n and leave the partial result uncommitted."""
+        var data = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
         var codes = self._huff[].huff_code.unsafe_ptr()
         var lens = self._huff[].huff_bits.unsafe_ptr()
         var acc = UInt64(0)
         var bits = 0
+        var k = 0
         for i in range(n):
-            var c = _b(src + i)
+            var c = Int(data[unsafe_offset=i])
             if lower:
                 c = _lower(c)
-            acc = (acc << UInt64(lens[unsafe_offset=c])) | UInt64(codes[unsafe_offset=c])
-            bits += lens[unsafe_offset=c]
-            while bits >= 8:
-                bits -= 8
-                out.append_byte(UInt8((acc >> UInt64(bits)) & 255))
-            acc &= (UInt64(1) << UInt64(bits)) - 1
+            var length = lens[unsafe_offset=c]
+            acc = (acc << UInt64(length)) | UInt64(codes[unsafe_offset=c])
+            bits += length
+            if bits >= 32:
+                bits -= 32
+                comptime if only_shorter:
+                    if n - k <= 4:
+                        return n
+                var word = UInt32((acc >> UInt64(bits)) & 0xFFFFFFFF)
+                dst.unsafe_store(k, bitcast[DType.uint8, 4](byte_swap(word)))
+                k += 4
+        comptime if only_shorter:
+            if ((bits + 7) >> 3) >= n - k:
+                return n
+        while bits >= 8:
+            bits -= 8
+            dst[unsafe_offset=k] = UInt8((acc >> UInt64(bits)) & 255)
+            k += 1
         if bits > 0:
             # Pad with the most significant bits of EOS (all ones).
-            out.append_byte(UInt8(((acc << UInt64(8 - bits)) | ((UInt64(1) << UInt64(8 - bits)) - 1)) & 255))
+            dst[unsafe_offset=k] = UInt8(((acc << UInt64(8 - bits)) | ((UInt64(1) << UInt64(8 - bits)) - 1)) & 255)
+            k += 1
+        return k
 
     def static_name_index(self, name: Int, n: Int) -> Int:
         """The first static entry with this name (compared in lowercase), or 0."""
@@ -501,24 +536,40 @@ def _append_long(mut out: ByteBuf, first: Int, var rest: Int):
     out.append_byte(UInt8(rest))
 
 
+@always_inline
 def append_string_literal(
-    mut out: ByteBuf, huff: HpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, plain: Bool = False
+    mut out: ByteBuf, huff: HpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, var plain: Bool = False
 ):
     """`n` bytes at `src` as a string literal (RFC 7541 5.2; RFC 9204 4.1.2):
     its length with a `prefix`-bit prefix, the Huffman flag just above it,
     `flags` above that; Huffman coded when that is shorter and not `plain`,
     and lowercased if `lower`."""
-    var coded = n if plain else huff.huffman_length(src, n, lower)
+    # Each symbol takes at least five bits. Fewer than three bytes
+    # cannot shrink. When both lengths fit in the prefix, leave one
+    # byte for it and try the encoded form without counting first.
+    if not plain and n >= 3 and n < (1 << prefix) - 1:
+        out.reserve(n + 1)
+        var p = out.unsafe_tail()
+        var size = huff._write_huffman[True](src, n, lower, p.unsafe_offset(1))
+        if size < n:
+            p[] = UInt8(flags | (1 << prefix) | size)
+            out.commit(size + 1)
+            return
+        plain = True
+    var coded = n if plain or n < 3 else huff.huffman_length(src, n, lower)
     if coded < n:
         append_prefixed_int(out, coded, prefix, flags | (1 << prefix))
-        huff.huffman_encode(src, n, lower, out)
+        huff._encode(src, n, lower, out, coded)
         return
     append_prefixed_int(out, n, prefix, flags)
     if not lower:
         out.append(src, n)
         return
+    out.reserve(n)
+    var p = out.unsafe_tail()
     for i in range(n):
-        out.append_byte(UInt8(_lower(_b(src + i))))
+        p[unsafe_offset=i] = UInt8(_lower(_b(src + i)))
+    out.commit(n)
 
 
 def encode_status(mut out: ByteBuf, t: HpackTables, status: Int):
