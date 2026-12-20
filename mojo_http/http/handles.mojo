@@ -1069,6 +1069,7 @@ struct Response(TrivialRegisterPassable):
             return
         c[].resp_headers.append(lines, n)
 
+    @always_inline
     def trailer(self, name: StringSpan, value: StringSpan):
         """Add a field to send after the body: HTTP/2's and HTTP/3's
         trailing HEADERS, HTTP/1.1's last chunk (a buffered body is sent
@@ -1092,10 +1093,7 @@ struct Response(TrivialRegisterPassable):
         if c[].resp_trailers.readable() + n + value.byte_length() + 4 > _MAX_RESPONSE_FIELDS:
             c[].resp_overflow = True
             return
-        c[].resp_trailers.append_str(name)
-        c[].resp_trailers.append_str(": ")
-        c[].resp_trailers.append_str(value)
-        c[].resp_trailers.append_str("\r\n")
+        c[].resp_trailers.append_field(p, n, Int(value.unsafe_ptr()), value.byte_length())
 
     def text(self, s: StringSpan):
         """Replace the buffered body."""
