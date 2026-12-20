@@ -11,6 +11,9 @@ Everything takes addresses and lengths, as elsewhere in mojo_http, and
 never reads past the length it is given.
 """
 
+from std.bit import byte_swap
+from std.memory import bitcast
+
 comptime MAX_VARINT = (1 << 62) - 1
 comptime MAX_CID_LEN = 20
 """The longest connection ID QUIC v1 allows."""
@@ -43,11 +46,6 @@ def _byte(addr: Int) -> Int:
     return Int(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)[])
 
 
-@always_inline
-def _set(addr: Int, v: Int):
-    Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)[] = UInt8(v & 0xFF)
-
-
 def varint_size(v: Int) -> Int:
     """Bytes the shortest encoding of `v` takes, or 0 if it can't be
     encoded."""
@@ -67,13 +65,23 @@ def varint_size(v: Int) -> Int:
 def put_varint(dst: Int, v: Int, size: Int = 0) -> Int:
     """Write `v` in `size` bytes (its shortest encoding if 0): the bytes
     written, or 0 if it doesn't fit that size."""
-    var n = size if size > 0 else varint_size(v)
-    if n == 0 or varint_size(v) > n or not (n == 1 or n == 2 or n == 4 or n == 8):
+    var n = varint_size(v)
+    if n == 0:
         return 0
-    var prefix = 0 if n == 1 else (1 if n == 2 else (2 if n == 4 else 3))
-    for i in range(n):
-        _set(dst + i, (v >> (8 * (n - 1 - i))) & 0xFF)
-    _set(dst, _byte(dst) | (prefix << 6))
+    if size != 0:
+        if size < n or (size != 1 and size != 2 and size != 4 and size != 8):
+            return 0
+        n = size
+    # Unaligned byte vectors. Each width includes the two-bit prefix.
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
+    if n == 1:
+        p[] = UInt8(v)
+    elif n == 2:
+        p.unsafe_store(bitcast[DType.uint8, 2](byte_swap(UInt16(v) | 0x4000)))
+    elif n == 4:
+        p.unsafe_store(bitcast[DType.uint8, 4](byte_swap(UInt32(v) | 0x80000000)))
+    else:
+        p.unsafe_store(bitcast[DType.uint8, 8](byte_swap(UInt64(v) | 0xC000000000000000)))
     return n
 
 
@@ -82,14 +90,20 @@ def get_varint(src: Int, n: Int, mut v: Int) -> Int:
     it took, or 0 if they end first."""
     if n < 1:
         return 0
-    var first = _byte(src)
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
+    var first = Int(p[])
+    if first < 64:
+        v = first
+        return 1
     var size = 1 << (first >> 6)
     if size > n:
         return 0
-    var value = first & 0x3F
-    for i in range(1, size):
-        value = (value << 8) | _byte(src + i)
-    v = value
+    if size == 2:
+        v = Int(byte_swap(bitcast[DType.uint16, 1](p.unsafe_load[width=2]())) & 0x3FFF)
+    elif size == 4:
+        v = Int(byte_swap(bitcast[DType.uint32, 1](p.unsafe_load[width=4]())) & 0x3FFFFFFF)
+    else:
+        v = Int(byte_swap(bitcast[DType.uint64, 1](p.unsafe_load[width=8]())) & 0x3FFFFFFFFFFFFFFF)
     return size
 
 
