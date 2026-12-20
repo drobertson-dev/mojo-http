@@ -30,6 +30,8 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from aioquic.asyncio import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -1005,6 +1007,37 @@ async def budget_lane(port):
     print("== all passed")
 
 
+async def static_lane(port):
+    """Cached bodies around the boundary of one file send, over a lossy link."""
+    proxy = Lossy(port)
+    via = await proxy.start()
+    config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+    config.verify_mode = ssl.CERT_NONE
+    with tempfile.TemporaryDirectory(dir=Path(__file__).with_name("data")) as root:
+        paths = []
+        for n in [0, 1, 16384, 65535, 65536, 65537]:
+            f = Path(root) / f"{n}.bin"
+            data = bytes((i * 37 + n) % 251 for i in range(n))
+            f.write_bytes(data)
+            paths.append((f"/s/{f.parent.name}/{f.name}".encode(), data))
+        async with connect("127.0.0.1", via, configuration=config, create_protocol=Client) as c:
+            results = await asyncio.gather(*(c.request(b"GET", path) for path, _ in paths))
+            for (_, data), r in zip(paths, results):
+                check(r["headers"].get("content-length") == str(len(data)) and r["body"] == data,
+                      f"static file of {len(data)} bytes survives loss and reordering")
+            path, data = paths[-2]
+            r = await c.request(b"GET", path, extra=[(b"range", b"bytes=321-65000")])
+            check(r["headers"].get(":status") == "206" and r["body"] == data[321:65001], "cached range")
+            r = await c.request(b"GET", path, extra=[(b"if-none-match", r["headers"]["etag"].encode())])
+            check(r["headers"].get(":status") == "304" and not r["body"], "cached validator")
+            r = await c.request(b"GET", path, extra=[(b"content-length", b"3")])
+            check(r.get("reset") == H3_MESSAGE_ERROR, "missing body rejected before sending the file")
+            r = await c.request(b"GET", path, body=b"abc")
+            check(r["body"] == data, "request with a body retains streaming behavior")
+    proxy.close()
+    print("== all passed")
+
+
 async def nodate_lane(port):
     config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
     config.verify_mode = ssl.CERT_NONE
@@ -1018,6 +1051,8 @@ async def nodate_lane(port):
 if __name__ == "__main__":
     if sys.argv[2:] == ["retry"]:
         asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
+    elif sys.argv[2:] == ["static"]:
+        asyncio.run(asyncio.wait_for(static_lane(int(sys.argv[1])), 60))
     elif sys.argv[2:] == ["nodate"]:
         asyncio.run(asyncio.wait_for(nodate_lane(int(sys.argv[1])), 60))
     elif sys.argv[2:] == ["budget"]:

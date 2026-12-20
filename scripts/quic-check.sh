@@ -96,6 +96,9 @@ MODE="" run_check h3_server tests/h3/h3_check.py || STATUS=1
 echo "== HTTP/3 with Retry (h3_retry)"
 MODE=retry run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 retry ||
     STATUS=1
+echo "== HTTP/3 shared file responses"
+MODE=static run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 static ||
+    STATUS=1
 echo "== HTTP/3 without the Date header (date_header)"
 MODE=nodate run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 nodate ||
     STATUS=1

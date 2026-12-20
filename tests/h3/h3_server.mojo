@@ -278,7 +278,9 @@ def main() raises:
         config.memory_budget = gauge.held() + 20 * 1024 * 1024 if gauge.limit > 0 else -1
     # /s/ from Static's cache, /u/ (no cache) read from the files.
     var routes = WithMiddleware(app())
-    routes.add(Seen())
+    # Exercise Static without a response-head callback as well.
+    if not (len(args) > 4 and String(args[4]) == "static"):
+        routes.add(Seen())
     var files = Static(Static(routes^, "tests/h3/data", prefix="/u/", cache_bytes=0), "tests/h3/data", prefix="/s/")
     var server = HttpServer.start_tls(
         Compress(files^), "127.0.0.1", 0, read_file(cert), read_file(key), workers, config
