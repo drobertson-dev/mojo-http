@@ -170,7 +170,7 @@ from .server import (
     _recv,
     _send_buf,
 )
-from .handles import _bytes, _text
+from .handles import _bytes, _text, _view
 
 comptime WS_TEXT = 1
 """`WebSocket.receive`: a text message (valid UTF-8)."""
@@ -720,6 +720,8 @@ struct _Ws(Movable):
     """WS_TEXT or WS_BINARY while a message is incomplete, else 0."""
     var in_frame: Bool
     """A frame's header was read; `f_left` payload bytes are to come."""
+    var text_ready: Bool
+    """`msg` is a complete text message already checked for UTF-8."""
     var f_op: Int
     var f_fin: Bool
     var f_left: Int
@@ -775,6 +777,7 @@ struct _Ws(Movable):
         self.reason = ByteBuf(0)
         self.opcode = 0
         self.in_frame = False
+        self.text_ready = False
         self.f_op = 0
         self.f_fin = False
         self.f_left = 0
@@ -1225,6 +1228,7 @@ def _take(c: ConnPtr, w: _WsPtr, discard: Bool) -> Int:
             break
         r = kind
         break
+    w[].text_ready = r == WS_TEXT
     c[].raw_pos = pos
     # A burst of messages can share a read. Leave the tail where the
     # next receive will find it instead of moving it after every message.
@@ -1419,6 +1423,7 @@ def _receive_step(h: Int, g: Int, resumed: Bool) -> Int:
             # goes back too: kept, a WebSocket that idles after one message at
             # the limit would hold the limit for as long as it stayed, and a
             # compressed one takes a thousandth of that to send.
+            w[].text_ready = False
             if w[].msg.cap > _KEEP_MAX:
                 w[].msg = ByteBuf(0)
             else:
@@ -1769,8 +1774,13 @@ struct WebSocket(TrivialRegisterPassable):
     def message(self) -> StringSpan[ImmUntrackedOrigin]:
         """The last message as text (empty unless it is valid UTF-8, which
         every text message is)."""
-        var b = self.message_bytes()
-        return _text(Int(b.unsafe_ptr()), len(b))
+        var a = _live(self._h, self._g)
+        if a == 0 or _conn(a)[].ws == 0:
+            return _view(Int("".ptr()), 0)
+        var w = _ws(_conn(a))
+        if w[].text_ready:
+            return _view(w[].msg.read_ptr(), w[].msg.readable())
+        return _text(w[].msg.read_ptr(), w[].msg.readable())
 
     def send_text(self, text: StringSpan) -> WsOp:
         """Awaitable: send a text message (one frame)."""

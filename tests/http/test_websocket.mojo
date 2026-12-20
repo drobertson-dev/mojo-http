@@ -344,6 +344,44 @@ def bytes_of(xs: List[Int]) -> List[UInt8]:
     return out^
 
 
+__async def as_text(req: Request, res: Response) -> Int:
+    """Read both text and binary messages through the text view."""
+    var ws = res.websocket()
+    if __await ws.accept() != 0:
+        return 0
+    while __await ws.receive() >= 0:
+        if __await ws.send_text(ws.message()) != 0:
+            break
+    return 0
+
+
+def test_text_view_follows_each_message() raises:
+    var router = Router()
+    router.get[as_text]("/ws")
+    var server = HttpServer.start(router^, "127.0.0.1", 0, workers=1)
+    # Text A, binary ff, binary B, a two-frame é, binary ff and close.
+    # Every frame here has mask 01 02 03 04.
+    var frames = bytes_of([
+        0x81, 0x81, 1, 2, 3, 4, 0x40,
+        0x82, 0x81, 1, 2, 3, 4, 0xFE,
+        0x82, 0x81, 1, 2, 3, 4, 0x43,
+        0x01, 0x81, 1, 2, 3, 4, 0xC2,
+        0x80, 0x81, 1, 2, 3, 4, 0xA8,
+        0x82, 0x81, 1, 2, 3, 4, 0xFE,
+        0x88, 0x82, 1, 2, 3, 4, 0x02, 0xEA,
+    ])
+    var r = session(server.port(), frames)
+    server.stop()
+    _ = server.join()
+    var want = bytes_of([
+        0x81, 1, 0x41, 0x81, 0, 0x81, 1, 0x42,
+        0x81, 2, 0xC3, 0xA9, 0x81, 0, 0x88, 2, 3, 0xE8,
+    ])
+    assert_equal(len(r[1]), len(want))
+    for i in range(len(want)):
+        assert_equal(Int(r[1][i]), Int(want[i]), String("byte ", i))
+
+
 def test_echo_and_close() raises:
     var server = start()
     # RFC 6455, 5.7: a masked "Hello"; then a masked close with 1000.
