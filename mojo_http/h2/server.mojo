@@ -2079,8 +2079,8 @@ comptime _MAX_PIECES = 32
 
 @always_inline
 def _piece(h: H2Ptr, addr: Int, n: Int):
-    h[].pieces.append(addr)
-    h[].pieces.append(n)
+    var pair: Array[Int, 2] = [addr, n]
+    h[].pieces.extend(Span(pair))
 
 
 @always_inline
@@ -2123,13 +2123,11 @@ def _record_taken(h: H2Ptr, used: Int, k: Int, eo: Int, total: Int):
     var c = _c(h)
     c[].out.consume(used)
     h[].out_gone += used
-    var j = h[].ext_head
-    while j < k:
-        h[].ext_bytes -= h[].ext[j].n - (h[].ext_off if j == h[].ext_head else 0)
+    # Everything in the record outside `out` came from file blocks,
+    # including partial chunks on either end.
+    h[].ext_bytes -= total - used
+    for j in range(h[].ext_head, k):
         shared_release(h[].ext[j].block)
-        j += 1
-    if k < len(h[].ext):
-        h[].ext_bytes -= eo - (h[].ext_off if k == h[].ext_head else 0)
     h[].ext_head = k
     h[].ext_off = eo
     h[].sent += total
@@ -2143,14 +2141,15 @@ def _flush_pieces(h: H2Ptr) -> Int:
     bytes are encrypted straight from it. 1 once `ext` is empty (what's
     left in `out` then goes as usual), WANT_READ/WANT_WRITE, or an error."""
     var c = _c(h)
-    var room = conn_tx(c)[].record_room(c[].tx_state)
+    var tx = conn_tx(c)
+    var room = tx[].record_room(c[].tx_state)
     while h[].ext_head < len(h[].ext):
         h[].pieces.clear()
         var used = 0
         var k = h[].ext_head
         var eo = h[].ext_off
         var total = _gather_record(h, room, used, k, eo)
-        var r = conn_tx(c)[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
+        var r = tx[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
         if r < 0:
             _written(h)
             return r
