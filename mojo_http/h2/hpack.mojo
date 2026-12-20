@@ -300,7 +300,8 @@ struct HpackDecoder(Movable):
     @always_inline
     def _slot(self, i: Int) -> Int:
         """Ring slot of dynamic entry i (1 = newest)."""
-        return (self.oldest + self.count - i) % self.slots
+        var slot = self.oldest + self.count - i
+        return slot - self.slots if slot >= self.slots else slot
 
     def _evict_to(mut self, limit: Int):
         var r = self.ring.unsafe_ptr()
@@ -413,9 +414,15 @@ struct HpackDecoder(Movable):
                 if not prefixed_int(p, n, pos, 7, index) or not self._lookup(t, index, name, name_len, value, value_len):
                     return COMPRESSION_ERROR
                 name_off = out.end
-                out.append(name, name_len)
-                value_off = out.end
-                out.append(value, value_len)
+                value_off = name_off + name_len
+                if index > STATIC_ENTRIES:
+                    # Dynamic entries store the name immediately before
+                    # the value, so the two can go in as one span.
+                    out.append(name, name_len + value_len)
+                else:
+                    out.reserve(name_len + value_len)
+                    out.append(name, name_len)
+                    out.append(value, value_len)
             else:
                 var incremental = (first & 0x40) != 0
                 if not prefixed_int(p, n, pos, 6 if incremental else 4, index):
@@ -443,10 +450,8 @@ struct HpackDecoder(Movable):
             if list_size > max_list:
                 out.end = mark  # keep decoding for the table; drop the bytes
             else:
-                fields.append(name_off)
-                fields.append(name_len)
-                fields.append(value_off)
-                fields.append(value_len)
+                var row: Array[Int, 4] = [name_off, name_len, value_off, value_len]
+                fields.extend(Span(row))
         return LIST_TOO_LARGE if list_size > max_list else HPACK_OK
 
 
@@ -455,6 +460,7 @@ struct HpackDecoder(Movable):
 # --------------------------------------------------------------------------
 
 
+@always_inline
 def append_prefixed_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
     """`value` with an N-bit prefix (RFC 7541 5.1), `flags` in the first
     byte's bits above the prefix."""
@@ -462,8 +468,11 @@ def append_prefixed_int(mut out: ByteBuf, value: Int, prefix: Int, flags: Int):
     if value < mask:
         out.append_byte(UInt8(flags | value))
         return
-    out.append_byte(UInt8(flags | mask))
-    var rest = value - mask
+    _append_long(out, flags | mask, value - mask)
+
+
+def _append_long(mut out: ByteBuf, first: Int, var rest: Int):
+    out.append_byte(UInt8(first))
     while rest >= 128:
         out.append_byte(UInt8((rest & 127) | 128))
         rest >>= 7
@@ -589,6 +598,10 @@ struct HpackEncoder(Movable):
     An entry evicted since stays (stale, skipped) until `_reindex`, which
     also doubles it when the live entries need that (most connections send
     a few fields, so this stays small)."""
+    var direct: Array[Int, 32]
+    """A first probe into the dynamic table. An absolute entry number
+    (plus one), never field bytes. A collision or eviction costs the
+    ordinary full lookup."""
     var stale: Int
 
     def __init__(out self, cap: Int = DEFAULT_TABLE_SIZE):
@@ -608,6 +621,7 @@ struct HpackEncoder(Movable):
         self.inserted = 0
         self.hashes = List[UInt64](unsafe_uninit_length=self.slots)
         self.index = List[Int](length=32, fill=0)
+        self.direct = Array[Int, 32](fill=0)
         self.stale = 0
 
     def set_peer_limit(mut self, peer: Int):
@@ -653,6 +667,11 @@ struct HpackEncoder(Movable):
                 append_string_literal(out, t, name, name_len, 7, 0, True)
             append_string_literal(out, t, value, value_len, 7, 0, False)
             return
+        var bucket = (name_len * 5 + value_len) & 31
+        var delta = self.inserted - self.direct[bucket] + 1
+        if delta <= self.count and self._matches(self._slot(delta), name, name_len, value, value_len):
+            append_prefixed_int(out, STATIC_ENTRIES + delta, 7, 0x80)
+            return
         # Sent before? The index finds the entry by (name, value) without
         # scanning the table (most fields a response repeats, and most it
         # doesn't, like a file's ETag, decided in one probe or a few).
@@ -681,6 +700,7 @@ struct HpackEncoder(Movable):
             append_string_literal(out, t, name, name_len, 7, 0, True)
         append_string_literal(out, t, value, value_len, 7, 0, False)
         self._insert(name, name_len, value, value_len, h)
+        self.direct[bucket] = self.inserted
 
     def _evict_to(mut self, limit: Int):
         var r = self.ring.unsafe_ptr()
@@ -696,28 +716,35 @@ struct HpackEncoder(Movable):
             self.start = 0
             self.end = 0
 
+    @always_inline
+    def _slot(self, delta: Int) -> Int:
+        """Slot of a live dynamic index (1 is newest)."""
+        var sl = self.oldest + self.count - delta
+        return sl - self.slots if sl >= self.slots else sl
+
+    @always_inline
+    def _matches(self, sl: Int, name: Int, name_len: Int, value: Int, value_len: Int) -> Bool:
+        var r = self.ring.unsafe_ptr()
+        if r[unsafe_offset=3 * sl + 1] != name_len or r[unsafe_offset=3 * sl + 2] != value_len:
+            return False
+        var at = Int(self.data.unsafe_ptr()) + r[unsafe_offset=3 * sl]
+        return _same_lower(name, at, name_len) and bytes_equal(value, at + name_len, value_len)
+
     def _lookup(self, h: UInt64, name: Int, name_len: Int, value: Int, value_len: Int) -> Int:
         """The live entry with this name and value: its dynamic index (1:
         the newest), else 0."""
         var mask = len(self.index) - 1
         var i = Int(h) & mask
         var first_live = self.inserted - self.count
-        var r = self.ring.unsafe_ptr()
-        var base = Int(self.data.unsafe_ptr())
         while True:
             var e = self.index[i]
             if e == 0:
                 return 0
             var id = e - 1
             if id >= first_live:
-                # A live id is at most one ring past the oldest slot.
-                var sl = self.oldest + (id - first_live)
-                if sl >= self.slots:
-                    sl -= self.slots
-                if self.hashes[sl] == h and r[unsafe_offset=3 * sl + 1] == name_len and r[unsafe_offset=3 * sl + 2] == value_len:
-                    var at = base + r[unsafe_offset=3 * sl]
-                    if _same_lower(name, at, name_len) and bytes_equal(value, at + name_len, value_len):
-                        return self.inserted - id
+                var sl = self._slot(self.inserted - id)
+                if self.hashes[sl] == h and self._matches(sl, name, name_len, value, value_len):
+                    return self.inserted - id
             i = (i + 1) & mask
 
     def _name_only(self, name: Int, name_len: Int) -> Int:
@@ -726,7 +753,7 @@ struct HpackEncoder(Movable):
         var r = self.ring.unsafe_ptr()
         var base = Int(self.data.unsafe_ptr())
         for i in range(1, self.count + 1):
-            var sl = (self.inserted - i) % self.slots
+            var sl = self._slot(i)
             if r[unsafe_offset=3 * sl + 1] == name_len and _same_lower(name, base + r[unsafe_offset=3 * sl], name_len):
                 return i
         return 0

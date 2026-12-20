@@ -387,6 +387,31 @@ def test_encoder_wrap_and_case_folding() raises:
         assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
 
 
+def test_encoder_live_index_beyond_one_byte() raises:
+    # The first field stays in the table as its wire index grows past
+    # the seven-bit prefix. Unrelated fields share lengths and collide.
+    var t = HpackTables()
+    var e = HpackEncoder()
+    var d = HpackDecoder()
+    var name: List[String] = ["X-Old"]
+    var value: List[String] = ["before"]
+    var want = "x-old: before\n"
+    assert_equal(dec_block(d, t, enc_block(e, t, name, value)), want)
+    var other: List[String] = ["X"]
+    for i in range(80):
+        var v: List[String] = [String(i)]
+        assert_equal(dec_block(d, t, enc_block(e, t, other, v)), String("x: ", i, "\n"))
+    var repeat = enc_block(e, t, name, value)
+    assert_equal(repeat.readable(), 2)
+    assert_equal(dec_block(d, t, repeat), want)
+    e.set_peer_limit(0)
+    e.set_peer_limit(4096)
+    # The same bytes have to be inserted again after eviction.
+    assert_equal(dec_block(d, t, enc_block(e, t, name, value)), want)
+    assert_equal(d.count, 1)
+    assert_equal(d.used, e.used)
+
+
 def test_encoder_eviction_and_size_updates() raises:
     var t = HpackTables()
     var e = HpackEncoder()

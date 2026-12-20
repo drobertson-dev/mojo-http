@@ -405,6 +405,7 @@ def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: L
             var sv = 0
             t.entry(index, sn, name_len, sv, value_len)
             name_off = out.end
+            out.reserve(name_len + value_len)
             out.append(sn, name_len)
             value_off = out.end
             out.append(sv, value_len)
@@ -437,10 +438,8 @@ def qpack_decode(t: QpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: L
         size += name_len + value_len + 32
         if size > max_list:
             return QPACK_TOO_LARGE
-        fields.append(name_off)
-        fields.append(name_len)
-        fields.append(value_off)
-        fields.append(value_len)
+        var row: Array[Int, 4] = [name_off, name_len, value_off, value_len]
+        fields.extend(Span(row))
     return QPACK_OK
 
 
