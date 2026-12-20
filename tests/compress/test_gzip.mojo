@@ -316,6 +316,36 @@ def test_a_kept_tree_costs_little_within_a_body() raises:
     _ = body^
 
 
+def test_huffman_counts_with_ties_and_reused_scratch() raises:
+    var sc = _Scratch()
+    var lengths = List[Int](length=8, fill=0)
+    # A leaf and a node with the same weight compete for a place.
+    # Choosing leaves first makes every code here two bits long.
+    var freq: List[Int] = [1, 0, 1, 2, 0, 2, 0, 0]
+    _build_lengths(freq, 8, 7, lengths, sc)
+    for i in range(8):
+        assert_equal(lengths[i], 2 if freq[i] > 0 else 0)
+    assert_equal(sc.count[2], 4)
+
+    # Every available code at the limit is needed, even though the
+    # unconstrained tree would put several nodes below that depth.
+    var skewed: List[Int] = [1, 1, 2, 3, 5, 8, 13, 21]
+    _build_lengths(skewed, 8, 3, lengths, sc)
+    assert_equal(sc.count[3], 8)
+    for i in range(8):
+        assert_equal(lengths[i], 3)
+
+    # The root alone has no internal children. No previous count,
+    # length or parent link may affect these two leaves.
+    var pair: List[Int] = [0, 0, 1, 0, 0, 0, 0, 42]
+    _build_lengths(pair, 8, 7, lengths, sc)
+    for i in range(8):
+        assert_equal(lengths[i], 1 if pair[i] > 0 else 0)
+    assert_equal(sc.count[1], 2)
+    for i in range(2, 8):
+        assert_equal(sc.count[i], 0)
+
+
 def test_length_limits_keep_codes_complete() raises:
     # Fibonacci frequencies make the deepest Huffman trees. Held to max_bits,
     # the code must still be complete (its Kraft sum exactly 1): counting

@@ -152,7 +152,6 @@ struct _Scratch(Movable):
     var leaf_weight: List[Int]
     var node_weight: List[Int]
     var parent: List[Int]
-    var depth: List[Int]
     var count: List[Int]
     var next: List[Int]
 
@@ -160,8 +159,7 @@ struct _Scratch(Movable):
         self.keys = List[Int](length=LITLEN_CODES, fill=0)
         self.leaf_weight = List[Int](length=LITLEN_CODES + 2, fill=0)
         self.node_weight = List[Int](length=LITLEN_CODES, fill=0)
-        self.parent = List[Int](length=2 * LITLEN_CODES, fill=0)
-        self.depth = List[Int](length=2 * LITLEN_CODES, fill=0)
+        self.parent = List[Int](length=LITLEN_CODES, fill=0)
         self.count = List[Int](length=_MAX_BITS + 2, fill=0)
         self.next = List[Int](length=_MAX_BITS + 2, fill=0)
 
@@ -186,13 +184,10 @@ def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int
     var leaf_weight = sc.leaf_weight.unsafe_ptr()
     var node_weight = sc.node_weight.unsafe_ptr()
     var parent = sc.parent.unsafe_ptr()
-    var depth = sc.depth.unsafe_ptr()
     var count = sc.count.unsafe_ptr()
-    # Two queues: the sorted leaves (0 to m - 1), then the internal nodes in the
-    # order they're made (m on; their weights never decrease). Each step joins the two
-    # lightest, a leaf on a tie: two leaves, a leaf and a node, or two nodes. Which it
-    # is comes from the first two of each queue at once, as selects, not branches: each
-    # step waits on the one before, and which queue wins is random.
+    # Merge sorted leaves and nodes in order of weight, taking leaves
+    # on ties. Only internal nodes need parent links. Their weights
+    # never decrease, so their parent indices never decrease either.
     for k in range(m):
         leaf_weight[unsafe_offset=k] = keys[unsafe_offset=k] >> 9
     leaf_weight[unsafe_offset=m] = _NO_NODE
@@ -206,48 +201,44 @@ def _build_lengths(freq: List[Int], nsym: Int, max_bits: Int, mut lens: List[Int
         var l1 = leaf_weight[unsafe_offset=leaf + 1]
         var n0 = node_weight[unsafe_offset=node]
         var n1 = node_weight[unsafe_offset=node + 1]
-        var leaf_first = l0 <= n0
-        var leaves = Int(leaf_first) + Int((l1 <= n0) if leaf_first else (l0 <= n1))
-        parent[unsafe_offset=leaf if leaves > 0 else m + node] = m + j
-        parent[unsafe_offset=leaf + 1 if leaves == 2 else m + node + 1 - leaves] = m + j
-        node_weight[unsafe_offset=j] = (l0 if leaves > 0 else n1) + (l1 if leaves == 2 else n0)
+        # Take two leaves if l1 <= n0, no leaves if n1 < l0, else one.
+        # The lighter of l0 and n1 and the lighter of l1 and n0
+        # are the two selected weights, in either order.
+        var leaves = 1 + Int(l1 <= n0) - Int(n1 < l0)
+        node_weight[unsafe_offset=j] = min(l0, n1) + min(l1, n0)
+        # Links for nodes left on the queue are overwritten next time.
+        parent[unsafe_offset=node] = j
+        parent[unsafe_offset=node + 1] = j
         leaf += leaves
         node += 2 - leaves
-    var root = 2 * m - 2
-    depth[unsafe_offset=root] = 0
-    var k = root - 1
-    while k >= 0:
-        depth[unsafe_offset=k] = depth[unsafe_offset=parent[unsafe_offset=k]] + 1
-        k -= 1
+
     for b in range(max_bits + 2):
         count[unsafe_offset=b] = 0
-    # The leaves' depths, counted a run at a time: sorted by weight, they come in long
-    # runs, and adding one at a time would have each add wait on the last.
-    var run_depth = depth[unsafe_offset=0]
-    var run = 0
-    for i in range(m):
-        var d = depth[unsafe_offset=i]
-        if d != run_depth:
-            count[unsafe_offset=min(run_depth, max_bits)] += run
-            run_depth = d
-            run = 0
-        run += 1
-    count[unsafe_offset=min(run_depth, max_bits)] += run
-    # Every node past max_bits, the internal ones too, as zlib's gen_bitlen
-    # counts them. Counting only the leaves under-corrects a tree that runs
-    # two or more levels past max_bits, and the code comes out
-    # over-subscribed: a stream no decoder takes.
-    var overflow = 0
-    for k in range(root):
-        overflow += Int(depth[unsafe_offset=k] > max_bits)
-    while overflow > 0:
+    # Walk from the root back through the internal nodes, one depth
+    # at a time. Each child that isn't an internal node is a leaf.
+    var first = m - 2
+    var slots = 2
+    var depth = 1
+    while first > 0 and depth < max_bits:
+        var start = first
+        while first > 0 and parent[unsafe_offset=first - 1] >= start:
+            first -= 1
+        var internal = start - first
+        count[unsafe_offset=depth] = slots - internal
+        slots = 2 * internal
+        depth += 1
+    # Each internal node left at or below the limit adds one leaf
+    # and two children beyond the limit. One redistribution per such
+    # node accounts for all the overflow, including internal children.
+    count[unsafe_offset=depth] = slots + first
+    while first > 0:
         var bits = max_bits - 1
         while count[unsafe_offset=bits] == 0:
             bits -= 1
         count[unsafe_offset=bits] -= 1
         count[unsafe_offset=bits + 1] += 2
         count[unsafe_offset=max_bits] -= 1
-        overflow -= 2
+        first -= 1
     # The rarest symbols (first in `keys`) take the longest codes.
     var i = 0
     var bits = max_bits
