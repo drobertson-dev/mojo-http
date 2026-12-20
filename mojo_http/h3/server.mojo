@@ -45,7 +45,7 @@ tunnels, the QPACK dynamic table.
 
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
-from mojo_http.h2.server import _valid_field, build_request_head
+from mojo_http.h2.server import _connection_specific, _eq, _valid_field, build_request_head
 from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
@@ -491,16 +491,6 @@ def _frame(h: H3Ptr, q: QuicPtr, i: Int, frame_type: Int, data: Int, n: Int, hea
         q[].stream_write(i, data, n)
 
 
-def _connection_specific(p: Int, n: Int) -> Bool:
-    return (
-        eq_ignore_case(p, n, "connection")
-        or eq_ignore_case(p, n, "keep-alive")
-        or eq_ignore_case(p, n, "proxy-connection")
-        or eq_ignore_case(p, n, "transfer-encoding")
-        or eq_ignore_case(p, n, "upgrade")
-    )
-
-
 def _insert_date(h: H3Ptr, q: QuicPtr, value: Int, value_len: Int, second: Int):
     """This second's Date into the client's dynamic table, on our encoder
     stream (opened the first time). Without a unidirectional stream to
@@ -888,8 +878,8 @@ def _on_trailers(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr) -> Int:
         # rejects pseudo-headers in trailers.
         if (
             not _valid_field(base, no, nl, vo, vl)
-            or _connection_specific(base + no, nl)
-            or (eq_ignore_case(base + no, nl, "te") and not eq_ignore_case(base + vo, vl, "trailers"))
+            or _connection_specific[_eq](base + no, nl)
+            or (_eq(base + no, nl, "te") and not eq_ignore_case(base + vo, vl, "trailers"))
         ):
             return _broken(h, q, hs)
     _ = decoded^

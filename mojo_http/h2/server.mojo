@@ -62,6 +62,7 @@ socket (close), `idle_timeout_ms` with no streams (GOAWAY).
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.sys import size_of
 
+from mojo_http.http.ascii import ascii_prefix
 from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
 from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, sendable_value, target_valid, utf8_valid
 from mojo_http.http.response import ResponseFields, reason_phrase
@@ -992,27 +993,28 @@ def _spend(h: H2Ptr, reset: Bool) -> Bool:
 
 
 @always_inline
-def _bad_name_byte(c: Int) -> Bool:
-    return c <= 0x20 or (c >= 0x41 and c <= 0x5A) or c >= 0x7F or c == 0x3A
+def _allowed_name(c: UInt8) -> Bool:
+    return 0x20 < c < 0x7F and c != 0x3A and not (0x41 <= c <= 0x5A)
 
 
 def _valid_field(base: Int, no: Int, nl: Int, vo: Int, vl: Int) -> Bool:
     """RFC 9113 8.2.1, for a regular (non-pseudo) field."""
     if nl == 0:
         return False
-    for k in range(nl):
-        if _bad_name_byte(_b(base + no + k)):
-            return False
+    if ascii_prefix[_allowed_name](base + no, nl) != nl:
+        return False
     return sendable_value(base + vo, vl)
 
 
-def _connection_specific(p: Int, n: Int) -> Bool:
+def _connection_specific[equal: def(Int, Int, StringSpan) thin -> Bool = eq_ignore_case](p: Int, n: Int) -> Bool:
+    # A request field has already passed the lowercase check. An
+    # application may write response fields in any ASCII case.
     return (
-        eq_ignore_case(p, n, "connection")
-        or eq_ignore_case(p, n, "keep-alive")
-        or eq_ignore_case(p, n, "proxy-connection")
-        or eq_ignore_case(p, n, "transfer-encoding")
-        or eq_ignore_case(p, n, "upgrade")
+        equal(p, n, "connection")
+        or equal(p, n, "keep-alive")
+        or equal(p, n, "proxy-connection")
+        or equal(p, n, "transfer-encoding")
+        or equal(p, n, "upgrade")
     )
 
 
@@ -1110,7 +1112,7 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http
                 return False  # unknown, or a response pseudo-header
             continue
         first_regular = min(first_regular, k)
-        if not _valid_field(base, no, nl, vo, vl) or _connection_specific(base + no, nl):
+        if not _valid_field(base, no, nl, vo, vl) or _connection_specific[_eq](base + no, nl):
             return False
         if _eq(base + no, nl, "te"):
             if not eq_ignore_case(base + vo, vl, "trailers"):
@@ -1193,10 +1195,8 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http
         # HTTP/1.1 would have it).
         var at = sc[].inbuf.end
         sc[].inbuf.append_str("host")
-        hd[].headers.append(at)
-        hd[].headers.append(4)
-        hd[].headers.append(f[unsafe_offset=4 * authority + 2])
-        hd[].headers.append(f[unsafe_offset=4 * authority + 3])
+        var row: Array[Int, 4] = [at, 4, f[unsafe_offset=4 * authority + 2], f[unsafe_offset=4 * authority + 3]]
+        hd[].headers.extend(Span(row))
     # A contiguous suffix. Put it after the optional Host in one copy.
     if first_regular < nf:
         hd[].headers.extend(Span(fields)[4 * first_regular : 4 * nf])

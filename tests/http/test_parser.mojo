@@ -568,6 +568,41 @@ comptime _TCHAR_HI = UInt64(0x57FFFFFFC7FFFFFE)
 """Token characters from 64 to 127: letters, ^ _ ` | ~."""
 
 
+def test_ascii_prefix_at_each_window_boundary() raises:
+    from mojo_http.http.ascii import ascii_prefix
+    from mojo_http.http.parser import _PATH, _REG, _in_class, byte_class, host_valid
+
+    # Exercise the overlapping ends, unaligned input, multiple windows
+    # and every possible reason for the first window to stop.
+    for n in range(1, 42):
+        var data = List[UInt8](length=n + 1, fill=97)
+        var p = Int(data.unsafe_ptr()) + 1
+        assert_equal(ascii_prefix[_in_class[_REG]](p, n), n)
+        for i in range(n):
+            for x in range(256):
+                var c = UInt8(x)
+                data[i + 1] = c
+                var k = byte_class(c)
+                assert_equal(ascii_prefix[_in_class[_REG]](p, n), n if k & _REG else i)
+                assert_equal(ascii_prefix[_in_class[_PATH]](p, n), n if k & _PATH else i)
+            data[i + 1] = 97
+        _ = data^
+    for n in range(1, 40):
+        var base = String("a") * n
+        var good = base + "%20"
+        var short = base + "%a"
+        var port = base + ":123"
+        var bad = base + ":9s"
+        assert_true(path_query_valid(Int(good.unsafe_ptr()), good.byte_length()))
+        assert_false(path_query_valid(Int(short.unsafe_ptr()), short.byte_length()))
+        assert_true(host_valid(Int(port.unsafe_ptr()), port.byte_length()))
+        assert_false(host_valid(Int(bad.unsafe_ptr()), bad.byte_length()))
+        _ = good^
+        _ = short^
+        _ = port^
+        _ = bad^
+
+
 def test_the_byte_class_table_matches_the_masks() raises:
     from mojo_http.http.parser import (
         _AUTH_HI,

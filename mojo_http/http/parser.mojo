@@ -22,7 +22,7 @@ Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
-from mojo_http.http.ascii import same_ascii
+from mojo_http.http.ascii import ascii_prefix, same_ascii
 from mojo_http.http.buffer import FIELDS_CAPACITY, bytes_equal
 from mojo_http.platform.socket import Ipv6, parse_ipv6
 
@@ -119,7 +119,12 @@ comptime _REG = 8
 @always_inline
 def byte_class(c: UInt8) -> Int:
     """The classes of byte `c` (`_CLASS`)."""
-    return Int(_byte(Int(_CLASS.ptr()), Int(c))) - 48
+    return Int(_CLASS.as_bytes()[Int(c)]) - 48
+
+
+@always_inline
+def _in_class[mask: Int](c: UInt8) -> Bool:
+    return (byte_class(c) & mask) != 0
 
 
 @always_inline
@@ -203,7 +208,8 @@ def path_query_valid(p: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `p` are a URI path and query (RFC 3986):
     ASCII, with anything else percent-encoded. Raw UTF-8, a fragment, a
     backslash or a malformed escape fails, over HTTP/1.1 and HTTP/2 alike."""
-    return _uri_bytes(p, n, _PATH)
+    var i = ascii_prefix[_in_class[_PATH]](p, n)
+    return i == n or _uri_bytes(p + i, n - i, _PATH)
 
 
 @always_inline
@@ -307,9 +313,7 @@ def host_valid(p: Int, n: Int) -> Bool:
     anything else goes to `_host_valid_rest`. Not inlined: in the parser's
     own frame these loops keep their pointers in memory and take twice the
     instructions a byte (bench/parse_cost.mojo)."""
-    var i = 0
-    while i < n and (byte_class(_byte(p, i)) & _REG) != 0:
-        i += 1
+    var i = ascii_prefix[_in_class[_REG]](p, n)
     if i == n:
         return n > 0
     if i == 0 or _byte(p, i) != COLON:

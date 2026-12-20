@@ -3,7 +3,7 @@ against the plain byte-by-byte rules they stand for, over random fields:
 every length around a word, every byte that matters at every place."""
 from std.testing import assert_equal, TestSuite
 
-from mojo_http.h2.server import _eq, _valid_field
+from mojo_http.h2.server import _connection_specific, _eq, _valid_field
 
 
 struct Rng:
@@ -78,6 +78,33 @@ def test_values_agree_with_the_byte_rule() raises:
         var got = _valid_field(base, 0, len(name), len(name), len(value))
         assert_equal(got, reference_valid(name, value), String("value of ", n, " bytes"))
         _ = buf^
+
+
+def test_each_name_byte_at_each_position() raises:
+    for n in range(1, 42):
+        var data = List[UInt8](length=n + 1, fill=97)
+        var base = Int(data.unsafe_ptr())
+        for i in range(n):
+            for c in range(256):
+                data[1 + i] = UInt8(c)
+                assert_equal(_valid_field(base, 1, n, 1 + n, 0), not _bad_name_byte(c))
+            data[1 + i] = 97
+        _ = data^
+
+
+def test_connection_fields_on_input_and_output() raises:
+    var names: List[String] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "upgrades"]
+    for i in range(len(names)):
+        var data = List[UInt8]()
+        for c in names[i].as_bytes():
+            data.append(c)
+        var p = Int(data.unsafe_ptr())
+        assert_equal(_connection_specific[_eq](p, len(data)), i < 5)
+        assert_equal(_connection_specific(p, len(data)), i < 5)
+        data[0] -= 32
+        assert_equal(_valid_field(p, 0, len(data), len(data), 0), False)
+        assert_equal(_connection_specific(p, len(data)), i < 5)
+        _ = data^
 
 
 def test_names_compare_as_bytes_do() raises:
