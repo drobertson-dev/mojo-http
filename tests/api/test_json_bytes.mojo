@@ -200,5 +200,50 @@ def test_raw_json_is_written_as_it_is() raises:
     _ = tags^
 
 
+@fieldwise_init
+struct Card(Copyable):
+    var title: String
+    var section: Flatten[Group]
+    var extra: RawJson
+    var rank: Int
+
+
+@fieldwise_init
+struct Catalog(Copyable):
+    var card: Card
+    var suffix: String
+    var done: Bool
+
+
+def test_nested_reservations_survive_growth_and_compaction() raises:
+    var raw = String('{"counts":[2,3],"names":["www","xyz"]}')
+    for count in [0, 1, 3, 31, 32, 33, 68]:
+        var values = List[String]()
+        var want = String('live{"card":{"title":"one","group_name":"a","items":[')
+        for i in range(count):
+            if i != 0:
+                want += ","
+            if i % 8 == 0 or i == count - 1:
+                values.append(String("a\t", i, '"', "m" * 140))
+            else:
+                values.append(String(i))
+            write_string(values[i], want)
+        want += String('],"selected":false,"extra":', raw, ',"rank":-1234567890123456}')
+        want += ',"suffix":"the end","done":true}'
+        var group = Group("a", values^, False)
+        var card = Card("one", Flatten(group), RawJson(raw), -1234567890123456)
+        var catalog = Catalog(card^, "the end", True)
+        for capacity in [0, 31, 128, 250, 512, 1024, 4096]:
+            var out = ByteBuf(capacity)
+            for _ in range(2):
+                out.clear()
+                out.append_str("consumedlive")
+                out.consume(8)
+                encode_bytes(catalog, out)
+                assert_equal(out.to_string(), want)
+        _ = group^
+    _ = raw^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

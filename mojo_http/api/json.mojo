@@ -680,9 +680,8 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
             comptime if conforms_to(V, Copyable & Deinitable):
                 _encode_dict(Pointer[Dict[String, V], ImmUntrackedOrigin](unsafe_from_address=a)[], out)
     elif K == K_MODEL:
-        out.append_byte(0x7B)  # {
-        encode_fields_bytes(v, out)
-        out.append_byte(0x7D)  # }
+        out.reserve(2 + _fields_room[T, 0]())
+        _object[T, 0](v, out)
     else:
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, List, Optional or a model)"
 
@@ -692,21 +691,36 @@ def _key_room[first: Bool, name: StaticString]() -> Int:
     return name.byte_length() + (3 if first else 4)
 
 
-def _run_room[T: AnyType, f: Int]() -> Int:
-    """Space for a run of scalar fields, assuming short plain strings.
-    A longer string or an escape ends the run and reserves the suffix again."""
+def _value_room[T: AnyType]() -> Int:
+    """Count scalar and nested model bytes. Unbounded fields will
+    reserve their own space and restore the suffix before returning."""
+    comptime K = kind[T]()
+    comptime if K == K_INT:
+        return _INT_ROOM
+    elif K == K_BOOL:
+        return 5
+    elif K == K_STRING:
+        return _SHORT + 2
+    elif K == K_MODEL:
+        return 2 + _fields_room[T, 0]()
+    elif conforms_to(T, Flattened):
+        # A flattened member contributes its fields even if the wrapper
+        # also has a standalone JsonWritable implementation.
+        comptime assert kind[T.Fields]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
+        comptime assert reflect[T.Fields].field_count() > 0, "mojo_http.api: Flatten of a model with no fields"
+        return _fields_room[T.Fields, 0]()
+    else:
+        return 0
+
+
+def _fields_room[T: AnyType, f: Int]() -> Int:
     comptime if f >= reflect[T].field_count():
         return 0
     else:
         comptime names = reflect[T].field_names()
-        comptime types = reflect[T].field_types()
-        comptime K = kind[types[f]]()
-        comptime if K == K_STRING or K == K_INT or K == K_BOOL:
-            comptime room = _SHORT + 2 if K == K_STRING else (_INT_ROOM if K == K_INT else 5)
-            comptime n = _key_room[f == 0, names[f]]()
-            return n + room + _run_room[T, f + 1]()
-        else:
-            return 0
+        comptime FT = reflect[T].field_types()[f]
+        comptime key = Int(f > 0) if conforms_to(FT, Flattened) else _key_room[f == 0, names[f]]()
+        return key + _value_room[FT]() + _fields_room[T, f + 1]()
 
 
 def _key[first: Bool, name: StaticString]() -> Array[UInt8, _key_room[first, name]()]:
@@ -736,43 +750,57 @@ def _append_key[first: Bool, name: StaticString, reserved: Bool = False](mut out
 
 
 @always_inline
-def _member[T: AnyType, f: Int, FT: AnyType](ref field: FT, mut out: ByteBuf):
-    comptime K = kind[FT]()
+def _object[T: AnyType, suffix: Int](ref v: T, mut out: ByteBuf):
+    out.unsafe_tail()[] = 0x7B
+    out.end += 1
+    _members[T, suffix + 1](v, out)
+    out.unsafe_tail()[] = 0x7D
+    out.end += 1
+
+
+@always_inline
+def _members[T: AnyType, suffix: Int](ref v: T, mut out: ByteBuf):
+    """The caller reserved _fields_room[T, 0]() + suffix bytes. Carry
+    the room for all following fields and closing braces across calls
+    that can grow or compact the buffer."""
     comptime names = reflect[T].field_names()
-    comptime room = _run_room[T, f]()
-    comptime if room > 0:
-        comptime if f == 0:
-            out.reserve(room)
-        elif _run_room[T, f - 1]() == 0:
-            out.reserve(room)
-    _append_key[f == 0, names[f], room > 0](out)
-    comptime if K == K_INT:
-        var n = _decimal(out.unsafe_tail(), rebind[Int](field))
-        out.end += n
-    elif K == K_STRING:
-        _emit_string[_run_room[T, f + 1]()](rebind[String](field), out)
-    elif K == K_BOOL:
-        _emit_bool(rebind[Bool](field), out)
-    else:
-        encode_bytes(field, out)
+    comptime types = reflect[T].field_types()
+    comptime for f in range(reflect[T].field_count()):
+        comptime FT = types[f]
+        comptime tail = suffix + _fields_room[T, f + 1]()
+        comptime K = kind[FT]()
+        ref field = reflect[T].field_ref[f](v)
+        comptime if conforms_to(FT, Flattened):
+            comptime if f > 0:
+                out.unsafe_tail()[] = 0x2C  # ,
+                out.end += 1
+            _members[FT.Fields, tail](Pointer[FT.Fields, ImmUntrackedOrigin](unsafe_from_address=field.fields_addr())[], out)
+        else:
+            _append_key[f == 0, names[f], True](out)
+            comptime if K == K_INT:
+                var n = _decimal(out.unsafe_tail(), rebind[Int](field))
+                out.end += n
+            elif K == K_STRING:
+                _emit_string[tail](rebind[String](field), out)
+            elif K == K_BOOL:
+                _emit_bool(rebind[Bool](field), out)
+            elif K == K_MODEL:
+                _object[FT, tail](field, out)
+            else:
+                encode_bytes(field, out)
+                comptime if tail > 0:
+                    out.reserve(tail)
 
 
 @always_inline
 def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """A model's fields as `encode_bytes` writes them, without the braces
-    (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
+    (`"a":1,"b":2`) for a `JsonWritable` that adds fields of its own."""
     comptime assert kind[T]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
-    comptime types = reflect[T].field_types()
-    comptime for f in range(reflect[T].field_count()):
-        comptime FT = types[f]
-        comptime if conforms_to(FT, Flattened):
-            comptime assert reflect[FT.Fields].field_count() > 0, "mojo_http.api: Flatten of a model with no fields"
-            comptime if f > 0:
-                out.append_byte(0x2C)  # ,
-            ref field = reflect[T].field_ref[f](v)
-            encode_fields_bytes(Pointer[FT.Fields, ImmUntrackedOrigin](unsafe_from_address=field.fields_addr())[], out)
-        else:
-            _member[T, f, FT](reflect[T].field_ref[f](v), out)
+    comptime room = _fields_room[T, 0]()
+    comptime if room > 0:
+        out.reserve(room)
+    _members[T, 0](v, out)
 
 
 struct Unfiltered(Copyable):
