@@ -2036,6 +2036,24 @@ def test_router_preserves_registration_order() raises:
     assert_equal(got, want)
 
 
+def test_router_failed_capture_is_local_to_the_candidate() raises:
+    var r = Router()
+    r.get("/api/:a/:b/last", _pair)
+    r.post("/api/:a/:b/show", _pair)
+    r.get("/api/:b/:a/show", _pair)
+    r.get("/api/:b/*rest", _pair)
+    var server = HttpServer.start(r^, "127.0.0.1", 0, workers=1)
+    var req = String()
+    for path in ["/api/one/two/show", "/api/one/two/last", "/api/one/two", "/api/one//show"]:
+        req += String("GET ", path, " HTTP/1.1\r\nHost: t\r\n\r\n")
+    req += "POST /api/red/blue/show HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    var resp = run_exchange(server.port(), req)
+    server.stop()
+    _ = server.join()
+    var want: List[String] = ["two+one", "one+two", "+one", "+one", "red+blue"]
+    assert_equal(_answers(resp), want)
+
+
 def test_router_repeated_paths_and_parameters() raises:
     var r = Router()
     r.get("/a", _get_a)

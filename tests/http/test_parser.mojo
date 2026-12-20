@@ -17,6 +17,7 @@ from mojo_http.http.parser import (
     parse_head,
     path_query_valid,
     printable8,
+    query_value,
 )
 
 
@@ -28,6 +29,26 @@ def parse(s: String, mut h: RequestHead) -> Int:
 
 def field(s: String, off: Int, n: Int) -> String:
     return String(s[byte=off : off + n])
+
+
+def _query(s: StringSpan, key: StringSpan) -> String:
+    var at = 0
+    var n = 0
+    if not query_value(Int(s.unsafe_ptr()), s.byte_length(), Int(key.unsafe_ptr()), key.byte_length(), at, n):
+        return "absent"
+    return String(s[byte=at : at + n])
+
+
+def test_query_last_value_and_empty_fields() raises:
+    assert_equal(_query("a=1&other&r=2&a=3&", "a"), "3")
+    assert_equal(_query("a=1&a", "a"), "")
+    assert_equal(_query("a=1&a=", "a"), "")
+    assert_equal(_query("a=%26=%3D&aa=2&", "a"), "%26=%3D")
+    assert_equal(_query("=1&", ""), "1")
+    assert_equal(_query("=1&&", ""), "")
+    assert_equal(_query("a&&b", ""), "")
+    assert_equal(_query("", ""), "absent")
+    assert_equal(_query("aaa&a=b", "aa"), "absent")
 
 
 def test_ascii_comparison() raises:

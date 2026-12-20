@@ -80,7 +80,7 @@ from mojo_http.runtime.io import (
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
 from .app import App, Endpoint, FnApp, ResponseHook, ResponseInfo, Resolver, _on_response, _resolve
-from .buffer import ByteBuf
+from .buffer import ByteBuf, bytes_equal
 from .parser import (
     ChunkedDecoder,
     RequestHead,
@@ -666,7 +666,7 @@ struct Request(TrivialRegisterPassable):
         var c = _conn(a)
         var k = 0
         while k < len(c[].params):
-            if c[].params[k + 1] == name.byte_length() and _same_bytes(c[].params[k], Int(name.unsafe_ptr()), c[].params[k + 1]):
+            if c[].params[k + 1] == name.byte_length() and bytes_equal(c[].params[k], Int(name.unsafe_ptr()), c[].params[k + 1]):
                 var n = c[].params[k + 3]
                 if n < 0:
                     return _view(c[].inbuf.ptr() + c[].params[k + 2], -n - 1)
@@ -694,6 +694,18 @@ struct Request(TrivialRegisterPassable):
         var s = src_at(_conn(a)[].src)
         return exec_at(s[].executor)[].io.reaps if s[].uring else -1
 
+    def _param_mark(self) -> Int:
+        var a = self._c()
+        return len(_conn(a)[].params) if a != 0 else 0
+
+    def _undo_params(self, mark: Int):
+        """Forget tentative captures when a later path segment fails."""
+        var a = self._c()
+        if a != 0:
+            var c = _conn(a)
+            while len(c[].params) > mark:
+                _ = c[].params.pop()
+
     def add_param(self, name: StringSpan, value: StringSpan):
         """Record a path parameter for `param` (at most 32). `name` must stay
         valid as long as the application does (its own strings); `value` is
@@ -704,18 +716,15 @@ struct Request(TrivialRegisterPassable):
         var c = _conn(a)
         var v = Int(value.unsafe_ptr())
         var n = value.byte_length()
-        c[].params.append(Int(name.unsafe_ptr()))
-        c[].params.append(name.byte_length())
         var base = c[].inbuf.ptr()
         # Inside the buffer only if it starts there: an empty value at its
         # very end may be the start of whatever follows it (the ASGI
         # bridge's queue address, say), not a view that moves with it.
         if v >= base and v < base + c[].inbuf.cap and v + n <= base + c[].inbuf.cap:
-            c[].params.append(v - base)
-            c[].params.append(-n - 1)
-        else:
-            c[].params.append(v)
-            c[].params.append(n)
+            v -= base
+            n = -n - 1
+        var row: Array[Int, 4] = [Int(name.unsafe_ptr()), name.byte_length(), v, n]
+        c[].params.extend(Span(row))
 
     def _note(self, name: StaticString, a: Int, b: Int):
         """Two words kept with the request under `name`, for an application
@@ -724,10 +733,8 @@ struct Request(TrivialRegisterPassable):
         var c = self._c()
         if c == 0 or b < 0:
             return
-        _conn(c)[].params.append(Int(name.unsafe_ptr()))
-        _conn(c)[].params.append(name.byte_length())
-        _conn(c)[].params.append(a)
-        _conn(c)[].params.append(b)
+        var row: Array[Int, 4] = [Int(name.unsafe_ptr()), name.byte_length(), a, b]
+        _conn(c)[].params.extend(Span(row))
 
     def _noted(self, name: StaticString, skip: Int, mut a: Int, mut b: Int) -> Bool:
         """The words of a `_note` under `name`: the last one made, or with
@@ -739,7 +746,7 @@ struct Request(TrivialRegisterPassable):
         var k = len(p[].params) - 4
         var left = skip
         while k >= 0:
-            if p[].params[k + 1] == name.byte_length() and _same_bytes(p[].params[k], Int(name.unsafe_ptr()), p[].params[k + 1]):
+            if p[].params[k + 1] == name.byte_length() and bytes_equal(p[].params[k], Int(name.unsafe_ptr()), p[].params[k + 1]):
                 if left == 0:
                     a = p[].params[k + 2]
                     b = p[].params[k + 3]
@@ -758,16 +765,6 @@ struct Request(TrivialRegisterPassable):
         HTTP/2 or HTTP/3 (shown as the GET it stands for); see
         `Response.websocket`."""
         return is_upgrade(self)
-
-def _same_bytes(a: Int, b: Int, n: Int) -> Bool:
-    var pa = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
-    var pb = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b)
-    var i = 0
-    while i < n:
-        if pa[unsafe_offset=i] != pb[unsafe_offset=i]:
-            return False
-        i += 1
-    return True
 
 @fieldwise_init
 struct Context(TrivialRegisterPassable):

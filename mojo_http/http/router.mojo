@@ -360,17 +360,21 @@ struct Router(App):
                 return True
             if pos > n:
                 return False
+            if kind == _LIT:
+                # The segment's length and boundary are known.
+                if sl > n - pos or (pos + sl < n and _byte(path, pos + sl) != byte["/"]()):
+                    return False
+                if not bytes_equal(path + pos, base + off, sl):
+                    return False
+                pos += sl + 1
+                continue
             var j = pos
             while j < n and _byte(path, j) != byte["/"]():
                 j += 1
-            if kind == _LIT:
-                if not _same(path + pos, j - pos, base + off, sl):
-                    return False
-            else:
-                if j == pos:
-                    return False
-                if record:
-                    req.add_param(_span(base + off, sl), _span(path + pos, j - pos))
+            if j == pos:
+                return False
+            if record:
+                req.add_param(_span(base + off, sl), _span(path + pos, j - pos))
             pos = j + 1
         return pos == n + 1
 
@@ -417,11 +421,14 @@ struct Router(App):
             if r.literal >= 0:
                 if not _same(base + r.literal, r.pattern_off + r.pattern_len - r.literal, p + start, n - start):
                     continue
-            elif not self._match(k, p, n, req, False):
-                continue
-            if self._method_ok(k, mp, mn, head):
-                if r.literal < 0:
-                    _ = self._match(k, p, n, req, True)
+            var take = self._method_ok(k, mp, mn, head)
+            if r.literal < 0:
+                var mark = req._param_mark() if take else 0
+                if not self._match(k, p, n, req, take):
+                    if take:
+                        req._undo_params(mark)
+                    continue
+            if take:
                 self.last_match = k
                 return r.endpoint
             if other < 0:

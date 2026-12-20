@@ -23,7 +23,7 @@ from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
 from mojo_http.http.ascii import same_ascii
-from mojo_http.http.buffer import FIELDS_CAPACITY
+from mojo_http.http.buffer import FIELDS_CAPACITY, bytes_equal
 from mojo_http.platform.socket import Ipv6, parse_ipv6
 
 comptime CR = UInt8(13)
@@ -1288,23 +1288,19 @@ def query_value(p: Int, n: Int, name: Int, name_len: Int, mut at: Int, mut lengt
     """The last value of the parameter `name` in the `n`-byte query at `p`, as it came:
     its offset and length, or False if it isn't there."""
     var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)
-    var np = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=name)
-    var found = False
-    var i = 0
-    while i < n:
-        var start = i
-        while i < n and bp[unsafe_offset=i] != byte["&"]():
-            i += 1
+    # Look from the end for the last value. A trailing '&' closes
+    # its field and does not introduce a further empty field.
+    var end = n
+    while end > 0:
+        var start = end - 1
+        var stop = start if bp[unsafe_offset=start] == byte["&"]() else end
+        while start > 0 and bp[unsafe_offset=start - 1] != byte["&"]():
+            start -= 1
         var value = start + name_len
-        if i >= value and (i == value or bp[unsafe_offset=value] == byte["="]()):
-            var same = True
-            for k in range(name_len):
-                if bp[unsafe_offset=start + k] != np[unsafe_offset=k]:
-                    same = False
-                    break
-            if same:
-                found = True
-                at = value + 1 if i > value else value
-                length = i - at
-        i += 1
-    return found
+        if value <= stop and (value == stop or bp[unsafe_offset=value] == byte["="]()):
+            if bytes_equal(p + start, name, name_len):
+                at = value + 1 if stop > value else value
+                length = stop - at
+                return True
+        end = start
+    return False
