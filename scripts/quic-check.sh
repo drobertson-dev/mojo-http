@@ -48,6 +48,9 @@ run_check() { # program, check script, server args...
     prog=$1
     check=$2
     shift 2
+    # Clear the previous server's ready line in the parent. The poll can
+    # run before the background shell redirects its output.
+    : >"$LOGS/$prog.log" || return 1
     perl -e 'for (split / /, shift) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if $k } exec @ARGV' \
         "$RUN_ENV" "$CONF/$prog" "$@" >"$LOGS/$prog.log" 2>&1 &
     SERVER=$!
