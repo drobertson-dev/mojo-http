@@ -612,6 +612,31 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
         _encode_value(v, out)
 
 
+@always_inline
+def _string_list[suffix: Int](ref lst: List[String], mut out: ByteBuf):
+    """Write each short string and its separator with one space check.
+    Leave room for the closing bracket and the caller's remaining fields,
+    including after the general writer grows or compacts the buffer."""
+    var lead: UInt8 = 0x5B  # [
+    if not lst:
+        out.reserve(2 + suffix)
+        out.unsafe_tail()[] = lead
+        out.end += 1
+    for s in lst:
+        var n = s.byte_length()
+        # The opening bracket takes the first comma's place.
+        if n <= _SHORT and out.writable() >= n + 4 + suffix and _quoted(s, out.unsafe_tail().unsafe_offset(1)):
+            out.unsafe_tail()[] = lead
+            out.end += n + 3
+        else:
+            out.append_byte(lead)
+            _write_string_rest(s, out)
+            out.reserve(1 + suffix)
+        lead = 0x2C  # ,
+    out.unsafe_tail()[] = 0x5D  # ]
+    out.end += 1
+
+
 def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
     """`encode_bytes` for the types it doesn't write in place."""
     comptime K = kind[T]()
@@ -630,6 +655,8 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
             out.append_str("null")  # NaN and the infinities have no JSON form
     elif K == K_NONE:
         out.append_str("null")
+    elif T == List[String]:
+        _string_list[0](rebind[List[String]](v), out)
     elif K == K_LIST and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
@@ -786,6 +813,8 @@ def _members[T: AnyType, suffix: Int](ref v: T, mut out: ByteBuf):
                 _emit_bool(rebind[Bool](field), out)
             elif K == K_MODEL:
                 _object[FT, tail](field, out)
+            elif FT == List[String]:
+                _string_list[tail](rebind[List[String]](field), out)
             else:
                 encode_bytes(field, out)
                 comptime if tail > 0:

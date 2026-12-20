@@ -116,6 +116,26 @@ def test_string_lists_with_a_following_field() raises:
             assert_equal(out.to_string(), want)
 
 
+def test_string_list_at_the_end_of_the_buffer() raises:
+    # A list on its own has no model reservation. Leave exactly enough
+    # room for each length, one byte too little, or just the separator.
+    for n in range(35):
+        var plain = String("a") * n
+        for extra in ["", "\n", "\"", "\\", "é"]:
+            var sample = plain + extra
+            var cases: List[List[String]] = [[], [sample.copy()], ["", sample.copy(), "tail"], [sample.copy(), ""]]
+            for items in cases:
+                var want = String("live")
+                encode(items, want)
+                for room in [0, 1, n + 3, n + 4, n + 5, want.byte_length() - 4]:
+                    var out = ByteBuf(32 + room)
+                    out.append_str(String("x") * (out.cap - 4 - room))
+                    out.append_str("live")
+                    out.consume(out.readable() - 4)
+                    encode_bytes(items, out)
+                    assert_equal(out.to_string(), want)
+
+
 def test_model_fields() raises:
     var tags = List[String]()
     tags.append("x")
