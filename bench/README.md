@@ -4580,3 +4580,43 @@ Nothing outside what two runs of one build differ by.
 The entry opts into the suite. Six more attacks need a `/parse` route the
 entry does not have yet (decompression, hash collisions, JSON nesting and
 big numbers, multipart).
+
+## JSON on Mojo 1.3
+
+On 20 December 2026 we compared the same HTTP Arena application at two
+library revisions. Both used the `9710545` adapter, build flags, defaults
+and pinned Mojo 1.3 toolchain. `7d2bda4` includes the router, request
+decoding, HTTP/2 dispatch, HPACK and JSON writer changes up through the
+reservation of space for nested fields. This measures their combined
+effect. Later changes are outside this comparison.
+
+The workload is the `json-h2c` URI list from
+[HTTP Arena at `3433ebf3`](https://github.com/http-arena/HttpArena/tree/3433ebf3eb09a8be177a36f4fe1f0b130abbd6f9).
+The handler reads the count and multiplier, computes the totals and
+serializes a new response for each request. The client command was
+
+```sh
+h2load -i /requests/json-h2c-uris.txt -p h2c -c 4096 -t 64 -m 32 -D 5s
+```
+
+The server ran on logical CPUs 0–7 and the client on 8–15 on one Ryzen
+7 9800X3D under WSL2. Each build had one server start and three timed
+attempts, 15 seconds apart, without a warmup. We ran `9710545` first.
+Rates use successful responses divided by measured duration. CPU columns
+give average logical CPUs used. The last two columns give server CPU
+microseconds per response from the container counters.
+
+| Revision | Attempt | Requests/s | p99 | Server CPUs | Client CPUs | User µs | System µs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `9710545` | 1 | 2,543,778.5 | 58.56ms | 7.492 | 5.038 | 2.11275 | 0.93754 |
+| `9710545` | 2 | 2,538,342.0 | 54.48ms | 7.467 | 5.062 | 2.14669 | 0.89432 |
+| `9710545` | 3 | 2,541,211.1 | 54.55ms | 7.493 | 5.035 | 2.17226 | 0.87868 |
+| `7d2bda4` | 1 | 3,223,056.1 | 64.73ms | 7.227 | 7.441 | 1.44572 | 0.86697 |
+| `7d2bda4` | 2 | 3,092,646.5 | 89.09ms | 7.337 | 7.604 | 1.44382 | 0.99761 |
+| `7d2bda4` | 3 | 3,293,470.5 | 59.18ms | 7.341 | 7.58 | 1.43549 | 0.86866 |
+
+All six attempts completed without request failures. The best rate rose
+29.5%. Server user time fell on all three attempts. Client use rose to
+7.58 of eight logical CPUs on the fastest attempt and p99 varied more
+across the three runs. The client has little spare capacity at these
+rates. These are local measurements on one host.

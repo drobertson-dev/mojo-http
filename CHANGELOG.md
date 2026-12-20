@@ -30,11 +30,19 @@
 - **A program the toolchain builds loads four libraries, not three**:
   `libLLVMSupport.so` is beside the other three in the toolchain's `lib/`,
   and the wheel carries it.
-- **A request's Huffman-coded header values are decoded once per worker,
-  not on every request.** We offer QPACK no dynamic table, so a client sends
-  every field of every request as a literal: the same authority and
-  user-agent, Huffman-coded the same way each time. Each worker now keeps
-  its last sixteen decoded literals and copies one it meets again.
+- **The router matches the current request.** It indexes registered
+  patterns and records parameters as it matches. HTTP/2 and HTTP/3
+  decode each literal and encode response headers from the current
+  fields and the protocol tables. The immutable Huffman code is shared
+  across workers and client pools.
+- **HTTP/2 can decode several complete requests together.** It runs
+  handlers in order and limits queued output. A stream can send a
+  cached static file directly and keeps its bytes alive through the
+  last frame, even when it has to wait for flow control credit.
+- **The JSON writer reserves space for nested fields together.** It
+  assembles member names at compile time and writes strings, integers
+  and separators into the response buffer. See the
+  [before and after measurements](bench/README.md#json-on-mojo-13).
 - **A connection's streams are found eight IDs at a time, and once per
   turn.** The HTTP/3 layer asked for each stream by ID up to three times a
   turn, through a one-at-a-time scan.
@@ -44,12 +52,8 @@
   acknowledged it (so no response waits): about 12 bytes on the wire for a
   small response, where it was 41. A stream's place in its connection is
   kept between lookups, and content-length is written by its static index.
-- **Request fields are checked a word at a time** (HTTP/2 and HTTP/3):
-  values eight bytes at a time for control bytes, names compared with the
-  pseudo-header and special field names a word at a time. What is accepted
-  and refused is unchanged. With the two changes above, on the HTTP/3
-  baseline profile with eight connections, the server's own CPU a request
-  fell by 24% and requests a second rose by about 6%.
+- **HTTP/2 and HTTP/3 check request fields in blocks.** They check
+  control bytes and compare field names with the same acceptance rules.
 - **An HTTP/3 response goes into its stream in one write.** Its HEADERS
   and DATA frames are composed straight into the QUIC stream's send
   buffer, where they took four writes. QUIC does less for each packet too:
@@ -58,10 +62,8 @@
   go at once, and the range sets behind both add at their end and trim at
   their start in place. QPACK keeps the sections the client has yet to
   acknowledge as a queue, where each acknowledgement moved every later
-  entry. On the HTTP/3 baseline profile with 64 connections the server's
-  own CPU a request fell by 18% in this step, and by 40% against 0.0.10
-  with the changes above; requests a second barely move there, where the
-  load generator is the limit.
+  entry. QUIC copies the ranges due for transmission straight into
+  the datagram, including ranges backed by shared file data.
 - **`JsonDocument` reads and writes a document for less.** A string with no escape in it is written back from the document's
   copy of its text instead of being decoded and encoded again; escaped
   strings decode into one arena; every array's elements and every object's
