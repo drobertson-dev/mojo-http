@@ -187,7 +187,8 @@ struct SendBuffer(Movable):
 
     def sent(mut self, offset: Int, length: Int):
         """The chunk went out (in a packet that recovery now tracks)."""
-        self.lost.remove(offset, offset + length)
+        if not self.lost.is_empty():
+            self.lost.remove(offset, offset + length)
         self.next_new = max(self.next_new, offset + length)
         if self.fin_with(offset, length):
             self.fin_sent = True

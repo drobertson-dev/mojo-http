@@ -630,8 +630,9 @@ struct QuicServer(Movable):
                 return
         var out = Int(self.send_buf.unsafe_ptr())
         var sent = 0
+        var first_stream = 0
         while sent < 64:
-            var n = c[].next_datagram(out, _SEND_BUF, now)
+            var n = c[]._burst_datagram(out, _SEND_BUF, now, first_stream)
             if n <= 0:
                 break
             self._send_one(out, n, Int(c[].peer.unsafe_ptr()), marked)
@@ -650,13 +651,14 @@ struct QuicServer(Movable):
         var peer = Int(c[].peer.unsafe_ptr())
         var size = c[].datagram_size()
         var bursts = 0
+        var first_stream = 0
         while bursts < 4:
             bursts += 1
             var total = 0
             var seg = 0
             self.gso_sizes.clear()
             while len(self.gso_sizes) < GSO_MAX and total + size <= _GSO_BYTES:
-                var n = c[].next_datagram(base + total, size, now, fill=True)
+                var n = c[]._burst_datagram(base + total, size, now, first_stream, fill=True)
                 if n <= 0:
                     break
                 if seg == 0:

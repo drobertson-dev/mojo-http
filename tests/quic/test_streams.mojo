@@ -254,6 +254,46 @@ def test_a_one_way_stream_of_ours_stays_until_we_end_it() raises:
     _ = config^
 
 
+def test_a_full_packet_leaves_the_next_stream_for_later() raises:
+    var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
+    var id = List[UInt8](length=8, fill=1)
+    var c = QuicConn(Int(Pointer(to=config)), id, id, id, List[UInt8](length=PEER_SIZE, fill=0), 0)
+    var a = _open(c, 0)
+    var b = _open(c, 4)
+    var d = _open(c, 8)
+    var body = List[UInt8](length=300, fill=65)
+    c.max_data_peer = 301
+    c.streams[a].send_limit = 0
+    c.stream_write(a, Int(body.unsafe_ptr()), 1)
+    c.streams[b].send_limit = 300
+    c.stream_write(b, Int(body.unsafe_ptr()), len(body))
+    c.stream_finish(b)
+    c.stream_finish(d)  # only a FIN
+    var items = List[Int]()
+    var eliciting = False
+    c._app_frames(128, items, eliciting, 0)
+    assert_true(eliciting)
+    assert_equal(c.streams[a].send.next_new, 0)
+    assert_true(0 < c.streams[b].send.next_new < 300)
+    assert_false(c.streams[d].send.fin_sent)
+    c.payload.clear()
+    c._app_frames(1200, items, eliciting, b)
+    assert_true(c.streams[b].send.fin_sent)
+    assert_true(c.streams[d].send.fin_sent)
+    assert_equal(c.sent_data, 300)
+    # The next flush has new credit for the first stream and lost
+    # bytes on the second. Only new data consumes credit.
+    c.streams[a].send_limit = 1
+    c.streams[b].send.on_lost(7, 17, False)
+    c.payload.clear()
+    c._app_frames(1200, items, eliciting, 0)
+    assert_equal(c.streams[a].send.next_new, 1)
+    assert_true(c.streams[b].send.lost.is_empty())
+    assert_equal(c.sent_data, 301)
+    _ = body^
+    _ = config^
+
+
 def test_a_probe_carries_the_response_again() raises:
     var config = TlsConfig(_read(_CERT), _read(_KEY), "\x04alpn")
     var id = List[UInt8](length=8, fill=1)

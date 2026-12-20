@@ -148,7 +148,7 @@ from .packet import QUIC_V2
 from .params import TransportParams, read_params, write_params
 from std.sys import get_defined_int
 from std.bit import count_trailing_zeros
-from std.memory import pack_bits
+from std.memory import pack_bits, unsafe_memset
 
 from .protection import INITIAL_SECRET_LEN, QUIC_V1, TAG_LEN, PacketKeys, initial_secrets, next_secret
 from .ranges import REASSEMBLY_FINAL_SIZE, REASSEMBLY_OK, REASSEMBLY_OVER, RangeSet, Reassembly
@@ -2041,7 +2041,7 @@ struct QuicConn(Movable):
 
     # ------------------------------------------------------------ sending
 
-    def _wants(self, level: Int, now: Int) -> Bool:
+    def _wants(self, level: Int, now: Int, mut first_stream: Int) -> Bool:
         """Whether a packet at `level` has something to carry."""
         if not self.tx[level].ready():
             return False
@@ -2064,8 +2064,9 @@ struct QuicConn(Movable):
                 return True
             if self.stream_frames_due:
                 return True
-            for i in range(len(self.streams)):
+            for i in range(first_stream, len(self.streams)):
                 if self._stream_can_send(i):
+                    first_stream = i
                     return True
         return False
 
@@ -2090,6 +2091,13 @@ struct QuicConn(Movable):
         length, or 0 when there's nothing to send now. With `fill`, a 1-RTT
         packet that is nearly full is padded to exactly full, so that a
         burst's datagrams share one size (for GSO)."""
+        var first_stream = 0
+        return self._burst_datagram(buf, room, now, first_stream, fill)
+
+    def _burst_datagram(mut self, buf: Int, room: Int, now: Int, mut first_stream: Int, fill: Bool = False) -> Int:
+        """One datagram in an uninterrupted flush. No stream can acquire
+        data, credit or a retransmission, or move in the list, while the
+        server is only sending. Start each new flush at stream zero."""
         if self.state == STATE_DRAINING or self.state == STATE_CLOSED:
             return 0
         self.fill = fill
@@ -2103,7 +2111,7 @@ struct QuicConn(Movable):
         var levels = Array[Int, 3](fill=0)
         var count = 0
         for level in range(3):
-            if self._wants(level, now):
+            if self._wants(level, now, first_stream):
                 levels[count] = level
                 count += 1
         if count == 0:
@@ -2117,7 +2125,7 @@ struct QuicConn(Movable):
         for k in range(count):
             var last = k == count - 1
             var pad_to = MIN_INITIAL_DATAGRAM - total if pad and last else 0
-            var n = self._packet(levels[k], buf + total, limit - total, pad_to, now)
+            var n = self._packet(levels[k], buf + total, limit - total, pad_to, now, first_stream)
             total += n
             if limit - total < 64:
                 break
@@ -2162,7 +2170,7 @@ struct QuicConn(Movable):
         if space == APP_SPACE:
             self.ack_deadline = 0
 
-    def _packet(mut self, level: Int, dst: Int, room: Int, pad_to: Int, now: Int) -> Int:
+    def _packet(mut self, level: Int, dst: Int, room: Int, pad_to: Int, now: Int, first_stream: Int = 0) -> Int:
         """Build and protect one packet at `level` into `dst`: its length,
         or 0."""
         var space = _space(level)
@@ -2203,7 +2211,7 @@ struct QuicConn(Movable):
         var items = List[Int]()
         swap(items, self.pkt_items)
         items.clear()
-        var size = self._fill(level, space, dst, budget, fixed, hlen, pn, pn_len, pad_to, now, long, items)
+        var size = self._fill(level, space, dst, budget, fixed, hlen, pn, pn_len, pad_to, now, long, items, first_stream)
         swap(items, self.pkt_items)
         return size
 
@@ -2221,6 +2229,7 @@ struct QuicConn(Movable):
         now: Int,
         long: Bool,
         mut items: List[Int],
+        first_stream: Int,
     ) -> Int:
         """`_packet`'s frames, then the packet protected after the header
         at `dst`: its length, or 0."""
@@ -2267,7 +2276,7 @@ struct QuicConn(Movable):
                 items.append(n)
                 eliciting = True
             if level == QUIC_APP and cc:
-                self._app_frames(budget, items, eliciting)
+                self._app_frames(budget, items, eliciting, first_stream)
             if self.probe_ping and self.recovery.probe_space == space and not eliciting:
                 _put_var(self.payload, PING)
                 eliciting = True
@@ -2284,9 +2293,11 @@ struct QuicConn(Movable):
         if self.fill and not long and plen >= budget - 48:
             want = budget  # exactly full: the burst keeps one size
         want = min(want, budget)
-        while self.payload.readable() < want:
-            self.payload.append_byte(0)
-        plen = self.payload.readable()
+        if want > plen:
+            self.payload.reserve(want - plen)
+            unsafe_memset(self.payload.unsafe_tail(), 0, want - plen)
+            self.payload.end += want - plen
+            plen = want
         # After the header: Length, packet number; then the payload; then
         # seal.
         var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dst)
@@ -2359,7 +2370,7 @@ struct QuicConn(Movable):
             eliciting = True
         self.stream_frames_due = left
 
-    def _app_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool):
+    def _app_frames(mut self, budget: Int, mut items: List[Int], mut eliciting: Bool, first_stream: Int):
         if self.handshake_done_pending:
             _put_var(self.payload, HANDSHAKE_DONE)
             self.handshake_done_pending = False
@@ -2403,8 +2414,13 @@ struct QuicConn(Movable):
             self._stream_frames(budget, items, eliciting)
         # STREAM frames: each stream's lost bytes, then new ones, within
         # the client's limits for it and for the connection.
-        for i in range(len(self.streams)):
-            while self._stream_can_send(i) and budget - self.payload.readable() > 32:
+        for i in range(first_stream, len(self.streams)):
+            while True:
+                # A full packet has no room for any further stream.
+                if budget - self.payload.readable() <= 32:
+                    return
+                if not self._stream_can_send(i):
+                    break
                 var s = Pointer(to=self.streams[i])
                 # The frame's header, at most: its type, the stream ID, an
                 # offset no larger than the stream's end, a length of two
