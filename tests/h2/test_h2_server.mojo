@@ -11,6 +11,8 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.h2.frame import (
     COMPRESSION_ERROR,
+    CONTINUATION,
+    FRAME_HEADER,
     DATA,
     FLAG_END_HEADERS,
     FLAG_END_STREAM,
@@ -28,10 +30,11 @@ from mojo_http.h2.frame import (
     frame_type,
     u32,
 )
+from mojo_http.h2.server import _begin_block, _finish_block
 from mojo_http.h2.hpack import HPACK_OK, HpackDecoder, HpackTables, encode_field
 from mojo_http.compress import INFLATE_OK, Gzip
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, ServerConfig, Static, Stream
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, bytes_equal
 from mojo_http.http.static import DEFAULT_CACHE_FILE_MAX
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns, sleep_ms
@@ -51,6 +54,48 @@ def test_frame_header_writes_one_header() raises:
         assert_equal(u32(p + 5), 0x71234567)
         assert_true(b.writable() >= n)
         _ = b^
+
+
+def test_header_block_growth_and_continuation() raises:
+    # Start partway through a write queue. Both encoding and inserting
+    # CONTINUATION headers may compact or grow the buffer.
+    var data = List[UInt8](length=100000, fill=0)
+    for i in range(len(data)):
+        data[i] = UInt8(((i * 571) ^ (i >> 10)) & 255)
+    var src = Int(data.unsafe_ptr())
+    var sid = 1
+    for limit in [16384, 32767]:
+        for size in [0, 1, limit - 1, limit, limit + 1, limit * 2, limit * 2 + 1, limit * 3]:
+            for cap in [0, 40, size + 19, size + 40, size + 128]:
+                for end in [False, True]:
+                    var out = ByteBuf(cap)
+                    out.append(src, 31)
+                    out.consume(21)
+                    var start = _begin_block(out, sid, end)
+                    out.append(src, size)
+                    _finish_block(out, start, sid, limit)
+                    assert_true(bytes_equal(out.read_ptr(), src + 21, 10))
+                    out.consume(10)
+                    var off = 0
+                    while True:
+                        var n = min(limit, size - off)
+                        assert_true(out.readable() >= FRAME_HEADER + n)
+                        var p = out.read_ptr()
+                        assert_equal(frame_type(p), HEADERS if off == 0 else CONTINUATION)
+                        assert_equal(frame_length(p), n)
+                        assert_equal(frame_stream(p), sid)
+                        var flags = FLAG_END_STREAM if off == 0 and end else 0
+                        if off + n == size:
+                            flags |= FLAG_END_HEADERS
+                        assert_equal(frame_flags(p), flags)
+                        assert_true(bytes_equal(p + FRAME_HEADER, src + off, n))
+                        out.consume(FRAME_HEADER + n)
+                        off += n
+                        if off == size:
+                            break
+                    assert_equal(out.readable(), 0)
+                    sid += 2
+    _ = data^
 
 
 # ------------------------------------------------------------ server side

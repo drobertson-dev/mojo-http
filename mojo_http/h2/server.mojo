@@ -147,6 +147,8 @@ from .frame import (
     SETTINGS_MAX_HEADER_LIST_SIZE,
     STREAM_CLOSED,
     WINDOW_UPDATE,
+    _put_header,
+    _put_length,
     append_frame_header,
     append_setting,
     append_u32,
@@ -333,8 +335,6 @@ struct H2(Movable):
     var hb_flags: Int
     var hb_frames: Int
     var hb_bad_dep: Bool
-    var hbuf: ByteBuf
-    """Response header block being encoded."""
     var enc: HpackEncoder
     """Response fields already sent on this connection (RFC 7541 2.3.2)."""
     var alt_svc_sent: Bool
@@ -446,7 +446,6 @@ struct H2(Movable):
         self.hb_flags = 0
         self.hb_frames = 0
         self.hb_bad_dep = False
-        self.hbuf = ByteBuf(0)
         self.enc = HpackEncoder()
         self.alt_svc_sent = False
         self.num = ByteBuf(0)
@@ -1567,8 +1566,8 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         app_head(sc)
     sc[].head_made = True
     var t = _t(h)
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    hb[].clear()
+    var hb = _out(h)
+    var start = _begin_block(hb[], sid, end)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     var cx = _ctx(sc[].ctx)
     cx[].date.update(exec_at(h[].ex)[].now())
@@ -1594,7 +1593,7 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
             # "Alt-Svc: <value>\r\n": the value, as a field.
             enc[].field(hb[], t[], Int("alt-svc".ptr()), 7, cx[].alt_svc.read_ptr() + 9, cx[].alt_svc.readable() - 11)
     _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
-    _emit_block(h, sid, end)
+    _finish_block(hb[], start, sid, h[].peer_max_frame)
 
 
 def _has_trailers(s: SlotPtr, sc: ConnPtr) -> Bool:
@@ -1604,19 +1603,19 @@ def _has_trailers(s: SlotPtr, sc: ConnPtr) -> Bool:
 def _send_trailers(h: H2Ptr, sid: Int, sc: ConnPtr):
     """The response's trailers (`Response.trailer`): a HEADERS block that
     ends the stream."""
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    hb[].clear()
+    var hb = _out(h)
+    var start = _begin_block(hb[], sid, True)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     enc[].begin_block(hb[])
     _encode_fields(h, sc[].resp_trailers.read_ptr(), sc[].resp_trailers.readable())
-    _emit_block(h, sid, True)
+    _finish_block(hb[], start, sid, h[].peer_max_frame)
 
 
 def _encode_fields(h: H2Ptr, start: Int, n: Int):
     """Fields as Response.header (or `trailer`) wrote them, "name: value\r\n"
     (already free of CR, LF and NUL), into the block being built."""
     var t = _t(h)
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hb = _out(h)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     var fields = ResponseFields(start, n)
     while fields.next():
@@ -1624,23 +1623,45 @@ def _encode_fields(h: H2Ptr, start: Int, n: Int):
             enc[].field(hb[], t[], fields.name, fields.name_len, fields.value, fields.value_len)
 
 
-def _emit_block(h: H2Ptr, sid: Int, end: Bool):
-    """The block built: HEADERS, then CONTINUATION frames if it's larger
-    than a frame."""
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    var out = _out(h)
-    var total = hb[].readable()
-    var src = hb[].read_ptr()
-    var n = min(total, h[].peer_max_frame)
-    var flags = (FLAG_END_STREAM if end else 0) | (FLAG_END_HEADERS if n == total else 0)
-    append_frame_header(out[], n, HEADERS, flags, sid)
-    out[].append(src, n)
-    var off = n
-    while off < total:
-        var k = min(total - off, h[].peer_max_frame)
-        append_frame_header(out[], k, CONTINUATION, FLAG_END_HEADERS if off + k == total else 0, sid)
-        out[].append(src + off, k)
-        off += k
+@always_inline
+def _begin_block(mut out: ByteBuf, sid: Int, end: Bool) -> Int:
+    """Encode straight into the output queue. Remember an offset from
+    the unread bytes so compaction and growth leave it valid."""
+    var at = out.readable()
+    var flags = FLAG_END_HEADERS | (FLAG_END_STREAM if end else 0)
+    append_frame_header(out, 0, HEADERS, flags, sid)
+    return at
+
+
+@always_inline
+def _finish_block(mut out: ByteBuf, at: Int, sid: Int, limit: Int):
+    var total = out.readable() - at - FRAME_HEADER
+    var first = out.unsafe_tail().unsafe_offset(-total - FRAME_HEADER)
+    if total <= limit:
+        _put_length(first, total)
+    else:
+        _put_length(first, limit)
+        first[unsafe_offset=4] &= UInt8(FLAG_END_STREAM)
+        _split_block(out, total, sid, limit)
+
+
+@no_inline
+def _split_block(mut out: ByteBuf, total: Int, sid: Int, limit: Int):
+    """Make room for CONTINUATION headers. Move each subsequent
+    fragment once, last first so its source is still intact."""
+    var last = (total - 1) // limit
+    out.reserve(last * FRAME_HEADER)
+    # One allocation with overlapping byte ranges, as in ByteBuf.compact.
+    var data = out.write_ptr() - total
+    for i in range(last, 0, -1):
+        var off = i * limit
+        var n = min(total - off, limit)
+        var dst = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=data + off + i * FRAME_HEADER)
+        var src = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data + off)
+        unsafe_memmove(dest=dst, src=src, count=n)
+        var flags = FLAG_END_HEADERS if i == last else 0
+        _put_header(dst.unsafe_offset(-FRAME_HEADER), n, CONTINUATION, flags, sid)
+    out.commit(last * FRAME_HEADER)
 
 
 # --------------------------------------------------------------------------
