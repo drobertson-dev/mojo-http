@@ -49,3 +49,6 @@
 0077-align-functions-starts-every-function-at-a-multiple.patch
 0078-async-and-await-are-ordinary-spellings.patch
 0079-raise-for-loops-returns-what-the-break-carries.patch
+0080-keep-constant-aggregates-and-exit-temporaries-out-of-coroutine-frames.patch
+0081-preserve-large-aggregate-arguments-in-memory.patch
+0082-lower-host-copies-with-llvm-memcpy.patch

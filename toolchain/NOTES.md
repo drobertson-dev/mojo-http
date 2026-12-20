@@ -926,6 +926,46 @@ The pin is Mojo 1.2.0, upstream commit
 `527d069ee11a41ac5320af1f9402db0a66b2b868`. Setup does not fall back to the
 stock compiler when a repaired source shape fails.
 
+## Code generation on Mojo 1.3.0
+
+These three changes leave the result of each program alone. Run
+[`checks/codegen-costs.py`](checks/codegen-costs.py) on the compiler
+under consideration. Pass `--observe` to see the sizes and signatures
+when judging which patches to retire. The script checks the answers in
+both modes. The measurements below use Linux x86-64.
+
+* **0080** keeps source locations made of constants out of a coroutine
+  frame. A constant structure or pointer cast can be rebuilt where it is
+  used if every input is itself constant. It also keeps an allocation
+  without lifetime markers on the stack if no suspension is reachable
+  from it. Reachability follows the loop back edges and keeps unknown
+  blocks conservative. Taking an address before a suspension must still
+  work, even if a later iteration is what suspends. The IR tests in
+  `lower-async-functions.mlir` cover these cases separately.
+  [The three-resume loop](probes/frame_storage.mojo) takes 472 bytes on
+  Modular's 1.3.0 and 112 here. Both return 126. Both must abort with the
+  pointer diagnostic on address zero. A release that no longer keeps
+  the constants or exit temporaries in the frame can drop the respective
+  change.
+* **0081** restricts promotion of structure and array arguments across
+  internal calls to aggregates of at most two pointer widths. Loading
+  a whole container at a call site and writing
+  it back on return can cost more than the single access the callee
+  makes. Native vectors, scalars and error slots keep the old rule.
+  The [window](probes/queue_arguments.mojo) is 144 bytes. Check
+  `oldest` and `push` in the emitted LLVM. With this patch both take
+  the address, returning a single word. `arg-promotion.mlir` also
+  checks the boundary for small aggregates and the exception convention.
+  Drop the patch when these calls stop copying the window on their own.
+* **0082** leaves copies of up to 16 bytes inline and passes larger
+  host copies to LLVM's memcpy intrinsic. The previous 32-byte loop
+  finished with as many as 31 scalar iterations. The GPU path is
+  unchanged. The [variable copy](probes/copy_tail.mojo) checks the
+  whole destination at lengths 0 through 257 with varying source
+  and destination alignment. Check the intrinsic in the emitted LLVM.
+  If the upstream implementation changes, also inspect the generated
+  loop before deciding whether the tail still needs this patch.
+
 ## Acceptance
 
 Rebuild acceptance checks async-lowering IR, ownership/origins, normal/ASAN

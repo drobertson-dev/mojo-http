@@ -1,0 +1,67 @@
+diff --git a/Mojo/stdlib/std/memory/memory.mojo b/Mojo/stdlib/std/memory/memory.mojo
+index 733e5e74492609f0ecc8e0296161a11765c3523c..914133dd06e8edf045ff7fef3532fa81951a5efb 100644
+--- a/Mojo/stdlib/std/memory/memory.mojo
++++ b/Mojo/stdlib/std/memory/memory.mojo
+@@ -304,20 +304,10 @@
+         )
+         return
+ 
+-    # TODO (#10566): This branch appears to cause a 12% regression in BERT by
+-    # slowing down broadcast ops
+-    # if n <= 32:
+-    #    alias simd_16xui8_size = 16 * size_of[Int8]()
+-    #    dest_data.store[width=16](src_data.load[width=16]())
+-    #    # note that some of these bytes may have already been written by the
+-    #    # previous simd_store
+-    #    dest_data.store[width=16](
+-    #        n - simd_16xui8_size, src_data.load[width=16](n - simd_16xui8_size)
+-    #    )
+-    #    return
+-
+-    # Copy in 32-byte chunks.
+-    vectorize[32](n, copy)
++    # Let LLVM lower a fixed length to moves and use the platform
++    # copy for a variable one. A vector loop followed by a scalar
++    # tail can take up to 31 one-byte iterations per copy.
++    llvm_intrinsic["llvm.memcpy", NoneType](dest_data, src_data, n, False)
+ 
+ 
+ @inline(.always)
+diff --git a/Mojo/stdlib/test/memory/test_memory.mojo b/Mojo/stdlib/test/memory/test_memory.mojo
+index 02ecee3791b7d1f21d4a6b6f6581ec29a7a685ef..78f6d0dd997bb1ba37271fd14e08086aac944700 100644
+--- a/Mojo/stdlib/test/memory/test_memory.mojo
++++ b/Mojo/stdlib/test/memory/test_memory.mojo
+@@ -98,6 +98,33 @@
+     _ = pair2
+ 
+ 
++def test_memcpy_runtime_lengths() raises:
++    # Unaligned starts and runtime sizes on both sides of the inline
++    # threshold. Include exact vector multiples and every tail width.
++    var a = alloc[UInt8]({length = 291}).into_managed()
++    var b = alloc[UInt8]({length = 291}).into_managed()
++    var src = a.unsafe_ptr()
++    var dst = b.unsafe_ptr()
++    for i in range(291):
++        src.unsafe_offset(i)[] = UInt8(i % 251 + 1)
++    for n in range(258):
++        var first = 1 + n % 31
++        var offset = 32 - first
++        unsafe_memset_zero(dst, 291)
++        unsafe_memcpy(
++            dest=dst.unsafe_offset(first),
++            src=src.unsafe_offset(offset),
++            count=n,
++        )
++        for i in range(291):
++            var expected = UInt8(0)
++            if first <= i and i < first + n:
++                expected = UInt8((offset + i - first) % 251 + 1)
++            assert_equal(dst.unsafe_offset(i)[], expected)
++    _ = a^
++    _ = b^
++
++
+ def test_memcpy_dtype() raises:
+     var a_allocation = alloc[Int32]({length = 4}).into_managed()
+     var a = a_allocation.unsafe_ptr()

@@ -71,14 +71,17 @@ def save():
 save()
 library_path = 'DYLD_LIBRARY_PATH' if sys.platform == 'darwin' else 'LD_LIBRARY_PATH'
 commands = [
+    ('codegen-costs', [sys.executable, '-B', 'toolchain/checks/codegen-costs.py', str(launcher)],
+     {}, 'All code generation probes returned the expected answers.'),
     # Tests, probes and crashers.
-    ('candidate-lane', ['sh', 'scripts/candidate.sh'], {'MOJO_CANDIDATE': str(launcher)}),
+    ('candidate-lane', ['sh', 'scripts/candidate.sh'], {'MOJO_CANDIDATE': str(launcher)},
+     'test files passed'),
     ('asan', ['sh', 'tests/run.sh'],
      {'MOJO': str(launcher),
       'MOJO_FLAGS': ' '.join(['-g1', '--sanitize', 'address', *link_flags(asan_runtime)]),
       'RUN_ENV': library_path + '=' + str(asan_runtime.parent) +
                  ' ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1',
-      'OUT': str(ROOT / 'build/candidate-asan-tests')}),
+      'OUT': str(ROOT / 'build/candidate-asan-tests')}, 'test files passed'),
 ]
 # An uninstrumented build would pass every test under "ASAN": the planted
 # overflow of scripts/asan_control.mojo must be caught first.
@@ -100,7 +103,7 @@ save()
 print('END asan-control', 0 if caught else 1, flush=True)
 if built.returncode != 0 or not caught:
     raise SystemExit('the ASAN negative control was not detected')
-for name, command, extra in commands:
+for name, command, extra, marker in commands:
     print('START', name, flush=True)
     start = time.monotonic()
     with (out / (name + '.log')).open('wb') as log:
@@ -108,7 +111,7 @@ for name, command, extra in commands:
                                 stderr=subprocess.STDOUT)
     text = (out / (name + '.log')).read_text(errors='replace')
     # A lane that had nothing to run says so and exits 0: not a pass here.
-    passed = result.returncode == 0 and 'SKIPPED' not in text and 'test files passed' in text
+    passed = result.returncode == 0 and 'SKIPPED' not in text and marker in text
     record['commands'].append({
         'name': name, 'command': command, 'environment': extra,
         'exit_code': result.returncode, 'passed': passed,

@@ -1,0 +1,96 @@
+diff --git a/Mojo/lib/Transforms/ArgPromotion.cpp b/Mojo/lib/Transforms/ArgPromotion.cpp
+index de84104aa90ecf902786d0e569362584a583e632..58514c3d83fb1a0cd3e9c7f26dd6b32f97d1249c 100644
+--- a/Mojo/lib/Transforms/ArgPromotion.cpp
++++ b/Mojo/lib/Transforms/ArgPromotion.cpp
+@@ -132,7 +132,21 @@
+       DataLayoutInterface::getTypeStoreSize(target, argType);
+   if (!size)
+     return false;
+-  return static_cast<unsigned>(*size) <= maxInlineSize;
++  if (*size < 0 || *size > maxInlineSize)
++    return false;
++
++  // A large by-value aggregate forces a full load at the call site, and
++  // a mutable argument can also force a full store on return. Keep the
++  // existing limit for scalars, native vectors and exception slots.
++  if (!isa<StructType, POP::ArrayType>(argType))
++    return true;
++  FuncOp func = cast<FuncOp>(arg.getOwner()->getParentOp());
++  FuncType signature = func.getFuncTypeGenerator().getBody();
++  ArgConvention conv = signature.getArgConventions()[arg.getArgNumber()];
++  if (conv == ArgConvention::ByRefError)
++    return true;
++  int64_t word = target.getDataLayout().getPointerSize();
++  return *size <= 2 * word;
+ }
+ 
+ bool Graph::doAnalysis(Node *node) {
+diff --git a/Mojo/test/kgen/transforms/arg-promotion.mlir b/Mojo/test/kgen/transforms/arg-promotion.mlir
+index c8c8f95bea8e88e17cc0e301e6267fb989ab2b0b..d1f1dc36ec6c738d9f090e61f6824bb37cd76d4c 100644
+--- a/Mojo/test/kgen/transforms/arg-promotion.mlir
++++ b/Mojo/test/kgen/transforms/arg-promotion.mlir
+@@ -290,4 +290,63 @@
+   hlcf.return
+ }
+ 
+-}
++// Passing or returning a stack of words adds two copies to a simple
++// mutation. Preserve large aggregate addresses at internal call edges.
++// CHECK-LABEL: kgen.func @wide_mutation
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index, index, index, index, index, index)>> mut)
++kgen.func @wide_mutation(%arg0: !kgen.pointer<struct<(index, index, index, index, index, index, index, index)>> mut) {
++  %0 = kgen.struct.gep %arg0[4] : <struct<(index, index, index, index, index, index, index, index)>>
++  %1 = kgen.param.constant: index = <7>
++  pop.store %1, %0 : !kgen.pointer<index>
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @wide_input
++// CHECK-SAME: (%arg0: !kgen.pointer<array<16, f64>> imm_mem)
++kgen.func @wide_input(%arg0: !kgen.pointer<array<16, f64>> imm_mem) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @small_mutation
++// CHECK-SAME: (%arg0: !kgen.struct<(index, index)>) -> !kgen.struct<(index, index)>
++kgen.func @small_mutation(%arg0: !kgen.pointer<struct<(index, index)>> mut) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @edit_record3
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index)>> mut)
++kgen.func @edit_record3(%arg0: !kgen.pointer<struct<(index, index, index)>> mut) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @edit_record4
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index, index)>> mut)
++kgen.func @edit_record4(%arg0: !kgen.pointer<struct<(index, index, index, index)>> mut) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @read_record3
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index)>> imm_mem)
++kgen.func @read_record3(%arg0: !kgen.pointer<struct<(index, index, index)>> imm_mem) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @read_record4
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index, index)>> imm_mem)
++kgen.func @read_record4(%arg0: !kgen.pointer<struct<(index, index, index, index)>> imm_mem) {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @raise_record6
++// CHECK-SAME: () throws -> !kgen.struct<(index, index, index, index, index, index)>
++kgen.func @raise_record6(%arg0: !kgen.pointer<struct<(index, index, index, index, index, index)>> byref_error) throws {
++  hlcf.return
++}
++
++// CHECK-LABEL: kgen.func @make_record6
++// CHECK-SAME: (%arg0: !kgen.pointer<struct<(index, index, index, index, index, index)>> byref_result)
++kgen.func @make_record6(%arg0: !kgen.pointer<struct<(index, index, index, index, index, index)>> byref_result) {
++  hlcf.return
++}
++
++}

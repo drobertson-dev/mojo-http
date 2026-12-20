@@ -1,10 +1,10 @@
 # The toolchain
 
 mojo-http is built with one compiler, and this is it: Mojo 1.3.0's source
-with this project's compiler and standard-library fixes applied (49
-patches, one that adds a build option, one that lets two keywords be
-written plainly, and one to the Linux driver). Modular's own 1.3.0 release
-miscompiles or rejects what this code is written in
+with 49 fixes, a build option, a change to the spelling of two keywords,
+three code generation changes and, on Linux, one driver patch.
+Modular's own 1.3.0 release miscompiles or rejects what this code is
+written in
 ([the record](../docs/ASYNC-ENVELOPE.md)); Modular's release was the
 project's default compiler up to 0.0.3 (1.2.0 then), with every fault
 worked around in the code, and is now used only to show the faults
@@ -57,7 +57,7 @@ code and gets every reproduction right, the project is built with
 Modular's compiler again, this directory is retired, and the packages stop
 bringing a compiler of their own.
 
-**One patch is not a repair.** `--align-functions=BYTES` (patch 0077)
+**Function alignment.** `--align-functions=BYTES` (patch 0077)
 starts every function of a program at a multiple of BYTES. A function's
 place within a cache line otherwise follows the size of all the code
 before it, and the same source runs a few percent faster or slower from
@@ -66,10 +66,22 @@ one build to the next; this project's shipped builds pass 64
 program, so the patch holds nothing to this toolchain: it is carried while
 Modular's compiler has no equivalent, and dropped with the rest.
 
-**Nor is another.** `async` and `await` compile without the warning Mojo
+**Keyword spelling.** `async` and `await` compile without the warning Mojo
 gives those spellings (patch 0078). They are the same keywords as
 `__async` and `__await`, which never warned, and they are what this
 project's documentation writes. The patch changes no generated code.
+
+**Code generation.** Patches 0080 through 0082 reduce the storage of
+suspended tasks, copies across calls and byte-at-a-time copies at the
+end of a buffer. See [the measurements and removal criteria](NOTES.md#code-generation-on-mojo-130).
+To inspect a new Modular release, run the same three programs with it.
+
+```sh
+pixi run -e stock python3 toolchain/checks/codegen-costs.py --observe .pixi/envs/stock/bin/mojo
+```
+
+The application gate runs these programs with the candidate compiler
+and requires their checks on generated code to pass as well.
 
 **A fault in the compiler** is fixed here, as a patch with a reproduction
 (`probes/`, and an IR test where one fits), and written up for Modular
@@ -250,7 +262,7 @@ In order (`setup.py`), each writing its record under
 | `coroutine-shape-regressions` | the coroutine lowering, `simplify-cf`, the lifetime check's loops, the jumps of `comptime for` and a `finally` clause that always jumps (patches 0049 to 0053, 0060, 0062, 0063, 0067 to 0069 and 0074): probes p32 to p42 and crashers c17 to c25, each at the levels it names and under ASAN |
 | `library-regressions` | the standard library, the lifetime check and the expansion of `comptime for` (patches 0054 to 0059, 0061, 0063, 0064 and 0067 to 0075): the source tree's test files that those patches add or that test what they change, at `-O1` and under ASAN (`os.listdir`'s read past its buffer shows there only) |
 | `upstream-tests` | Linux: upstream's own lit suites from the source tree (1,228 tests, among them the ones this recipe's patches add: patch 0077's two are checked nowhere else). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
-| `validate-application` | this project on the frozen build: every test, every probe and crasher (`scripts/candidate.sh`); every test under ASAN |
+| `validate-application` | code generation and runtime checks (`checks/codegen-costs.py`), tests, probes and crashers (`scripts/candidate.sh`), and tests under ASAN |
 
 ## Layout
 

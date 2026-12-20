@@ -1,0 +1,253 @@
+diff --git a/Mojo/lib/Transforms/FrameData.cpp b/Mojo/lib/Transforms/FrameData.cpp
+index 2cf86df52133b9391a8bba6ccdfc3384c65e5513..dcc5b8c11581230bc5d8769c6744e6e5c6e7633b 100644
+--- a/Mojo/lib/Transforms/FrameData.cpp
++++ b/Mojo/lib/Transforms/FrameData.cpp
+@@ -26,22 +26,31 @@
+ // Frame argument cloning
+ //===----------------------------------------------------------------------===//
+ 
+-static bool needsStateClone(Operation *operation) {
+-  return operation->hasTrait<OpTrait::ConstantLike>() ||
+-         isa<KGEN::StructGEPOp, POP::OffsetOp>(operation);
+-}
+-
+ namespace {
+ struct CloneFrameArgs {
+   CloneFrameArgs(ImplicitLocOpBuilder &b, FrameInterface &frame,
+                  mlir::DominanceInfo &dominanceInfo)
+       : builder(b), frame(frame), dominanceInfo(dominanceInfo) {}
++
++  // Source locations, for example, are built from a constant pointer and
++  // constant integers. Recognize the whole expression in definition order so
++  // that cloning a use can rebuild it without adding any live inputs.
++  void recordConstant(Operation *op) {
++    if (op->hasTrait<OpTrait::ConstantLike>() ||
++        (isa<StructCreateOp, PointerBitcastOp>(op) &&
++         llvm::all_of(op->getOperands(), [&](Value value) {
++           return constants.contains(value.getDefiningOp());
++         })))
++      constants.insert(op);
++  }
++
+   void cloneFrameArgsOf(Operation *user) {
+     for (OpOperand &use : user->getOpOperands()) {
+       Operation *definingOp = use.get().getDefiningOp();
+       if (!definingOp)
+         continue;
+-      if (!needsStateClone(definingOp))
++      if (!constants.contains(definingOp) &&
++          !isa<StructGEPOp, OffsetOp>(definingOp))
+         continue;
+       if (!frame.crossesSuspend(use))
+         continue;
+@@ -75,6 +84,7 @@
+ 
+   ImplicitLocOpBuilder &builder;
+   FrameInterface &frame;
++  DenseSet<Operation *> constants;
+   DenseMap<Operation *, SmallVector<ClonedFor>> clonesOf;
+   mlir::DominanceInfo &dominanceInfo;
+ };
+@@ -86,6 +96,7 @@
+   auto insertPoint = b.saveInsertionPoint();
+   CloneFrameArgs cloner(b, frame, domInfo);
+   funcOp.walk([&](Operation *user) {
++    cloner.recordConstant(user);
+     if (user->getNumOperands() > 0)
+       cloner.cloneFrameArgsOf(user);
+   });
+diff --git a/Mojo/lib/Transforms/FrameEvaluation.cpp b/Mojo/lib/Transforms/FrameEvaluation.cpp
+index c61f446aae599dff7942d27725f1677de74714e4..41765ecae1465f44144b4a5e0c22c53fd8f4fd47 100644
+--- a/Mojo/lib/Transforms/FrameEvaluation.cpp
++++ b/Mojo/lib/Transforms/FrameEvaluation.cpp
+@@ -34,7 +34,8 @@
+ /// propagation through the loops the CFG closes.
+ ///
+ /// Blocks unreachable from the entry keep an empty live-in set.
+-BitVector liveAnalysisTwoPass(const Analysis &analysis, bool isHot) {
++BitVector liveAnalysisTwoPass(const Analysis &analysis,
++                              const SuspendCrossings &crossings, bool isHot) {
+   unsigned numValues = analysis.allValues.size();
+   DenseMap<VirtualBlock, BitVector> liveIn;
+   for (auto &[head, info] : analysis.cfg)
+@@ -57,13 +58,12 @@
+     frameValues |= liveIn.at(resumeBlock);
+   if (!isHot)
+     frameValues |= liveIn.at(analysis.entryBlock);
+-  // An unmarked allocation has no lifetime markers to bound it, so keep it in
+-  // the frame unconditionally.
+-  // TODO(stumpOS): frame only the allocations a framed value derives from,
+-  // instead of every unmarked allocation, once that precise walk gets its own
+-  // review.
++  // An unmarked allocation may have aliases we cannot see. Keep its
++  // storage through any possible suspension, including one in a later
++  // loop iteration. A path that can only exit needs no such storage.
+   for (StackAllocationOp allocation : analysis.unmarkedAllocations)
+-    frameValues.set(analysis.valueToIndex.at(allocation->getResult(0)));
++    if (crossings.canReachSuspend(analysis.opToVirtualBlock.at(allocation)))
++      frameValues.set(analysis.valueToIndex.at(allocation->getResult(0)));
+   return frameValues;
+ }
+ 
+@@ -208,7 +208,7 @@
+ 
+   Analysis analysis = analyze(originalFunction);
+   SuspendCrossings crossings(analysis);
+-  BitVector frameValues = liveAnalysisTwoPass(analysis, isHot);
++  BitVector frameValues = liveAnalysisTwoPass(analysis, crossings, isHot);
+   auto frame = std::make_unique<LiveFrame>(
+       std::move(analysis), std::move(frameValues), std::move(crossings), isHot);
+   rematerializeFrameValues(originalFunction, *frame);
+diff --git a/Mojo/lib/Transforms/SuspendCrossings.h b/Mojo/lib/Transforms/SuspendCrossings.h
+index ac55201cc8964bbfab6222e576066acfa84cd99a..e3c62224f5e06338dadf87496be6a75d0f2bf8c0 100644
+--- a/Mojo/lib/Transforms/SuspendCrossings.h
++++ b/Mojo/lib/Transforms/SuspendCrossings.h
+@@ -33,6 +33,10 @@
+     return reachableFrom.at(to).test(blockIndex.at(from));
+   }
+ 
++  bool canReachSuspend(VirtualBlock block) const {
++    return beforeSuspend.test(blockIndex.at(block));
++  }
++
+   bool isAfterSuspend(VirtualBlock block) const {
+     return suspendFrom.at(block).test(entryIndex);
+   }
+@@ -61,6 +65,8 @@
+   /// Bit `i` is set iff there exists a path from entry to block `i`
+   /// without hitting a suspension point.
+   BitVector reachableWithoutSuspend;
++  /// Blocks from which a suspension is possible, including its body.
++  BitVector beforeSuspend;
+   unsigned entryIndex = 0;
+ };
+ 
+diff --git a/Mojo/lib/Transforms/SuspendCrossings.cpp b/Mojo/lib/Transforms/SuspendCrossings.cpp
+index 64d4e2e982c9e01d00e9b37888e91107e54e603b..3ebb94a9e468b8fece9495af7a3b52f6c67ad029 100644
+--- a/Mojo/lib/Transforms/SuspendCrossings.cpp
++++ b/Mojo/lib/Transforms/SuspendCrossings.cpp
+@@ -86,8 +86,14 @@
+         worklist.insert(successor);
+   }
+   entryIndex = blockIndex.at(analysis.entryBlock);
+-  // conservatively assume unreachable blocks have suspension point.
+-  for (auto &[head, reachable] : reachableFrom)
+-    if (!isReachable(head))
++  beforeSuspend.resize(numBlocks);
++  for (auto &[head, reachable] : reachableFrom) {
++    if (isa<SuspendEndOp>(analysis.cfg.at(head).lastOp))
++      beforeSuspend |= reachable;
++    // Conservatively assume unreachable blocks have a suspension point.
++    if (!isReachable(head)) {
+       suspendFrom.at(head).set();
++      beforeSuspend.set(blockIndex.at(head));
++    }
++  }
+ }
+diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+index 1099b3ef7035e75aaba4f70ead0f6723273da752..862a91f24c79a254f325cb03c377d54f603b4a9f 100644
+--- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
++++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
+@@ -2116,3 +2116,102 @@
+     hlcf.return %co : !co.routine
+   }
+ }
++
++// -----
++
++module attributes {M.target_info = #M.target<triple="", arch="", features="", data_layout="", simd_bit_width=128>} {
++
++// A location assembled from constants is cheap to rebuild on the far
++// side of a suspension. A location made from an argument still needs
++// storage and the argument may be dead there.
++// CHECK-LABEL: kgen.func @locations_resume
++// CHECK: co.suspend {
++// CHECK: co.suspend.end
++// CHECK: pop.pointer.bitcast {{.*}} : !kgen.pointer<index> to !kgen.pointer<none>
++// CHECK: kgen.struct.create
++// CHECK: [[CONSTANT:%.*]] = kgen.struct.create
++// CHECK: kgen.call @report([[CONSTANT]])
++// CHECK: [[LIVE:%.*]] = pop.load
++// CHECK: kgen.call @report([[LIVE]])
++kgen.func @locations(%arg0: index) async -> () {
++  %p = kgen.param.constant: pointer<index> = <0>
++  %file = pop.pointer.bitcast %p : !kgen.pointer<index> to !kgen.pointer<none>
++  %line = index.constant 23
++  %s = kgen.struct.create(%file, %line) : !kgen.struct<(pointer<none>, index)>
++  %const = kgen.struct.create(%s, %line) : !kgen.struct<(struct<(pointer<none>, index)>, index)>
++  %live = kgen.struct.create(%s, %arg0) : !kgen.struct<(struct<(pointer<none>, index)>, index)>
++  co.suspend (%hdl) { co.suspend.end }
++  kgen.call @report(%const) : (!kgen.struct<(struct<(pointer<none>, index)>, index)>) -> ()
++  kgen.call @report(%live) : (!kgen.struct<(struct<(pointer<none>, index)>, index)>) -> ()
++  hlcf.return
++}
++
++kgen.func @start_locations(%arg0: index) {
++  %coro = co.invoke[(index) async -> ():@locations](%arg0)
++  hlcf.return
++}
++
++// Storage whose address may escape before or during a suspension
++// stays in the frame. A temporary constructed on an exit path can
++// stay on the stack even without lifetime markers.
++// CHECK-LABEL: kgen.func @exits_resume
++// CHECK-NOT: pop.stack_allocation
++// CHECK: kgen.call @save
++// CHECK: co.suspend {
++// CHECK-NOT: pop.stack_allocation
++// CHECK: kgen.call @save
++// CHECK: co.suspend.end
++// CHECK: pop.stack_allocation 1 x index
++// CHECK: kgen.call @save
++kgen.func @exits() async -> () {
++  %before = pop.stack_allocation 1 x index
++  kgen.call @save(%before) : (!kgen.pointer<index>) -> ()
++  co.suspend (%hdl) {
++    %during = pop.stack_allocation 1 x index
++    kgen.call @save(%during) : (!kgen.pointer<index>) -> ()
++    co.suspend.end
++  }
++  %after = pop.stack_allocation 1 x index
++  kgen.call @save(%after) : (!kgen.pointer<index>) -> ()
++  hlcf.return
++}
++
++kgen.func @start_exits() {
++  %coro = co.invoke[() async -> ():@exits]()
++  hlcf.return
++}
++
++// An alias created after a suspension can be observed after another
++// iteration of the loop. The last local has no path to that suspension.
++// CHECK-LABEL: kgen.func @iterate_resume
++// CHECK: hlcf.loop "repeat"
++// CHECK: co.suspend.end
++// CHECK-NOT: pop.stack_allocation
++// CHECK: kgen.call @save
++// CHECK: hlcf.break "repeat"
++// CHECK: [[LAST:%.*]] = pop.stack_allocation 1 x index
++// CHECK: kgen.call @save([[LAST]])
++kgen.func @iterate(%done: i1) async -> () {
++  hlcf.loop "repeat" {
++    co.suspend (%hdl) { co.suspend.end }
++    %arg = pop.stack_allocation 1 x index
++    kgen.call @save(%arg) : (!kgen.pointer<index>) -> ()
++    %stop = pop.cast_from_builtin %done : i1 to !kgen.scalar<bool>
++    hlcf.if %stop {
++      hlcf.break "repeat"
++    } else {
++      hlcf.yield
++    }
++    hlcf.continue "repeat"
++  }
++  %last = pop.stack_allocation 1 x index
++  kgen.call @save(%last) : (!kgen.pointer<index>) -> ()
++  hlcf.return
++}
++
++kgen.func @start_iterate(%done: i1) {
++  %coro = co.invoke[(i1) async -> ():@iterate](%done)
++  hlcf.return
++}
++
++}

@@ -2295,6 +2295,11 @@ and a decoder that could carry one request's state into the next is not worth th
 
 ## Copies: the standard `unsafe_memcpy` finishes a byte at a time (2026-11-15)
 
+**Update for Mojo 1.3.** [Patch 0082](../toolchain/NOTES.md#code-generation-on-mojo-130)
+moves this change into the standard library. The HTTP buffer now calls
+`unsafe_memcpy` for every length. The measurements below used the earlier
+implementation.
+
 A trial that didn't pay showed something that did. `Response.header` was given a memo
 (a line checked once goes in again unchecked), and the line counts said the remembered
 path cost as much as the checked one: 110 of its instructions were the copy of a

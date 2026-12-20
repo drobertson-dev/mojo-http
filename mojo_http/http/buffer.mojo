@@ -20,27 +20,12 @@ from std.os import abort
 
 @always_inline
 def copy_bytes(dest: Int, src: Int, n: Int):
-    """`n` bytes from `src` to `dest`; the two don't overlap.
-
-    Use this, not `unsafe_memcpy`, for any length that isn't a small
-    constant. The standard one copies 32 bytes a step and then finishes a
-    byte at a time, so 26 bytes are 26 trips round a loop and every longer
-    copy ends with up to 31 (bench/README.md, "Copies"). Here 16 bytes or
-    fewer are two moves in place and anything longer is the C library's,
-    which the compiler also knows: a length fixed at compile time becomes
-    plain moves with no call."""
-    if n <= 16:
-        unsafe_memcpy(
-            dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dest),
-            src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
-            count=n,
-        )
-    else:
-        _ = external_call["memcpy", Pointer[UInt8, MutUntrackedOrigin]](
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dest),
-            Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
-            n,
-        )
+    """Copy `n` bytes between nonoverlapping memory regions."""
+    unsafe_memcpy(
+        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=dest),
+        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src),
+        count=n,
+    )
 
 
 @always_inline
