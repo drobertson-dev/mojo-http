@@ -1404,7 +1404,9 @@ def _header_block(h: H2Ptr, sid: Int, end_stream: Bool, bad_dep: Bool, blk: Int,
         _stream_error(h, i, PROTOCOL_ERROR)  # content-length without the body
         return
     _resolve_endpoint(s[].ctx)
-    if sc[].endpoint.is_task():
+    # A complete request for a shared body can go straight through
+    # dispatch. Keep the task for middleware and requests still arriving.
+    if sc[].endpoint.is_task() and not (end_stream and sc[].endpoint._shared and not sc[].head_hook):
         _start_task(h, i, end_stream)
         return
     if end_stream or sc[].ext_connect == EXT_WEBSOCKET:
@@ -1520,7 +1522,8 @@ def _dispatch(h: H2Ptr, i: Int):
     sc[].body_len = s[].body
     sc[].endpoint._call(_req(s[].ctx), _res(s[].ctx))
     cx[].requests += 1
-    if sc[].resp_overflow or (not sc[].streaming and _declared_mismatch(sc)):
+    if sc[].resp_overflow or (not sc[].streaming and _declared_mismatch(sc, s[].file_left)):
+        _drop_file(s)
         h[].body_bytes -= s[].body
         s[].body = 0
         _simple(h, i, 500)
@@ -1560,13 +1563,14 @@ def _respond(h: H2Ptr, i: Int):
     # A response with trailers ends where its stream does, as over HTTP/1.1 it
     # ends with its chunks: no content-length (gRPC's replies, for one).
     var trailing = sc[].resp_trailers.readable() > 0
-    var length = -1 if sc[].streaming or bodyless or trailing else sc[].resp_body.readable()
+    var size = sc[].resp_body.readable() + s[].file_left
+    var length = -1 if sc[].streaming or bodyless or trailing else size
     if s[].is_head and not bodyless and not trailing and sc[].declared_len >= 0:
         length = sc[].declared_len  # what a GET would send
-    var end = bodyless or s[].is_head or (not streaming and sc[].resp_body.readable() == 0)
+    var end = bodyless or s[].is_head or (not streaming and size == 0)
     var trailers = _has_trailers(s, sc) and not bodyless
     if not bodyless and not s[].is_head:
-        sc[].resp_bytes = sc[].resp_body.readable()
+        sc[].resp_bytes = size
     _send_headers(h, s[].id, sc, code, length, end and not trailers)
     s[].head_sent = True
     s[].deadline = -1
@@ -2598,6 +2602,22 @@ def h2_file_send(ca: Int, fd: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     return n
 
 
+@always_inline
+def _attach_shared(s: SlotPtr, block: Int, offset: Int, n: Int):
+    shared_retain(block)
+    s[].mem_block = block
+    s[].file_off = offset
+    s[].file_left = n
+
+
+def h2_shared_body(ca: Int, block: Int, offset: Int, n: Int):
+    """A synchronous handler has a whole immutable body. The slot owns
+    the bytes from here until DATA consumes them or the stream closes."""
+    var sc = _conn(ca)
+    var s = _slot(_h2(sc[].h2), sc[].h2_slot)
+    _attach_shared(s, block, offset, n)
+
+
 @no_inline
 def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> Int:
     """`Response.send_shared` on an HTTP/2 stream: as `h2_file_send`, with
@@ -2634,10 +2654,7 @@ def h2_shared_send(ca: Int, block: Int, offset: Int, n: Int, resumed: Bool) -> I
         return m
     if s[].file_left > 0 or sc[].resp_body.readable() > 0:
         return _h2_wait_room(ca)  # `_schedule` wakes it as they drain
-    shared_retain(block)
-    s[].mem_block = block
-    s[].file_off = offset
-    s[].file_left = n
+    _attach_shared(s, block, offset, n)
     sc[].resp_bytes += n
     _notify(h)
     return n

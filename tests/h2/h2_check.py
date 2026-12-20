@@ -12,6 +12,8 @@ import os
 import socket
 import ssl
 import sys
+import tempfile
+from pathlib import Path
 import time
 
 import hpack
@@ -1316,6 +1318,49 @@ def static_files(port, tls):
     assert r["status"] == 200 and r["body"] == b"" and header(r, "content-length") == str(len(data)), r
     r = get(c, 9, "/s/../h2_check.py")
     assert r["status"] == 404, r["status"]
+
+
+@check
+def static_held_range(port, tls):
+    # Two ranges of the original, both held at zero credit. Replacing the
+    # cached file must be visible to a new stream without changing either
+    # outstanding body. Reset one, unlink the replacement and drain the other.
+    with tempfile.TemporaryDirectory(dir=Path(__file__).with_name("data")) as root:
+        file = Path(root) / "asset.bin"
+        path = "/s/" + file.parent.name + "/" + file.name
+        old = pattern(60000)
+        file.write_bytes(old)
+        c = Client(port, tls, settings={4: 0}, auto_window=False)
+        part = [("range", "bytes=111-50110")]
+        c.send(c.headers(1, path, extra=part), c.headers(3, path, extra=part))
+        assert c.responses([1, 3]) == {1: 206, 3: 206}
+        new = file.with_suffix(".new")
+        new.write_bytes(b"replacement")
+        new.replace(file)
+        c.send(c.headers(5, path), WindowUpdateFrame(5, 1024))
+        r = c.response(5)
+        assert r["status"] == 200 and r["body"] == b"replacement", r
+        c.send(RstStreamFrame(3, error_code=CANCEL))
+        file.unlink()
+        c.send(c.headers(7, path), WindowUpdateFrame(7, 1024))
+        assert c.response(7)["status"] == 404
+        c.send(WindowUpdateFrame(1, 50000))
+        r = c.response(1)
+        assert "timeout" not in r and r["rst"] is None and r["body"] == old[111:50111], len(r["body"])
+
+
+@check
+def static_with_request_body(port, tls):
+    # A file request whose HEADERS do not end the stream still goes
+    # through the async handler. It can answer without waiting for DATA.
+    c = Client(port, tls)
+    c.send(c.headers(1, "/s/rfc7541.txt", extra=[("range", "bytes=10-19")], end=False))
+    r = c.response(1)
+    data = Path(__file__).with_name("data").joinpath("rfc7541.txt").read_bytes()
+    assert r["status"] == 206 and r["body"] == data[10:20], r
+    assert header(r, "content-length") == "10"
+    r = get(c, 3, "/s/rfc7541.txt", extra=[("range", "bytes=%d-" % len(data))])
+    assert r["status"] == 416 and not r["body"], r
 
 
 @check

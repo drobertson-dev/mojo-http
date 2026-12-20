@@ -19,6 +19,7 @@ from mojo_http.h2.server import (
     h2_drain,
     h2_file_send,
     h2_pool_free,
+    h2_shared_body,
     h2_shared_send,
     h2_step,
     h2_stream_send,
@@ -1223,6 +1224,13 @@ struct Response(TrivialRegisterPassable):
         negative error as `send`'s, or ERR_FILE (the file couldn't be read,
         or ended early)."""
         return FileSend(self._h, self._g, fd, offset, n)
+
+    def _shared_body(self, block: Int, offset: Int, n: Int):
+        """Set an immutable shared block as the entire body. Only from
+        the synchronous handler of an Endpoint._shared_task."""
+        var a = self._open()
+        if a != 0 and _conn(a)[].h2_slot >= 0:
+            h2_shared_body(a, block, offset, n)
 
     def send_shared(self, block: Int, offset: Int, n: Int) -> SharedSend:
         """Awaitable (async handlers): send `n` bytes of a shared block

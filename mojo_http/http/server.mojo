@@ -1952,13 +1952,13 @@ def _dispatch(ca: Int):
         c[].state = S_WRITE
 
 
-def _declared_mismatch(c: ConnPtr) -> Bool:
+def _declared_mismatch(c: ConnPtr, shared: Int = 0) -> Bool:
     """A buffered response whose body contradicts `content_length` (HEAD,
     204 and 304 carry no body, so they can't)."""
     var code = c[].status
     if c[].declared_len < 0 or c[].is_head or code == 204 or code == 304 or code < 200:
         return False
-    return c[].resp_body.readable() != c[].declared_len
+    return c[].resp_body.readable() + shared != c[].declared_len
 
 
 def _count_request(c: ConnPtr):

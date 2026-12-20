@@ -229,6 +229,8 @@ struct Static[A: App](App):
                 # block until `on_response`; the string is this instance's).
                 req.add_param(_BLOCK_PARAM, _block_view(block))
                 req.add_param("*static-cache", self.cache_control)
+                if (_get(block, _M_FLAGS) & _F_BYTES) != 0:
+                    return Endpoint._shared_task[_serve_file](_serve_cached)
                 return Endpoint.task[_serve_file]()
         return self.app.endpoint(req)
 
@@ -1190,6 +1192,18 @@ def _prepare(req: Request, res: Response, block: Int) -> _Plan:
             close_file(fd)
         return _Plan(-1, 0, 0)
     return _Plan(fd if fd >= 0 else _FROM_BLOCK, start, length)
+
+
+def _serve_cached(req: Request, res: Response):
+    """For a block containing the bytes, when the transport can take all
+    of them at once. The plan is the same as for a streaming send."""
+    var block = _block_of(req)
+    if block == 0:
+        res.status(500)
+        return
+    var plan = _prepare(req, res, block)
+    if plan.source == _FROM_BLOCK:
+        res._shared_body(block, _META + plan.offset, plan.length)
 
 
 __async def _serve_file(req: Request, res: Response) -> Int:

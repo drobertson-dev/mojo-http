@@ -64,7 +64,6 @@ __async def _no_async_handler(req: Request, res: Response) -> Int:
     return 0
 
 
-@fieldwise_init
 struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
     """What runs a request: a synchronous handler, or an async one (see
     the module docs)."""
@@ -75,6 +74,15 @@ struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
     record, laid out by use, and tests/http/test_server.mojo holds its
     offsets)."""
     var _is_task: Bool
+    var _shared: Bool
+    """Also has a synchronous handler for a complete request on a
+    transport that can queue a whole shared block without waiting."""
+
+    def __init__(out self, _call: Handler, _run: AsyncHandler, _is_task: Bool, _shared: Bool = False):
+        self._call = _call
+        self._run = _run
+        self._is_task = _is_task
+        self._shared = _shared
 
     @staticmethod
     def call(h: Handler) -> Endpoint:
@@ -86,6 +94,12 @@ struct Endpoint(ImplicitlyCopyable, TrivialRegisterPassable):
         """Start `h` as soon as the head has arrived: awaited by the
         connection's own task (HTTP/1.1), or as a task of its own."""
         return Endpoint(_no_handler, h, True)
+
+    @staticmethod
+    def _shared_task[h: AsyncHandler](ready: Handler) -> Endpoint:
+        """Like task, with a second way to send an immutable body. Remains
+        a task to any middleware wrapping the handler."""
+        return Endpoint(ready, h, True, True)
 
     def _spawn(self, req: Request, res: Response) -> RawTask:
         """Start the async handler as a task of its own (an HTTP/2 or
