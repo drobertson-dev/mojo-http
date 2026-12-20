@@ -265,5 +265,33 @@ def test_nested_reservations_survive_growth_and_compaction() raises:
     _ = raw^
 
 
+@fieldwise_init
+struct Switch(Copyable):
+    var enabled: Bool
+
+
+@fieldwise_init
+struct Payload(Copyable):
+    var nested: RawJson
+
+
+def test_key_stores_fit_the_reservation() raises:
+    # The first name takes ten bytes. For fields alone its Boolean leaves
+    # just five more. Inside an object the brace gives it a sixth.
+    var fields = ByteBuf(15)
+    encode_fields_bytes(Switch(False), fields)
+    assert_equal(_bytes(fields), '"enabled":false')
+    var obj = ByteBuf(17)
+    encode_bytes(Switch(True), obj)
+    assert_equal(_bytes(obj), '{"enabled":true}')
+    # An unbounded field takes care of its own storage. There is only
+    # room for the key before the value grows the buffer.
+    var value = String("[1,2]")
+    var raw = ByteBuf(9)
+    encode_fields_bytes(Payload(RawJson(value)), raw)
+    assert_equal(_bytes(raw), '"nested":[1,2]')
+    _ = value^
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

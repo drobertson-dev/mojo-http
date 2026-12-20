@@ -750,12 +750,13 @@ def _fields_room[T: AnyType, f: Int]() -> Int:
         return key + _value_room[FT]() + _fields_room[T, f + 1]()
 
 
-def _key[first: Bool, name: StaticString]() -> Array[UInt8, _key_room[first, name]()]:
+def _key[first: Bool, name: StaticString, width: Int]() -> Array[UInt8, width]:
     comptime n = _key_room[first, name]()
     comptime lead = 1 if first else 2
+    comptime assert width >= n
     # The punctuation around a member name is fixed by the model.
     # Build the whole token at compile time.
-    var key = Array[UInt8, n](fill=0)
+    var key = Array[UInt8, width](fill=0)
     comptime if not first:
         key[0] = 0x2C
     key[lead - 1] = 0x22
@@ -767,12 +768,17 @@ def _key[first: Bool, name: StaticString]() -> Array[UInt8, _key_room[first, nam
 
 
 @always_inline
-def _append_key[first: Bool, name: StaticString, reserved: Bool = False](mut out: ByteBuf):
+def _append_key[first: Bool, name: StaticString, reserved: Bool = False, tail: Int = 0](mut out: ByteBuf):
     comptime n = _key_room[first, name]()
     comptime if not reserved:
         out.reserve(n)
-    var key = materialize[_key[first, name]()]()
-    unsafe_memcpy(dest=out.unsafe_tail(), src=key.unsafe_ptr(), count=n)
+    # Round a short key up to one store only if its value and any
+    # following fields have that much room reserved. The next writer
+    # overwrites the padding, which is never committed.
+    comptime end = 8 if n <= 8 else (16 if n <= 16 else n)
+    comptime width = end if reserved and n + tail >= end else n
+    var key = materialize[_key[first, name, width]()]()
+    unsafe_memcpy(dest=out.unsafe_tail(), src=key.unsafe_ptr(), count=width)
     out.end += n
 
 
@@ -803,7 +809,7 @@ def _members[T: AnyType, suffix: Int](ref v: T, mut out: ByteBuf):
                 out.end += 1
             _members[FT.Fields, tail](Pointer[FT.Fields, ImmUntrackedOrigin](unsafe_from_address=field.fields_addr())[], out)
         else:
-            _append_key[f == 0, names[f], True](out)
+            _append_key[f == 0, names[f], True, _value_room[FT]() + tail](out)
             comptime if K == K_INT:
                 var n = _decimal(out.unsafe_tail(), rebind[Int](field))
                 out.end += n
