@@ -68,6 +68,26 @@ def test_integers_come_out_as_their_digits() raises:
         assert_equal(one.to_string(), String(v))
 
 
+def test_wide_integers_and_zero_padded_groups() raises:
+    var b = ByteBuf(0)
+    var power = 1
+    for _ in range(18):
+        power *= 10
+        for delta in [-1, 0, 1]:
+            var x = power + delta
+            b.clear()
+            b.append_int(x)
+            b.append_byte(0x20)
+            b.append_int(-x)
+            assert_equal(b.to_string(), String(x, " ", -x))
+    var seed = UInt64(123)
+    for _ in range(2048):
+        seed = seed * UInt64(6364136223846793005) + 1
+        b.clear()
+        b.append_int(Int(seed))
+        assert_equal(b.to_string(), String(Int(seed)))
+
+
 def test_appends_its_own_bytes_when_they_move_to_the_front() raises:
     # No room at the end but room at the front: making room moves the unread
     # bytes there, and a source among them with them.

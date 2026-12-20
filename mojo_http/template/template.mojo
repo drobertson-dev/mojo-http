@@ -985,8 +985,10 @@ def escape_html(p: Int, n: Int, mut out: List[UInt8]):
 
 
 def _write_int(v: Int, mut out: List[UInt8]):
-    var q = _open(out, _INT_ROOM)
-    _close(out, q + _int_at(q, v))
+    var at = len(out)
+    out.resize(unsafe_uninit_length=at + _INT_ROOM)
+    var n = _int_at(out.unsafe_ptr().unsafe_offset(at), v)
+    out.resize(unsafe_uninit_length=at + n)
 
 
 def _write_float(f: Float64, mut out: List[UInt8]):

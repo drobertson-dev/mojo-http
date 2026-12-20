@@ -63,60 +63,67 @@ comptime _PAIRS = "0001020304050607080910111213141516171819202122232425262728293
 
 
 @always_inline
-def _put_pair(at: Int, r: Int):
-    """The two digits of `r` (0-99) at `at`: one load and one store of the pair."""
-    var src = Int(_PAIRS.ptr()) + 2 * r
-    Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=at)[] = Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=src)[]
+def _put_pair(at: MutPointer[UInt8, ...], r: Int):
+    """The two digits of `r` (0-99) at `at`, even at an odd byte offset."""
+    at.unsafe_store(_PAIRS.ptr().unsafe_load[width=2](2 * r))
 
 
 comptime _INT_ROOM = 20
 """The most bytes an Int's decimal takes: Int.min's sign and 19 digits."""
 
 
-@no_inline
-def _write_int(at: Int, v: Int) -> Int:
-    """`v` in decimal at `at`, where there is room for `_INT_ROOM` bytes; how many it
-    took. The digits are counted first, then written from the end two at a time
-    (unsigned: division by a constant is a multiply)."""
-    var x: UInt64
-    var sign = 0
-    if v < 0:
-        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=at)[] = UInt8(0x2D)  # "-"
-        sign = 1
-        x = UInt64(0) - UInt64(v)  # the magnitude, Int.min included
-    else:
-        x = UInt64(v)
-    var n = _digits(x)
-    var q = at + sign + n
-    while x >= 100:
-        var r = x % 100
-        x //= 100
-        q -= 2
-        _put_pair(q, Int(r))
-    if x >= 10:
-        q -= 2
-        _put_pair(q, Int(x))
-    else:
-        q -= 1
-        Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + Int(x))
-    return sign + n
+@always_inline
+def _leading(q: MutPointer[UInt8, ...], v: UInt32) -> Int:
+    """One to four digits, without leading zeroes."""
+    if v < 100:
+        if v < 10:
+            q[] = UInt8(0x30 + v)
+            return 1
+        _put_pair(q, Int(v))
+        return 2
+    var hi = Int(v // 100)
+    var lo = Int(v % 100)
+    if hi < 10:
+        q[] = UInt8(0x30 + hi)
+        _put_pair(q.unsafe_offset(1), lo)
+        return 3
+    _put_pair(q, hi)
+    _put_pair(q.unsafe_offset(2), lo)
+    return 4
 
 
 @always_inline
-def _digits(x: UInt64) -> Int:
-    """How many decimal digits `x` has (at least 1)."""
-    var n = 1
-    var y = x
-    while y >= 10000:
-        y //= 10000
-        n += 4
-    if y >= 1000:
-        return n + 3
-    if y >= 100:
-        return n + 2
-    if y >= 10:
-        return n + 1
-    return n
+def _groups[left: Int](at: MutPointer[UInt8, ...], x: UInt64) -> Int:
+    """At most `left` groups of four digits. Only the leading group is
+    variable in length. For the rest, two digit pairs regardless of value."""
+    comptime if left > 1:
+        if x >= 10000:
+            var low = UInt32(x % 10000)
+            var n = _groups[left - 1](at, x // 10000)
+            _put_pair(at.unsafe_offset(n), Int(low // 100))
+            _put_pair(at.unsafe_offset(n + 2), Int(low % 100))
+            return n + 4
+    return _leading(at, UInt32(x))
+
+
+@no_inline
+def _write_int(at: MutPointer[UInt8, ...], v: Int) -> Int:
+    """A signed decimal, including Int.min. At most _INT_ROOM bytes."""
+    var x = UInt64(v)
+    var sign = 0
+    if v < 0:
+        at[] = 0x2D
+        sign = 1
+        x = UInt64(0) - x
+    return sign + _groups[5](at.unsafe_offset(sign), x)
+
+
+@always_inline
+def _decimal(at: MutPointer[UInt8, ...], v: Int) -> Int:
+    """Requires four writable bytes for 0..9999, otherwise _INT_ROOM."""
+    if UInt64(v) < 10000:
+        return _leading(at, UInt32(v))
+    return _write_int(at, v)
 
 
 comptime _NO_STORAGE = 1
@@ -166,6 +173,12 @@ struct ByteBuf(Movable):
     @always_inline
     def write_ptr(self) -> Int:
         return self.ptr() + self.end
+
+    @always_inline
+    def unsafe_tail(mut self) -> type_of(self._data.unsafe_ptr()):
+        """Start of the writable bytes. Reserve before borrowing, commit
+        afterwards. Only valid until the buffer is changed."""
+        return self._data.unsafe_ptr().unsafe_offset(self.end)
 
     @always_inline
     def writable(self) -> Int:
@@ -314,30 +327,9 @@ struct ByteBuf(Movable):
         it's called, with one division at most; longer or negative ones go
         through `_write_int`, which is given the place to write and nothing
         of the buffer."""
-        if v < 0 or v > 9999:
-            self.reserve(_INT_ROOM)
-            self.end += _write_int(Int(self._data.unsafe_ptr()) + self.end, v)
-            return
-        self.reserve(4)
-        var q = Int(self._data.unsafe_ptr()) + self.end
-        if v < 100:
-            if v < 10:
-                Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + v)
-                self.end += 1
-            else:
-                _put_pair(q, v)
-                self.end += 2
-            return
-        var hi = Int(UInt64(v) // 100)
-        var lo = v - 100 * hi
-        if hi < 10:
-            Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=q)[] = UInt8(0x30 + hi)
-            _put_pair(q + 1, lo)
-            self.end += 3
-        else:
-            _put_pair(q, hi)
-            _put_pair(q + 2, lo)
-            self.end += 4
+        self.reserve(_INT_ROOM if v < 0 or v > 9999 else 4)
+        var n = _decimal(self.unsafe_tail(), v)
+        self.end += n
 
     def append_hex(mut self, v: Int):
         """Lowercase hexadecimal ASCII (chunk sizes)."""

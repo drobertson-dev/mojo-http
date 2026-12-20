@@ -50,9 +50,10 @@ fields) are skipped without recursion.
 """
 
 from std.memory.alloc import unsafe_alloc
+from std.memory import pack_bits, unsafe_memcpy
 from std.bit import count_trailing_zeros
 
-from mojo_http.http.buffer import ByteBuf, copy_bytes
+from mojo_http.http.buffer import ByteBuf, _decimal, _INT_ROOM
 from mojo_http.http.server import Response
 from std.builtin._format_float import _to_decimal
 from std.collections import Array
@@ -405,12 +406,6 @@ struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
 
 
 @always_inline
-def _clean(w: UInt64) -> Bool:
-    """None of the eight bytes of `w` is a control byte, " or \\."""
-    return _specials(w) == 0
-
-
-@always_inline
 def _specials(w: UInt64) -> UInt64:
     """The top bit of each of the eight bytes of `w` that is a control byte,
     " or \\ (the zero-byte test for the two, the less-than test for the
@@ -426,38 +421,8 @@ def _specials(w: UInt64) -> UInt64:
 
 
 @always_inline
-def _clean8(addr: Int) -> Bool:
-    return _clean(_load64(addr))
-
-
-@always_inline
 def _load64(addr: Int) -> UInt64:
     return Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-
-
-@always_inline
-def _load32(addr: Int) -> UInt32:
-    return Pointer[UInt32, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-
-
-@always_inline
-def _load16(addr: Int) -> UInt16:
-    return Pointer[UInt16, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-
-
-@always_inline
-def _store64(addr: Int, v: UInt64):
-    Pointer[UInt64, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
-
-
-@always_inline
-def _store32(addr: Int, v: UInt32):
-    Pointer[UInt32, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
-
-
-@always_inline
-def _store16(addr: Int, v: UInt16):
-    Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=addr)[] = v
 
 
 @always_inline
@@ -466,132 +431,135 @@ def _store8(addr: Int, v: Int):
 
 
 @always_inline
-def _short_string(p: Int, n: Int, d: Int) -> Bool:
-    """A string of fewer than eight bytes, in quotes at `d` (room for n + 2), if
-    nothing in it needs an escape (else False, nothing kept). Its bytes are read
-    as two loads that overlap, tested as one word (the unused bytes set to pass)
-    and stored the way they were read: no loop, and no call to copy a few bytes."""
-    comptime PASS: UInt64 = 0x8080808080808080
-    if n >= 4:
-        var a = _load32(p)
-        var b = _load32(p + n - 4)
-        if not _clean(UInt64(a) | (UInt64(b) << 32)):
+def _plain_pair[width: Int](s: StringSpan, d: MutPointer[UInt8, ...]) -> Bool:
+    """For width <= n <= 2 * width, check and copy as two possibly
+    overlapping loads. Even a substring at the end of a page is safe."""
+    var last = s.byte_length() - width
+    var a = s.unsafe_ptr().unsafe_load[width=width]()
+    var b = s.unsafe_ptr().unsafe_load[width=width](last)
+    var v = a.join(b)
+    if (v.lt(32) | v.eq(34) | v.eq(92)).reduce_or():
+        return False
+    d.unsafe_store(1, a)
+    d.unsafe_store(1 + last, b)
+    return True
+
+
+comptime _SHORT = 16
+
+
+@always_inline
+def _quoted(s: StringSpan, d: MutPointer[UInt8, ...]) -> Bool:
+    """Write a string of at most 16 bytes in quotes into n + 2 bytes
+    of space. On an escape leave the space untouched."""
+    var n = s.byte_length()
+    if n >= 8:
+        if not _plain_pair[8](s, d):
             return False
-        _store32(d + 1, a)
-        _store32(d + 1 + n - 4, b)
+    elif n >= 4:
+        if not _plain_pair[4](s, d):
+            return False
     elif n >= 2:
-        var a = _load16(p)
-        var b = _load16(p + n - 2)
-        if not _clean(UInt64(a) | (UInt64(b) << 16) | (PASS << 32)):
+        if not _plain_pair[2](s, d):
             return False
-        _store16(d + 1, a)
-        _store16(d + 1 + n - 2, b)
     elif n == 1:
-        var a = _b(p, 0)
-        if not _clean(UInt64(a) | (PASS << 8)):
+        var c = s.unsafe_ptr()[]
+        if c < 32 or c == 34 or c == 92:
             return False
-        _store8(d + 1, a)
-    _store8(d, 0x22)
-    _store8(d + 1 + n, 0x22)
+        d[unsafe_offset=1] = c
+    d[] = 34
+    d[unsafe_offset=n + 1] = 34
     return True
 
 
 @always_inline
 def write_string_bytes(s: StringSpan, mut out: ByteBuf):
-    """`write_string`, into bytes. A string of 16 bytes or fewer with nothing to
-    escape, as most are, is written where it's asked for: read as two loads that
-    overlap, tested as words, stored the way it was read. Any other goes to
-    `_write_string_rest`, which is a call."""
-    var p = Int(s.unsafe_ptr())
-    var n = s.byte_length()
-    if n <= 16:
-        out.reserve(18)
-        var d = out.ptr() + out.end
-        if n < 8:
-            if _short_string(p, n, d):
-                out.end += n + 2
-                return
-        else:
-            var a = _load64(p)
-            var b = _load64(p + n - 8)
-            if _clean(a) and _clean(b):
-                _store8(d, 0x22)
-                _store64(d + 1, a)
-                _store64(d + 1 + n - 8, b)
-                _store8(d + 1 + n, 0x22)
-                out.end += n + 2
-                return
-    _write_string_rest(p, n, out)
+    """Append a JSON string. Short plain strings need only one check
+    for special characters, in line at the call site."""
+    if s.byte_length() <= _SHORT:
+        out.reserve(s.byte_length() + 2)
+    _emit_string[0](s, out)
+
+
+@always_inline
+def _emit_string[suffix: Int](s: StringSpan, mut out: ByteBuf):
+    """For a short string the caller has reserved n + 2 bytes, followed
+    by `suffix` bytes for any more fields in the same run. A longer string
+    or an escape may eat into that room or move the buffer altogether."""
+    if s.byte_length() <= _SHORT and _quoted(s, out.unsafe_tail()):
+        out.end += s.byte_length() + 2
+        return
+    _write_string_rest(s, out)
+    comptime if suffix > 0:
+        out.reserve(suffix)
+
+
+@always_inline
+def _escape(c: UInt8, mut out: ByteBuf):
+    """An escape takes two or six bytes. The caller reserves six."""
+    var q = out.unsafe_tail()
+    q[] = 0x5C
+    if c == 0x22 or c == 0x5C:
+        q[unsafe_offset=1] = c
+    elif c == 0x0A:
+        q[unsafe_offset=1] = 0x6E  # n
+    elif c == 0x0D:
+        q[unsafe_offset=1] = 0x72  # r
+    elif c == 0x09:
+        q[unsafe_offset=1] = 0x74  # t
+    elif c == 0x08:
+        q[unsafe_offset=1] = 0x62  # b
+    elif c == 0x0C:
+        q[unsafe_offset=1] = 0x66  # f
+    else:
+        q[unsafe_offset=1] = 0x75  # u00xx
+        q[unsafe_offset=2] = 0x30
+        q[unsafe_offset=3] = 0x30
+        q[unsafe_offset=4] = (c >> 4) + 0x30
+        q[unsafe_offset=5] = (c & 15) + UInt8(0x30 if (c & 15) < 10 else 0x57)
+        out.end += 6
+        return
+    out.end += 2
 
 
 @no_inline
-def _write_string_rest(p: Int, n: Int, mut out: ByteBuf):
-    """Any string, in quotes: the runs that need no escape copied whole."""
+def _write_string_rest(s: StringSpan, mut out: ByteBuf):
+    """A longer string or one known to need escaping. Keep room for the
+    remaining input and the closing quote. A special byte can add up to
+    five more bytes, so only then can the buffer need to grow again."""
+    var n = s.byte_length()
     out.reserve(n + 2)
-    # Most strings need no escape: checked first, then written in one go,
-    # the quotes and the bytes straight into the room just reserved.
-    var d = out.ptr() + out.end
-    if n < 8:
-        if _short_string(p, n, d):
-            out.end += n + 2
-            return
-    else:
-        var clean = True
-        var k = 0
-        while k + 8 <= n:
-            if not _clean8(p + k):
-                clean = False
-                break
-            k += 8
-        if clean and k < n:
-            clean = _clean8(p + n - 8)  # the last eight, overlapping bytes already checked
-        if clean:
-            _store8(d, 0x22)
-            if n <= 16:
-                # As two words that overlap: no call for so few bytes.
-                var a = _load64(p)
-                var b = _load64(p + n - 8)
-                _store64(d + 1, a)
-                _store64(d + 1 + n - 8, b)
-            else:
-                copy_bytes(d + 1, p, n)
-            _store8(d + 1 + n, 0x22)
-            out.end += n + 2
-            return
-    out.append_byte(0x22)  # "
-    var run = 0
+    out.unsafe_tail()[] = 0x22
+    out.end += 1
     var i = 0
     while i < n:
-        if i + 8 <= n and _clean8(p + i):
-            i += 8  # eight bytes at a time while none needs escaping
-            continue
-        var c = _b(p, i)
-        if c >= 0x20 and c != 0x22 and c != 0x5C:
-            i += 1
-            continue
-        out.append(p + run, i - run)
-        if c == 0x22:
-            out.append_str('\\"')
-        elif c == 0x5C:
-            out.append_str("\\\\")
-        elif c == 0x0A:
-            out.append_str("\\n")
-        elif c == 0x0D:
-            out.append_str("\\r")
-        elif c == 0x09:
-            out.append_str("\\t")
-        elif c == 0x08:
-            out.append_str("\\b")
-        elif c == 0x0C:
-            out.append_str("\\f")
+        if n - i >= 16:
+            var v = s.unsafe_ptr().unsafe_load[width=16](i)
+            var hit = Int(pack_bits(v.lt(32) | v.eq(34) | v.eq(92)))
+            # Publish only the plain prefix. A following escape overwrites
+            # the first special byte, and any bytes past it are still free.
+            out.unsafe_tail().unsafe_store(v)
+            if hit == 0:
+                # A partial last block can overlap this clean block.
+                var take = 16
+                if n - i > 16 and n - i < 32:
+                    take = n - i - 16
+                i += take
+                out.end += take
+                continue
+            var prefix = Int(count_trailing_zeros(hit))
+            i += prefix
+            out.end += prefix
+        var c = s.unsafe_ptr()[unsafe_offset=i]
+        if c < 32 or c == 34 or c == 92:
+            out.reserve(n - i + 6)
+            _escape(c, out)
         else:
-            out.append_str("\\u00")
-            out.append_byte(UInt8((c >> 4) + 0x30))
-            out.append_byte(UInt8((c & 15) + (0x30 if (c & 15) < 10 else 0x57)))
+            out.unsafe_tail()[] = c
+            out.end += 1
         i += 1
-        run = i
-    out.append(p + run, n - run)
-    out.append_byte(0x22)
+    out.unsafe_tail()[] = 0x22
+    out.end += 1
 
 
 def _append_text[V: Writable](v: V, mut out: ByteBuf):
@@ -615,6 +583,17 @@ def _encode_dict[V: Copyable & Deinitable](ref d: Dict[String, V], mut out: Byte
 
 
 @always_inline
+def _emit_bool(v: Bool, mut out: ByteBuf):
+    """Write into five bytes of reserved space."""
+    if v:
+        unsafe_memcpy(dest=out.unsafe_tail(), src="true".ptr(), count=4)
+        out.end += 4
+    else:
+        unsafe_memcpy(dest=out.unsafe_tail(), src="false".ptr(), count=5)
+        out.end += 5
+
+
+@always_inline
 def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """Append `v` as JSON to `out`.
 
@@ -624,11 +603,12 @@ def encode_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     the same way, which is most of what a short string or a number would cost."""
     comptime K = kind[T]()
     comptime if K == K_STRING:
-        write_string_bytes(Pointer[String, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[], out)
+        write_string_bytes(rebind[String](v), out)
     elif K == K_INT:
-        out.append_int(Pointer[Int, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[])
+        out.append_int(rebind[Int](v))
     elif K == K_BOOL:
-        out.append_str("true" if Pointer[Bool, ImmUntrackedOrigin](unsafe_from_address=Int(Pointer(to=v)))[] else "false")
+        out.reserve(5)
+        _emit_bool(rebind[Bool](v), out)
     else:
         _encode_value(v, out)
 
@@ -654,12 +634,12 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
     elif K == K_LIST and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmAnyOrigin].Element
         comptime if conforms_to(E, Copyable):
-            var lst = Pointer[List[E], ImmUntrackedOrigin](unsafe_from_address=a)
+            ref lst = rebind[List[E]](v)
             out.append_byte(0x5B)  # [
-            for i in range(len(lst[])):
+            for i in range(len(lst)):
                 if i > 0:
                     out.append_byte(0x2C)  # ,
-                encode_bytes(lst[][i], out)
+                encode_bytes(lst[i], out)
             out.append_byte(0x5D)  # ]
     elif K == K_OPTIONAL and conforms_to(T, Iterable):
         comptime E = T.IteratorType[ImmAnyOrigin].Element
@@ -708,22 +688,64 @@ def _encode_value[T: AnyType](ref v: T, mut out: ByteBuf):
         comptime assert False, "mojo_http.api: unsupported type (String, Int, Float64, Bool, Date, DateTime, Time, TimeDelta, UUID, List, Optional or a model)"
 
 
+def _key_room[first: Bool, name: StaticString]() -> Int:
+    """The identifier with its quotes, a colon and any leading comma."""
+    return name.byte_length() + (3 if first else 4)
+
+
+def _run_room[T: AnyType, f: Int]() -> Int:
+    """Space for a run of scalar fields, assuming short plain strings.
+    A longer string or an escape ends the run and reserves the suffix again."""
+    comptime if f >= reflect[T].field_count():
+        return 0
+    else:
+        comptime names = reflect[T].field_names()
+        comptime types = reflect[T].field_types()
+        comptime K = kind[types[f]]()
+        comptime if K == K_STRING or K == K_INT or K == K_BOOL:
+            comptime room = _SHORT + 2 if K == K_STRING else (_INT_ROOM if K == K_INT else 5)
+            comptime n = _key_room[f == 0, names[f]]()
+            return n + room + _run_room[T, f + 1]()
+        else:
+            return 0
+
+
 @always_inline
-def _append_key[first: Bool](mut out: ByteBuf, name: StaticString):
-    """`"name":`, after a comma unless `first`: one reservation, the name
-    (a constant: its copy is plain moves) between the quotes."""
+def _append_key[first: Bool, name: StaticString, reserved: Bool = False](mut out: ByteBuf):
+    comptime n = _key_room[first, name]()
     comptime lead = 1 if first else 2
-    var n = name.byte_length()
-    out.reserve(n + lead + 2)
-    var d = out.ptr() + out.end
-    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=d)
+    comptime if not reserved:
+        out.reserve(n)
+    var p = out.unsafe_tail()
     comptime if not first:
-        p[unsafe_offset=0] = 0x2C  # ,
+        p[] = 0x2C  # ,
     p[unsafe_offset=lead - 1] = 0x22  # "
-    copy_bytes(d + lead, Int(name.unsafe_ptr()), n)
-    p[unsafe_offset=lead + n] = 0x22  # "
-    p[unsafe_offset=lead + n + 1] = 0x3A  # :
-    out.end += lead + n + 2
+    unsafe_memcpy(dest=p.unsafe_offset(lead), src=name.unsafe_ptr(), count=name.byte_length())
+    p[unsafe_offset=n - 2] = 0x22  # "
+    p[unsafe_offset=n - 1] = 0x3A  # :
+    out.end += n
+
+
+@always_inline
+def _member[T: AnyType, f: Int, FT: AnyType](ref field: FT, mut out: ByteBuf):
+    comptime K = kind[FT]()
+    comptime names = reflect[T].field_names()
+    comptime room = _run_room[T, f]()
+    comptime if room > 0:
+        comptime if f == 0:
+            out.reserve(room)
+        elif _run_room[T, f - 1]() == 0:
+            out.reserve(room)
+    _append_key[f == 0, names[f], room > 0](out)
+    comptime if K == K_INT:
+        var n = _decimal(out.unsafe_tail(), rebind[Int](field))
+        out.end += n
+    elif K == K_STRING:
+        _emit_string[_run_room[T, f + 1]()](rebind[String](field), out)
+    elif K == K_BOOL:
+        _emit_bool(rebind[Bool](field), out)
+    else:
+        encode_bytes(field, out)
 
 
 @always_inline
@@ -731,7 +753,6 @@ def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
     """A model's fields as `encode_bytes` writes them, without the braces
     (`"a":1,"b":2`): for a `JsonWritable` that adds fields of its own."""
     comptime assert kind[T]() == K_MODEL, "mojo_http.api: encode_fields_bytes takes a model"
-    comptime names = reflect[T].field_names()
     comptime types = reflect[T].field_types()
     comptime for f in range(reflect[T].field_count()):
         comptime FT = types[f]
@@ -742,8 +763,7 @@ def encode_fields_bytes[T: AnyType](ref v: T, mut out: ByteBuf):
             ref field = reflect[T].field_ref[f](v)
             encode_fields_bytes(Pointer[FT.Fields, ImmUntrackedOrigin](unsafe_from_address=field.fields_addr())[], out)
         else:
-            _append_key[f == 0](out, materialize[names[f]]())
-            encode_bytes(reflect[T].field_ref[f](v), out)
+            _member[T, f, FT](reflect[T].field_ref[f](v), out)
 
 
 struct Unfiltered(Copyable):
@@ -803,7 +823,7 @@ def encode_as[To: AnyType, From: AnyType](ref v: From, mut out: ByteBuf):
             comptime assert not conforms_to(ttypes[t], Flattened), "mojo_http.api: a response model has no Flatten field"
             comptime for f in range(reflect[From].field_count()):
                 comptime if tnames[t] == fnames[f]:
-                    _append_key[t == 0](out, materialize[tnames[t]]())
+                    _append_key[t == 0, tnames[t]](out)
                     encode_as[ttypes[t], ftypes[f]](reflect[From].field_ref[f](v), out)
         out.append_byte(0x7D)  # }
     else:

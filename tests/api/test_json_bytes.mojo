@@ -2,7 +2,7 @@
 # encode_bytes, encode_fields_bytes, which the arena's /json and the API
 # layer's responses use) against the String writers: strings with each
 # character that needs escaping at each position, of lengths around the
-# eight-byte scan's edges, and a model's fields with their keys.
+# vector scan's edges, and a model's fields with their keys.
 
 from std.testing import assert_equal, TestSuite
 
@@ -52,6 +52,40 @@ def test_strings_every_position() raises:
                 var g = ByteBuf(8)
                 write_string_bytes(s, g)
                 assert_equal(_bytes(g), w, String("n ", n, " at ", at))
+
+
+@fieldwise_init
+struct Scalars(Copyable):
+    var first: Int
+    var text: String
+    var flag: Bool
+    var second_string_in_the_same_object: String
+    var last: Int
+
+
+def test_escaped_strings_and_growth_mid_object() raises:
+    # A long name, every control byte, quotes and multi-byte UTF-8. Each
+    # string can move the buffer before the next field writes into it.
+    var escaped = String()
+    for _ in range(4):
+        for c in range(32):
+            escaped += chr(c)
+        escaped += "é😀\\\""
+    var strings: List[String] = ["", "a", "1234567890123456", "\t", escaped^]
+    for a in strings:
+        for b in strings:
+            var v = Scalars(Int.min, a.copy(), False, b.copy(), Int.max)
+            var want = String("live", '{"first":', Int.min, ',"text":')
+            write_string(a, want)
+            want += ',"flag":false,"second_string_in_the_same_object":'
+            write_string(b, want)
+            want += String(',"last":', Int.max, "}")
+            for capacity in [0, 12, 64, 128, 192, 512, 4096]:
+                var out = ByteBuf(capacity)
+                out.append_str("consumedlive")
+                out.consume(8)
+                encode_bytes(v, out)
+                assert_equal(out.to_string(), want)
 
 
 def test_model_fields() raises:
