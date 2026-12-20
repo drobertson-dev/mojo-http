@@ -262,75 +262,6 @@ struct QpackEncoder(Movable):
         return at
 
 
-comptime _MEMO_SLOTS = 16
-"""Huffman-coded literals a worker remembers (`HuffmanMemo`)."""
-comptime _MEMO_ENCODED = 64
-"""The longest coded literal it keeps."""
-comptime _MEMO_DECODED = _MEMO_ENCODED * 8 // 5 + 1
-"""The most a coded literal that long decodes to (codes are 5 bits or more)."""
-
-
-struct HuffmanMemo(Movable):
-    """The last few Huffman-coded literals a worker decoded, and what each
-    decoded to. Without a dynamic table (we offer none) a client sends every
-    field of every request as a literal: the same authority and user-agent,
-    and often the same path, coded the same way, on every request of every
-    connection. A literal met again is copied, not decoded again: decoding
-    it is a table walk of two steps a byte, each waiting on the one before.
-    Only a literal that decoded is kept, so what a hit gives is what
-    decoding would."""
-
-    var encoded: List[UInt8]
-    var encoded_len: List[Int]
-    """-1: the slot is empty."""
-    var decoded: List[UInt8]
-    var decoded_len: List[Int]
-
-    def __init__(out self):
-        self.encoded = List[UInt8](length=_MEMO_SLOTS * _MEMO_ENCODED, fill=0)
-        self.encoded_len = List[Int](length=_MEMO_SLOTS, fill=-1)
-        self.decoded = List[UInt8](length=_MEMO_SLOTS * _MEMO_DECODED, fill=0)
-        self.decoded_len = List[Int](length=_MEMO_SLOTS, fill=0)
-
-    @staticmethod
-    @always_inline
-    def _slot(p: Int, n: Int) -> Int:
-        return (n * 7 + Int(_b(p)) * 3 + Int(_b(p + n - 1)) + Int(_b(p + n // 2)) * 5) & (_MEMO_SLOTS - 1)
-
-    def lookup(self, p: Int, n: Int, mut out: ByteBuf) -> Bool:
-        """Append what the `n` coded bytes at `p` decode to, if they are
-        remembered."""
-        if n == 0 or n > _MEMO_ENCODED:
-            return False
-        var slot = Self._slot(p, n)
-        if self.encoded_len[slot] != n:
-            return False
-        var mine = self.encoded.unsafe_ptr()
-        var at = slot * _MEMO_ENCODED
-        for i in range(n):
-            if Int(mine[unsafe_offset=at + i]) != _b(p + i):
-                return False
-        out.append(Int(self.decoded.unsafe_ptr()) + slot * _MEMO_DECODED, self.decoded_len[slot])
-        return True
-
-    def keep(mut self, p: Int, n: Int, text: Int, m: Int):
-        """Remember that the `n` coded bytes at `p` decoded to the `m` bytes
-        at `text`."""
-        if n == 0 or n > _MEMO_ENCODED or m > _MEMO_DECODED:
-            return
-        var slot = Self._slot(p, n)
-        var mine = self.encoded.unsafe_ptr()
-        var at = slot * _MEMO_ENCODED
-        for i in range(n):
-            mine[unsafe_offset=at + i] = UInt8(_b(p + i))
-        var plain = self.decoded.unsafe_ptr()
-        var into = slot * _MEMO_DECODED
-        for i in range(m):
-            plain[unsafe_offset=into + i] = UInt8(_b(text + i))
-        self.encoded_len[slot] = n
-        self.decoded_len[slot] = m
-
-
 struct QpackTables(Movable):
     """The static table, indexed, and HPACK's Huffman code."""
 
@@ -345,12 +276,9 @@ struct QpackTables(Movable):
     var same_name: List[Int]
     """Each entry's next with the same name, or -1."""
     var huff: HpackTables
-    var memo: HuffmanMemo
-    """This worker's last few decoded Huffman literals."""
 
     def __init__(out self):
         self.base = Int(STATIC_TABLE.ptr())
-        self.memo = HuffmanMemo()
         self.info = List[Int](capacity=3 * STATIC_ENTRIES)
         var at = 0
         for _ in range(STATIC_ENTRIES):
@@ -454,11 +382,8 @@ def _string(mut t: QpackTables, p: Int, n: Int, mut pos: Int, prefix: Int, mut o
     if not _int(p, n, pos, prefix, length) or length > n - pos:
         return False
     if huffman:
-        if not t.memo.lookup(p + pos, length, out):
-            var before = out.readable()
-            if not t.huff.huffman_decode(p + pos, length, out):
-                return False
-            t.memo.keep(p + pos, length, out.read_ptr() + before, out.readable() - before)
+        if not t.huff.huffman_decode(p + pos, length, out):
+            return False
     else:
         out.append(p + pos, length)
     pos += length

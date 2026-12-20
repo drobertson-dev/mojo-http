@@ -59,7 +59,6 @@ to arrive (408), `write_timeout_ms` for a stalled stream (reset) or
 socket (close), `idle_timeout_ms` with no streams (GOAWAY).
 """
 
-from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.sys import size_of
 
@@ -300,28 +299,6 @@ struct _Payload(ImplicitlyCopyable, TrivialRegisterPassable):
     """The block it holds a reference to."""
 
 
-comptime _EXTRA_BLOCKS = 8
-"""Additional short blocks kept per connection for alternating responses."""
-
-
-struct _StableBlock(Movable):
-    """Only a 200 whose encoding left the HPACK table unchanged. A hit
-    requires the same table version, Date, length and every field byte."""
-
-    var version: Int
-    var second: Int
-    var length: Int
-    var fields: ByteBuf
-    var block: ByteBuf
-
-    def __init__(out self):
-        self.version = -1
-        self.second = 0
-        self.length = 0
-        self.fields = ByteBuf(0)
-        self.block = ByteBuf(0)
-
-
 struct H2(Movable):
     var conn: Int
     var ex: Int
@@ -354,17 +331,6 @@ struct H2(Movable):
     var alt_svc_sent: Bool
     """The connection's first response went out (with Alt-Svc while the
     worker serves HTTP/3: `alt_svc_due`)."""
-    var rc_version: Int
-    """The response block cache (`_send_headers`): the last header block
-    whose encoding left `enc`'s table unchanged, reused while the table
-    stays at that version (`HpackEncoder.version`) for the same status,
-    length, Date second and fields. -1: none."""
-    var rc_code: Int
-    var rc_length: Int
-    var rc_second: Int
-    var rc_fields: ByteBuf
-    var rc_block: ByteBuf
-    var rc_more: List[_StableBlock]
     var num: ByteBuf
     var resets: List[Int]
     var reset_pos: Int
@@ -469,13 +435,6 @@ struct H2(Movable):
         self.hbuf = ByteBuf(0)
         self.enc = HpackEncoder()
         self.alt_svc_sent = False
-        self.rc_version = -1
-        self.rc_code = 0
-        self.rc_length = 0
-        self.rc_second = 0
-        self.rc_fields = ByteBuf(0)
-        self.rc_block = ByteBuf(0)
-        self.rc_more = List[_StableBlock]()
         self.num = ByteBuf(0)
         self.resets = List[Int]()
         self.reset_pos = 0
@@ -1596,38 +1555,7 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     var cx = _ctx(sc[].ctx)
     cx[].date.update(exec_at(h[].ex)[].now())
-    # A response like the last one, the table unchanged since: its block
-    # again (indices into an unchanged table mean the same fields).
     var nf = sc[].resp_headers.readable()
-    if (
-        h[].rc_version == enc[].version
-        and h[].rc_code == code
-        and h[].rc_length == length
-        and h[].rc_second == cx[].date.second
-        and h[].rc_fields.readable() == nf
-        and (nf == 0 or external_call["memcmp", c_int](h[].rc_fields.read_ptr(), sc[].resp_headers.read_ptr(), nf) == 0)
-    ):
-        hb[].append(h[].rc_block.read_ptr(), h[].rc_block.readable())
-        _emit_block(h, sid, end)
-        return
-    # Retain a few alternating header blocks as well as the last one.
-    # An occupied slot is only a candidate. Compare the exact inputs.
-    var first = not h[].alt_svc_sent
-    var candidate = code == 200 and length >= 0 and nf > 0 and nf <= 128
-    var bucket = (length ^ (length >> 7) ^ nf) & (_EXTRA_BLOCKS - 1)
-    if candidate and len(h[].rc_more) > 0:
-        var entry = Pointer(to=h[].rc_more[bucket])
-        if (
-            entry[].version == enc[].version
-            and entry[].second == cx[].date.second
-            and entry[].length == length
-            and entry[].fields.readable() == nf
-            and external_call["memcmp", c_int](entry[].fields.read_ptr(), sc[].resp_headers.read_ptr(), nf) == 0
-        ):
-            hb[].append(entry[].block.read_ptr(), entry[].block.readable())
-            _emit_block(h, sid, end)
-            return
-    var version = enc[].version
     enc[].begin_block(hb[])
     var num = Pointer(to=h[].num).unsafe_origin_cast[MutUntrackedOrigin]()
     if code == 200 or code == 204 or code == 206 or code == 304 or code == 400 or code == 404 or code == 500:
@@ -1649,29 +1577,6 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
             # "Alt-Svc: <value>\r\n": the value, as a field.
             enc[].field(hb[], t[], Int("alt-svc".ptr()), 7, cx[].alt_svc.read_ptr() + 9, cx[].alt_svc.readable() - 11)
     _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
-    # Alt-Svc can be added once outside the stored application fields.
-    if enc[].version == version and not first:
-        if candidate and hb[].readable() <= 64 and h[].rc_version == version:
-            if len(h[].rc_more) == 0:
-                h[].rc_more = List[_StableBlock](capacity=_EXTRA_BLOCKS)
-                for _ in range(_EXTRA_BLOCKS):
-                    h[].rc_more.append(_StableBlock())
-            var dest = Pointer(to=h[].rc_more[bucket])
-            dest[].version = version
-            dest[].second = cx[].date.second
-            dest[].length = length
-            dest[].fields.clear()
-            dest[].fields.append(sc[].resp_headers.read_ptr(), nf)
-            dest[].block.clear()
-            dest[].block.append(hb[].read_ptr(), hb[].readable())
-        h[].rc_version = version
-        h[].rc_code = code
-        h[].rc_length = length
-        h[].rc_second = cx[].date.second
-        h[].rc_fields.clear()
-        h[].rc_fields.append(sc[].resp_headers.read_ptr(), nf)
-        h[].rc_block.clear()
-        h[].rc_block.append(hb[].read_ptr(), hb[].readable())
     _emit_block(h, sid, end)
 
 

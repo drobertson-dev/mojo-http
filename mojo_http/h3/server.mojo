@@ -46,7 +46,7 @@ tunnels, the QPACK dynamic table.
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.h2.server import _valid_field, build_request_head
-from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
+from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_free, ws_unaccepted
@@ -342,11 +342,6 @@ struct H3Env(Movable):
     """The date field as it goes into a field section, for the second
     `date_second` (the server context's `DateCache.second`; -1: none yet):
     coded once a second, not once a response."""
-    var fields_plain: ByteBuf
-    var fields_coded: ByteBuf
-    """The handler's fields last coded, as `Response.header` wrote them, and
-    their coding: a response whose fields are those bytes again (most are: one
-    route's answers differ in their body) takes the coding as it is."""
 
     def __init__(out self, cx: Int):
         self.cx = cx
@@ -357,8 +352,6 @@ struct H3Env(Movable):
         self.orphan_ctx = List[Int]()
         self.date_second = -1
         self.date_coded = ByteBuf(64)
-        self.fields_plain = ByteBuf(0)
-        self.fields_coded = ByteBuf(0)
 
     def __deinit__(deinit self):
         for i in range(len(self.pool)):
@@ -570,18 +563,7 @@ def _send_head(h: H3Ptr, q: QuicPtr, hs: H3StreamPtr, sc: ConnPtr, code: Int, le
         h[].num.clear()
         h[].num.append_int(length)
         qpack_static_field(hb[], t[], _QPACK_CONTENT_LENGTH, h[].num.read_ptr(), h[].num.readable())
-    var fields = sc[].resp_headers.read_ptr()
-    var fields_len = sc[].resp_headers.readable()
-    if fields_len > 0 and fields_len <= _FIELDS_MEMO:
-        if fields_len != env[].fields_plain.readable() or not bytes_equal(fields, env[].fields_plain.read_ptr(), fields_len):
-            env[].fields_plain.clear()
-            env[].fields_plain.append(fields, fields_len)
-            env[].fields_coded.clear()
-            var coded = Pointer(to=env[].fields_coded).unsafe_origin_cast[MutUntrackedOrigin]()
-            _encode_fields(coded, t, fields, fields_len)
-        hb[].append(env[].fields_coded.read_ptr(), env[].fields_coded.readable())
-    else:
-        _encode_fields(hb, t, fields, fields_len)
+    _encode_fields(hb, t, sc[].resp_headers.read_ptr(), sc[].resp_headers.readable())
     var i = _qstream_of(q, hs)
     if i >= 0:
         var body_len = sc[].resp_body.readable() if with_body else 0
@@ -606,11 +588,6 @@ def _head_frames(q: QuicPtr, i: Int, block: Int, block_len: Int, body: Int, body
         copy_bytes(at, body, body_len)
         at += body_len
     q[].stream_wrote(i, at - room)
-
-
-comptime _FIELDS_MEMO = 512
-"""The handler's fields are remembered with their coding up to this many bytes
-(`H3Env.fields_plain`)."""
 
 
 def _encode_fields(hb: Pointer[ByteBuf, MutUntrackedOrigin], t: Pointer[QpackTables, MutUntrackedOrigin], start: Int, n: Int):

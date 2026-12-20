@@ -573,10 +573,7 @@ struct HpackEncoder(Movable):
     none is owed."""
     var update_to: Int
     var version: Int
-    """Counts changes to the table (insertions, size updates): a block
-    encoded without changing it encodes the same fields to the same bytes
-    while it stays unchanged, so it can be reused (the server's response
-    block cache)."""
+    """Counts changes to the table, including size updates."""
     var inserted: Int
     """Entries ever inserted: the k-th (from 0) sits in slot k % slots, and
     the live ones are the last `count`."""

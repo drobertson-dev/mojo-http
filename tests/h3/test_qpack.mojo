@@ -246,15 +246,12 @@ def test_find_agrees_with_every_entry_in_turn() raises:
 
 
 def test_literals_met_again_decode_the_same() raises:
-    # A Huffman-coded literal is decoded once and copied after (`HuffmanMemo`):
-    # what comes back must be what decoding gives, for literals that share a
-    # slot, for more literals than there are slots, for one too long to be
-    # kept, and for one that must not decode at all.
+    # Decode interleaved fields, including malformed strings, repeatedly.
     var t = QpackTables()
     var values = List[String]()
     for i in range(40):
         values.append(String("h2load nghttp2/1.6", i, " localhost:8443 /baseline2?a=1&b=", i * 7))
-    values.append(String("x") * 200)  # too long to be kept
+    values.append(String("x") * 200)
     var wires = List[List[UInt8]]()
     for v in values:
         var out = ByteBuf(512)
