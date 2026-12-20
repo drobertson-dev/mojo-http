@@ -1,9 +1,71 @@
-"""Status reasons and the HTTP `Date` header."""
+"""Response fields, status reasons and the HTTP `Date` header."""
 
+from std.bit import count_trailing_zeros
 from std.ffi import external_call
+from std.memory import pack_bits
 
 from .buffer import ByteBuf
 from .parser import byte
+
+
+@always_inline
+def _until[delimiter: UInt8](p: Pointer[UInt8, ...], var i: Int, end: Int) -> Int:
+    """Index of the first delimiter in [i, end), or end."""
+    while end - i >= 16:
+        var hits = Int(pack_bits(p.unsafe_load[width=16](i).eq(SIMD[DType.uint8, 16](delimiter))))
+        if hits != 0:
+            return i + Int(count_trailing_zeros(hits))
+        i += 16
+    while i < end and p[unsafe_offset=i] != delimiter:
+        i += 1
+    return i
+
+
+struct ResponseFields(Movable):
+    """Read the lines that Response.header or trailer already checked and
+    wrote. The buffer must stay alive and unchanged during the scan."""
+
+    var start: Int
+    var end: Int
+    var pos: Int
+    var name: Int
+    var name_len: Int
+    var value: Int
+    var value_len: Int
+
+    def __init__(out self, base: Int, n: Int):
+        self.start = base
+        self.end = n
+        self.pos = 0
+        self.name = 0
+        self.name_len = 0
+        self.value = 0
+        self.value_len = 0
+
+    @always_inline
+    def next[strip_ows: Bool = True](mut self) -> Bool:
+        """For HPACK and QPACK strip all surrounding spaces and tabs.
+        For a lookup in the original lines skip just the leading spaces."""
+        if self.pos >= self.end:
+            return False
+        var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=self.start)
+        var colon = _until[58](p, self.pos, self.end)
+        if colon == self.end:
+            return False
+        var v = colon + 1
+        while v < self.end and (p[unsafe_offset=v] == 32 or (strip_ows and p[unsafe_offset=v] == 9)):
+            v += 1
+        var cr = _until[13](p, v, self.end)
+        var ve = cr
+        comptime if strip_ows:
+            while ve > v and (p[unsafe_offset=ve - 1] == 32 or p[unsafe_offset=ve - 1] == 9):
+                ve -= 1
+        self.name = self.start + self.pos
+        self.name_len = colon - self.pos
+        self.value = self.start + v
+        self.value_len = ve - v
+        self.pos = cr + 2
+        return True
 
 
 def reason_phrase(code: Int) -> StaticString:

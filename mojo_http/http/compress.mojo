@@ -40,7 +40,8 @@ from mojo_http.compress import Gzip
 from .app import App, Endpoint, ResponseInfo
 from .buffer import ByteBuf
 from .parser import eq_ignore_case
-from .server import ConnPtr, Request, Response, _ctx
+from .response import ResponseFields, _until
+from .server import Conn, ConnPtr, Request, Response, _ctx
 
 comptime DEFAULT_LEVEL = 2
 """A quick lazy match, the measured trade on JSON: level 1 is about a quarter
@@ -208,9 +209,9 @@ def _starts_with(p: Int, n: Int, prefix: StringSpan) -> Bool:
 
 def compressible_type(p: Int, n: Int) -> Bool:
     """Whether a `Content-Type` value names a media type that compresses."""
-    var end = 0
-    while end < n and _b(p + end) != 59:
-        end += 1
+    if n <= 0:
+        return False
+    var end = _until[59](Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p), 0, n)
     var start = 0
     _trim(p, start, end)
     var t = p + start
@@ -219,15 +220,20 @@ def compressible_type(p: Int, n: Int) -> Bool:
         return True
     if _ends_with(t, tn, "+json") or _ends_with(t, tn, "+xml"):
         return True
-    var known = [
-        "application/json", "application/javascript", "application/ecmascript", "application/x-javascript",
-        "application/xml", "application/wasm", "application/x-ndjson", "application/graphql-response+json",
-        "image/svg+xml", "image/x-icon", "font/ttf", "font/otf",
-    ]
-    for k in known:
-        if tn == k.byte_length() and eq_ignore_case(t, tn, k):
-            return True
-    return False
+    # The suffixes above also cover image/svg+xml and
+    # application/graphql-response+json. Keep the remaining names literal.
+    return (
+        eq_ignore_case(t, tn, "application/json")
+        or eq_ignore_case(t, tn, "application/javascript")
+        or eq_ignore_case(t, tn, "application/ecmascript")
+        or eq_ignore_case(t, tn, "application/x-javascript")
+        or eq_ignore_case(t, tn, "application/xml")
+        or eq_ignore_case(t, tn, "application/wasm")
+        or eq_ignore_case(t, tn, "application/x-ndjson")
+        or eq_ignore_case(t, tn, "image/x-icon")
+        or eq_ignore_case(t, tn, "font/ttf")
+        or eq_ignore_case(t, tn, "font/otf")
+    )
 
 
 def contains_ignore_case(p: Int, n: Int, word: StringSpan) -> Bool:
@@ -271,22 +277,12 @@ def compressor_free(addr: Int):
 
 def _field(p: Int, n: Int, name: StringSpan, mut value: Int, mut value_len: Int) -> Bool:
     """The first `Name: value` line in [p, p + n) with this name."""
-    var i = 0
-    while i < n:
-        var colon = i
-        while colon < n and _b(p + colon) != 58:
-            colon += 1
-        var eol = colon
-        while eol < n and _b(p + eol) != 13:
-            eol += 1
-        if colon < n and eq_ignore_case(p + i, colon - i, name):
-            var v = colon + 1
-            while v < eol and _b(p + v) == 32:
-                v += 1
-            value = p + v
-            value_len = eol - v
+    var lines = ResponseFields(p, n)
+    while lines.next[False]():
+        if eq_ignore_case(lines.name, lines.name_len, name):
+            value = lines.value
+            value_len = lines.value_len
             return True
-        i = eol + 2
     return False
 
 
@@ -363,29 +359,38 @@ def _weaken_etag(c: ConnPtr):
         swap(c[].resp_headers, fields)
 
 
-def _eligible(c: ConnPtr) -> Bool:
+def _eligible(ref c: Conn) -> Bool:
     """The rules a response's own status and fields decide (the module
     docs): no coding of its own, no no-transform, a type that compresses."""
-    var code = c[].status
+    var code = c.status
     if code < 200 or code == 204 or code == 206 or code == 304:
         return False
-    if c[].declared_len >= 0:
+    if c.declared_len >= 0:
         return False  # a length of its own is the handler's to keep
-    var hp = c[].resp_headers.read_ptr()
-    var hn = c[].resp_headers.readable()
-    var v = 0
-    var vn = 0
-    if _field(hp, hn, "content-encoding", v, vn):
-        return False
-    if _field(hp, hn, "cache-control", v, vn) and contains_ignore_case(v, vn, "no-transform"):
-        return False
-    return _field(hp, hn, "content-type", v, vn) and compressible_type(v, vn)
+    # Look for all three in one pass. As in a field lookup, the first
+    # occurrence of a name supplies its value. Content-Encoding anywhere
+    # rules out applying a second coding.
+    var lines = ResponseFields(c.resp_headers.read_ptr(), c.resp_headers.readable())
+    var have_cache_control = False
+    var media = 0
+    var media_len = 0
+    while lines.next[False]():
+        if eq_ignore_case(lines.name, lines.name_len, "content-encoding"):
+            return False
+        if not have_cache_control and eq_ignore_case(lines.name, lines.name_len, "cache-control"):
+            have_cache_control = True
+            if contains_ignore_case(lines.value, lines.value_len, "no-transform"):
+                return False
+        if media == 0 and eq_ignore_case(lines.name, lines.name_len, "content-type"):
+            media = lines.value
+            media_len = lines.value_len
+    return media != 0 and compressible_type(media, media_len)
 
 
 def _start_stream(c: ConnPtr, level: Int):
     """A streamed response's head is about to go: code it if allowed, the
     body set before its first send (if any) becoming the first piece."""
-    if not _eligible(c):
+    if not _eligible(c[]):
         return
     c[].resp_headers.append_str("Vary: Accept-Encoding\r\n")
     if not _accepted(c):
@@ -465,7 +470,7 @@ def compress_buffered(c: ConnPtr):
     var n = c[].resp_body.readable()
     if n < c[].compress_min:
         return  # first: the cheapest test, and most small answers end here
-    if not _eligible(c):
+    if not _eligible(c[]):
         return
     c[].resp_headers.append_str("Vary: Accept-Encoding\r\n")
     if not _accepted(c):

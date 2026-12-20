@@ -65,7 +65,7 @@ from std.sys import size_of
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
 from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, load4, load8, target_valid, utf8_valid
-from mojo_http.http.response import reason_phrase
+from mojo_http.http.response import ResponseFields, reason_phrase
 from mojo_http.http.server import (
     app_head,
     fresh_response,
@@ -1692,24 +1692,10 @@ def _encode_fields(h: H2Ptr, start: Int, n: Int):
     var t = _t(h)
     var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
-    var p = start
-    var e = p + n
-    while p < e:
-        var colon = p
-        while colon < e and _b(colon) != 0x3A:
-            colon += 1
-        var v = colon + 1
-        while v < e and (_b(v) == 32 or _b(v) == 9):
-            v += 1
-        var cr = v
-        while cr < e and _b(cr) != 13:
-            cr += 1
-        var ve = cr
-        while ve > v and (_b(ve - 1) == 32 or _b(ve - 1) == 9):
-            ve -= 1
-        if colon > p and colon < e and not _connection_specific(p, colon - p):
-            enc[].field(hb[], t[], p, colon - p, v, ve - v)
-        p = cr + 2
+    var fields = ResponseFields(start, n)
+    while fields.next():
+        if fields.name_len > 0 and not _connection_specific(fields.name, fields.name_len):
+            enc[].field(hb[], t[], fields.name, fields.name_len, fields.value, fields.value_len)
 
 
 def _emit_block(h: H2Ptr, sid: Int, end: Bool):

@@ -50,7 +50,7 @@ from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
 from mojo_http.http.compress import compress_buffered, compress_piece, stream_end
 from mojo_http.http.parser import eq_ignore_case
 from mojo_http.http.websocket import ws_end, ws_free, ws_unaccepted
-from mojo_http.http.response import reason_phrase
+from mojo_http.http.response import ResponseFields, reason_phrase
 from mojo_http.http.server import (
     app_head,
     fresh_response,
@@ -616,24 +616,10 @@ comptime _FIELDS_MEMO = 512
 def _encode_fields(hb: Pointer[ByteBuf, MutUntrackedOrigin], t: Pointer[QpackTables, MutUntrackedOrigin], start: Int, n: Int):
     """Fields as Response.header (or `trailer`) wrote them, "name: value\r\n",
     into the field section being built."""
-    var p = start
-    var e = p + n
-    while p < e:
-        var colon = p
-        while colon < e and _b(colon) != 0x3A:
-            colon += 1
-        var v = colon + 1
-        while v < e and (_b(v) == 32 or _b(v) == 9):
-            v += 1
-        var cr = v
-        while cr < e and _b(cr) != 13:
-            cr += 1
-        var ve = cr
-        while ve > v and (_b(ve - 1) == 32 or _b(ve - 1) == 9):
-            ve -= 1
-        if colon > p and colon < e and not _connection_specific(p, colon - p):
-            qpack_field(hb[], t[], p, colon - p, v, ve - v)
-        p = cr + 2
+    var fields = ResponseFields(start, n)
+    while fields.next():
+        if fields.name_len > 0 and not _connection_specific(fields.name, fields.name_len):
+            qpack_field(hb[], t[], fields.name, fields.name_len, fields.value, fields.value_len)
 
 
 def _send_trailers(h: H3Ptr, q: QuicPtr, i: Int, sc: ConnPtr):

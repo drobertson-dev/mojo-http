@@ -2,11 +2,13 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
+from mojo_http.http.ascii import same_ascii
 from mojo_http.http.parser import (
     ChunkedDecoder,
     RequestHead,
     _is_tchar,
     byte,
+    eq_ignore_case,
     find_head_end,
     has_byte8,
     load8,
@@ -26,6 +28,36 @@ def parse(s: String, mut h: RequestHead) -> Int:
 
 def field(s: String, off: Int, n: Int) -> String:
     return String(s[byte=off : off + n])
+
+
+def test_ascii_comparison() raises:
+    # Include punctuation and bytes with their top bit set. Folding by
+    # setting bit 5 unconditionally would equate some distinct tokens.
+    var a = List[UInt8](length=16, fill=0)
+    var b = List[UInt8](length=16, fill=0)
+    for x in range(256):
+        a[7] = UInt8(x)
+        var lower = x + 32 if 65 <= x <= 90 else x
+        for y in range(256):
+            b[7] = UInt8(y)
+            var folded = y + 32 if 65 <= y <= 90 else y
+            assert_equal(same_ascii(a.unsafe_ptr(), b.unsafe_ptr(), 16), lower == folded)
+            assert_equal(same_ascii[True](a.unsafe_ptr(), b.unsafe_ptr(), 16), lower == y)
+    assert_true(eq_ignore_case(0, 0, ""))
+    for n in range(1, 50):
+        var name = String()
+        var other = String()
+        for _ in range(n):
+            name += "A"
+            other += "a"
+        assert_true(eq_ignore_case(Int(name.unsafe_ptr()), n, other))
+        for i in range(n):
+            a = List[UInt8](length=n, fill=65)
+            a[i] = 66
+            assert_false(eq_ignore_case(Int(a.unsafe_ptr()), n, other))
+            _ = len(a)
+        _ = name^
+    _ = a^
 
 
 def test_simple_get() raises:

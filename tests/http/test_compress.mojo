@@ -9,7 +9,9 @@ from std.os import makedirs, remove, rmdir
 
 from mojo_http.http import Compress, HttpServer, Request, Response, Router, Static, Stream
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.compress import accepts_gzip, coding_q, compressible_type
+from mojo_http.http.compress import _eligible, accepts_gzip, coding_q, compressible_type
+from mojo_http.http.response import ResponseFields
+from mojo_http.http.server import Conn
 from mojo_http.net import connect
 from mojo_http.runtime import Runtime, now_ns
 
@@ -400,6 +402,49 @@ def q(text: StringSpan, coding: StringSpan) -> Int:
 
 def ct(text: StringSpan) -> Bool:
     return compressible_type(Int(text.unsafe_ptr()), text.byte_length())
+
+
+def _can_code(fields: StringSpan) -> Bool:
+    var c = Conn(0, 0, 0, 0)
+    c.status = 200
+    c.declared_len = -1
+    c.resp_headers.append_str(fields)
+    return _eligible(c)
+
+
+def test_first_occurrence_and_later_vetoes() raises:
+    assert_false(_can_code(""))
+    assert_false(_can_code("Content-Type: image/png\r\nContent-Type: text/plain\r\n"))
+    assert_true(_can_code("Content-Type: text/plain\r\nContent-Type: image/png\r\n"))
+    assert_false(_can_code("Content-Type: application/json\r\nCache-Control: No-Transform\r\n"))
+    assert_false(_can_code("Cache-Control: private\r\nContent-Type: text/html\r\nCONTENT-ENCODING: br\r\n"))
+    assert_true(_can_code("A: b:c\r\nCoNtEnT-TyPe: \t application/JSON ; charset=utf-8\r\n"))
+    assert_true(_can_code("Cache-Control: public\r\nCache-Control: no-transform\r\nContent-Type: text/html\r\n"))
+
+
+def test_response_line_boundaries() raises:
+    for n in range(1, 50):
+        var name = String()
+        for _ in range(n):
+            name += "a"
+        var buf = ByteBuf(0)
+        buf.append_str(name)
+        buf.append_str(":  \t")
+        buf.append_str(name)
+        buf.append_str(":b \t\r\nEmpty: \t \r\nEnd: x\r\n")
+        var fields = ResponseFields(buf.read_ptr(), buf.readable())
+        assert_true(fields.next())
+        assert_equal(fields.name_len, n)
+        assert_equal(fields.value - fields.name, n + 4)
+        assert_equal(fields.value_len, n + 2)
+        assert_true(fields.next())
+        assert_equal(fields.name_len, 5)
+        assert_equal(fields.value_len, 0)
+        assert_true(fields.next())
+        assert_equal(fields.name_len, 3)
+        assert_equal(fields.value_len, 1)
+        assert_false(fields.next())
+        _ = buf^
 
 
 def test_rules() raises:

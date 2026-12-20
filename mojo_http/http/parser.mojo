@@ -22,6 +22,7 @@ Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 from std.bit import count_trailing_zeros
 from std.memory import alloc, dealloc, Layout, unsafe_memcpy
 
+from mojo_http.http.ascii import same_ascii
 from mojo_http.http.buffer import FIELDS_CAPACITY
 from mojo_http.platform.socket import Ipv6, parse_ipv6
 
@@ -456,17 +457,12 @@ def _lower(c: UInt8) -> UInt8:
     return c + 32 if c - byte["A"]() < 26 else c
 
 
+@always_inline
 def eq_ignore_case(p: Int, n: Int, lit: StringSpan) -> Bool:
     """Compare bytes at `p` (length `n`) to an ASCII literal, ignoring case."""
     if n != lit.byte_length():
         return False
-    var l = lit.unsafe_ptr()
-    var i = 0
-    while i < n:
-        if _lower(_byte(p, i)) != _lower(l[unsafe_offset=i]):
-            return False
-        i += 1
-    return True
+    return n == 0 or same_ascii(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p), lit.unsafe_ptr(), n)
 
 
 @always_inline
