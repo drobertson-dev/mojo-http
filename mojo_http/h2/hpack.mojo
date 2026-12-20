@@ -16,6 +16,9 @@ that is shorter.
 """
 
 
+from std.memory import bitcast
+
+from mojo_http.http.ascii import lower_ascii, same_ascii
 from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
 
 from .tables import HUFFMAN_CODES, HUFFMAN_SYMBOLS, STATIC_ENTRIES, STATIC_TABLE
@@ -535,14 +538,11 @@ def _never_indexed(name: Int, n: Int) -> Bool:
     )
 
 
+@always_inline
 def _eq_lower(p: Int, n: Int, lit: StringSpan) -> Bool:
     if n != lit.byte_length():
         return False
-    var q = Int(lit.unsafe_ptr())
-    for i in range(n):
-        if _lower(_b(p + i)) != _b(q + i):
-            return False
-    return True
+    return n == 0 or same_ascii[True](Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p), lit.unsafe_ptr(), n)
 
 
 struct HpackEncoder(Movable):
@@ -659,15 +659,12 @@ struct HpackEncoder(Movable):
         if found > 0:
             append_prefixed_int(out, STATIC_ENTRIES + found, 7, 0x80)  # indexed
             return
-        var dynamic_name = 0
-        if static_name == 0 or (static_name < 0 and t.static_name_index(name, name_len) == 0):
-            var k = self._name_only(name, name_len)
-            if k > 0:
-                dynamic_name = STATIC_ENTRIES + k
-        # Not sent before: a literal, its name by index if there is one.
+        # A literal. Prefer the static name index, then a dynamic one.
         var name_index = t.static_name_index(name, name_len) if static_name < 0 else static_name
         if name_index == 0:
-            name_index = dynamic_name
+            var k = self._name_only(name, name_len)
+            if k > 0:
+                name_index = STATIC_ENTRIES + k
         var size = name_len + value_len + ENTRY_OVERHEAD
         if size > self.limit // 4:
             # Literal without indexing.
@@ -711,7 +708,10 @@ struct HpackEncoder(Movable):
                 return 0
             var id = e - 1
             if id >= first_live:
-                var sl = id % self.slots
+                # A live id is at most one ring past the oldest slot.
+                var sl = self.oldest + (id - first_live)
+                if sl >= self.slots:
+                    sl -= self.slots
                 if self.hashes[sl] == h and r[unsafe_offset=3 * sl + 1] == name_len and r[unsafe_offset=3 * sl + 2] == value_len:
                     var at = base + r[unsafe_offset=3 * sl]
                     if _same_lower(name, at, name_len) and bytes_equal(value, at + name_len, value_len):
@@ -789,27 +789,48 @@ struct HpackEncoder(Movable):
 
 
 @always_inline
+def _word[fold: Bool](v: SIMD[DType.uint8, 8]) -> UInt64:
+    comptime if fold:
+        return bitcast[DType.uint64, 1](lower_ascii(v))
+    return bitcast[DType.uint64, 1](v)
+
+
+@always_inline
+def _hash_bytes[fold: Bool](addr: Int, n: Int) -> UInt64:
+    """Mix the whole name or value, including its length. The last
+    load may overlap the preceding one. Both stay within the field."""
+    if n == 0:
+        return 0
+    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
+    var h = UInt64(n) * 0x9E3779B97F4A7C15
+    if n >= 8:
+        var i = 0
+        while i < n - 8:
+            h = (h ^ _word[fold](p.unsafe_load[width=8](i))) * 0x100000001B3
+            i += 8
+        return h ^ _word[fold](p.unsafe_load[width=8](n - 8))
+    if n >= 4:
+        var pair = p.unsafe_load[width=4]().join(p.unsafe_load[width=4](n - 4))
+        return h ^ _word[fold](pair)
+    for i in range(n):
+        var v = Int(p[unsafe_offset=i])
+        h = (h ^ UInt64(_lower(v) if fold else v)) * 0x100000001B3
+    return h
+
+
+@always_inline
 def _field_hash(name: Int, name_len: Int, value: Int, value_len: Int) -> UInt64:
-    """A field's hash for the encoder's index: the name lowercased (as the
-    table keeps it), then the value eight bytes at a time."""
-    var h: UInt64 = 0xCBF29CE484222325
-    for k in range(name_len):
-        h = (h ^ UInt64(_lower(_b(name + k)))) * 0x100000001B3
-    h = (h ^ 0x3A) * 0x100000001B3  # between name and value
-    var k = 0
-    while k + 8 <= value_len:
-        var w = Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=value + k)[]
-        h = (h ^ w) * 0x9E3779B97F4A7C15
-        h ^= h >> 29
-        k += 8
-    while k < value_len:
-        h = (h ^ UInt64(_b(value + k))) * 0x100000001B3
-        k += 1
+    """An index hint only. Every match is checked against both strings."""
+    var a = _hash_bytes[True](name, name_len)
+    var b = _hash_bytes[False](value, value_len)
+    var h = (a * 0x9E3779B97F4A7C15) ^ (b * 0xC2B2AE3D27D4EB4F)
     return h ^ (h >> 32)
 
 
+@always_inline
 def _same_lower(a: Int, lowered: Int, n: Int) -> Bool:
-    for k in range(n):
-        if _lower(_b(a + k)) != _b(lowered + k):
-            return False
-    return True
+    return n == 0 or same_ascii[True](
+        Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a),
+        Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=lowered),
+        n,
+    )

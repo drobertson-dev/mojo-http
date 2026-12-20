@@ -325,6 +325,39 @@ def test_encoder_dynamic_table() raises:
     _ = second^
 
 
+def test_encoder_wrap_and_case_folding() raises:
+    # A small dynamic table. Fill, wrap the ring many times, shrink, grow
+    # and reindex. The same field with different ASCII case must hit even
+    # when its name or value ends in a partial word.
+    var t = HpackTables()
+    var e = HpackEncoder(1024)
+    var d = HpackDecoder()
+    e.set_peer_limit(1024)
+    for i in range(512):
+        if i % 80 == 0:
+            e.set_peer_limit(0)
+            e.set_peer_limit(1024)
+        var n = i % 39 + 1
+        var lower = String("x") * n
+        var upper = String("X") * n
+        var names: List[String] = [upper^]
+        var v = String("v") * ((i * 7) % 45)
+        var values: List[String] = [v.copy()]
+        var want = String(lower, ": ", v, "\n")
+        assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
+        names[0] = lower^
+        var again = enc_block(e, t, names, values)
+        assert_equal(again.readable(), 1)
+        assert_equal(dec_block(d, t, again), want)
+        assert_equal(e.used, d.used)
+    # Distinct punctuation in names and distinct case in values.
+    var names: List[String] = ["x-^", "x-~", "X-^"]
+    var values: List[String] = ["abc", "abc", "ABC"]
+    var want = "x-^: abc\nx-~: abc\nx-^: ABC\n"
+    for _ in range(2):
+        assert_equal(dec_block(d, t, enc_block(e, t, names, values)), want)
+
+
 def test_encoder_eviction_and_size_updates() raises:
     var t = HpackTables()
     var e = HpackEncoder()

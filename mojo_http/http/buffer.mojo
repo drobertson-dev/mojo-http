@@ -43,19 +43,31 @@ def copy_bytes(dest: Int, src: Int, n: Int):
 
 
 @always_inline
+def _ends_equal[width: Int](x: Pointer[UInt8, ...], y: Pointer[UInt8, ...], n: Int) -> Bool:
+    """The first and last `width` bytes cover n, possibly overlapping."""
+    var a = x.unsafe_load[width=width]().join(x.unsafe_load[width=width](n - width))
+    var b = y.unsafe_load[width=width]().join(y.unsafe_load[width=width](n - width))
+    return a == b
+
+
+@always_inline
 def bytes_equal(a: Int, b: Int, n: Int) -> Bool:
     """Whether the `n` bytes at `a` and `b` are the same: up to 16 compared
     in place, longer ones by the C library's `memcmp`. Not in constant time:
     never for a secret (`same_bytes` in middleware/digest.mojo is)."""
     if n > 16:
         return external_call["memcmp", c_int](a, b, n) == 0
-    for k in range(n):
-        if (
-            Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a + k)[]
-            != Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b + k)[]
-        ):
-            return False
-    return True
+    if n <= 0:
+        return True
+    var x = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=a)
+    var y = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=b)
+    if n >= 8:
+        return _ends_equal[8](x, y, n)
+    if n >= 4:
+        return _ends_equal[4](x, y, n)
+    if n >= 2:
+        return _ends_equal[2](x, y, n)
+    return x[] == y[]
 
 
 comptime _PAIRS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"

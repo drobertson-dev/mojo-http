@@ -2,7 +2,7 @@
 
 from std.testing import assert_equal, assert_true, TestSuite
 
-from mojo_http.http.buffer import BufPool, ByteBuf, copy_bytes
+from mojo_http.http.buffer import BufPool, ByteBuf, bytes_equal, copy_bytes
 
 
 def test_no_storage_reads_as_empty() raises:
@@ -45,6 +45,23 @@ def test_copies_of_every_length_are_exact() raises:
             for i in range(n):
                 assert_equal(dst[8 + i], src[off + i], String("byte ", i, " of ", n))
     _ = src^  # alive until here: the copies were given its address
+
+
+def test_equality_uses_exactly_the_requested_bytes() raises:
+    assert_true(bytes_equal(0, 0, 0))
+    for n in range(1, 34):
+        var a = List[UInt8](length=n + 1, fill=65)
+        var b = List[UInt8](length=n + 2, fill=65)
+        var x = Int(a.unsafe_ptr()) + 1
+        var y = Int(b.unsafe_ptr()) + 2
+        b[1] = 66
+        assert_true(bytes_equal(x, y, n))
+        for i in range(n):
+            b[i + 2] = 97
+            assert_equal(bytes_equal(x, y, n), False, String(i, " of ", n))
+            b[i + 2] = 65
+        _ = a^
+        _ = b^
 
 
 def test_integers_come_out_as_their_digits() raises:
