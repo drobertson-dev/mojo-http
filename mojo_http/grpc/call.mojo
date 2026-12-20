@@ -65,6 +65,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.compress.gzip import Gunzip
 from mojo_http.compress.inflate import INFLATE_OK, INFLATE_TOO_LARGE, Inflater
+from mojo_http.http.ascii import same_ascii
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.compress import code_message
 from mojo_http.http.server import (
@@ -116,8 +117,7 @@ comptime _DEFLATE = 2
 comptime _UNKNOWN = 3
 
 
-def _encoding(req: Request) -> Int:
-    var e = req.header("grpc-encoding")
+def _encoding(e: StringSpan) -> Int:
     if e.byte_length() == 0 or e == "identity":
         return _IDENTITY
     if e == "gzip":
@@ -127,11 +127,10 @@ def _encoding(req: Request) -> Int:
     return _UNKNOWN
 
 
-def _accepts(req: Request, encoding: Int) -> Bool:
+def _accepts(a: StringSpan, encoding: Int) -> Bool:
     """The client takes replies in `encoding` (its grpc-accept-encoding
     lists it)."""
     var name = "gzip" if encoding == _GZIP else "deflate"
-    var a = req.header("grpc-accept-encoding")
     var p = Int(a.unsafe_ptr())
     var n = a.byte_length()
     var i = 0
@@ -147,32 +146,26 @@ def _accepts(req: Request, encoding: Int) -> Bool:
     return False
 
 
-def _mentions_coding(req: Request) -> Bool:
-    """The client compresses or says what it decodes: it's told what this
-    server decodes (`grpc-accept-encoding`). gRPC's own clients all say; a bare
-    HTTP/2 client that doesn't has no use for the answer."""
-    return req.has_header("grpc-encoding") or req.has_header("grpc-accept-encoding")
-
-
-def _reply_encoding(req: Request) -> Int:
-    """Replies go as the request came (grpc-go's servers' rule), if the
-    client takes that back: it lists it, or lists nothing."""
-    var e = _encoding(req)
-    if e != _GZIP and e != _DEFLATE:
-        return _IDENTITY
-    if req.header("grpc-accept-encoding").byte_length() == 0 or _accepts(req, e):
-        return e
-    return _IDENTITY
-
-
 def _pick(req: Request, name: StringSpan) -> Int:
     """`compress_replies`' choice: gzip or deflate if the client lists it,
     else identity."""
-    if name == "gzip" and _accepts(req, _GZIP):
+    if name == "gzip" and _accepts(req.header("grpc-accept-encoding"), _GZIP):
         return _GZIP
-    if name == "deflate" and _accepts(req, _DEFLATE):
+    if name == "deflate" and _accepts(req.header("grpc-accept-encoding"), _DEFLATE):
         return _DEFLATE
     return _IDENTITY
+
+
+@always_inline
+def _plain_prefix(n: Int) -> Array[UInt8, 5]:
+    """No compression, then a four-byte length in network order."""
+    return [
+        0,
+        UInt8((n >> 24) & 0xFF),
+        UInt8((n >> 16) & 0xFF),
+        UInt8((n >> 8) & 0xFF),
+        UInt8(n & 0xFF),
+    ]
 
 
 def _frame(req: Request, encoding: Int, m: Int, n: Int, mut out: ByteBuf):
@@ -194,11 +187,9 @@ def _frame(req: Request, encoding: Int, m: Int, n: Int, mut out: ByteBuf):
                 Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=p + 4)[] = UInt8(coded & 0xFF)
                 return
         out.end = out.start + at  # no smaller (or no coder): as it is
-    out.append_byte(0)
-    out.append_byte(UInt8((n >> 24) & 0xFF))
-    out.append_byte(UInt8((n >> 16) & 0xFF))
-    out.append_byte(UInt8((n >> 8) & 0xFF))
-    out.append_byte(UInt8(n & 0xFF))
+    var prefix = _plain_prefix(n)
+    out.append(Int(prefix.unsafe_ptr()), 5)
+    _ = prefix^
     out.append(m, n)
 
 
@@ -231,10 +222,55 @@ def grpc_timeout_ns(v: StringSpan) -> Int:
     return 0
 
 
-def _deadline(req: Request) -> Int:
-    """The call's deadline on the worker's clock (monotonic ns), or 0."""
-    var t = grpc_timeout_ns(req.header("grpc-timeout"))
-    return deadline_after(req.context().now_ns(), t) if t > 0 else 0
+@always_inline
+def _named(name: StringSpan, lower: StaticString) -> Bool:
+    var n = name.byte_length()
+    return n == lower.byte_length() and same_ascii[True](name.unsafe_ptr(), lower.unsafe_ptr(), n)
+
+
+struct _CallHead(Movable):
+    """Read the call's metadata in one pass. Use the first field with
+    each name, including an empty one, as Request.header does."""
+
+    var grpc: Bool
+    var timeout_ns: Int
+    var encoding: Int
+    var reply_encoding: Int
+    var mentions_coding: Bool
+
+    def __init__(out self, req: Request):
+        var content = -1
+        var timeout = -1
+        var encoding = -1
+        var accepted = -1
+        for i in range(req.header_count()):
+            var name = req.header_name(i)
+            if content < 0 and _named(name, "content-type"):
+                content = i
+            elif timeout < 0 and _named(name, "grpc-timeout"):
+                timeout = i
+            elif encoding < 0 and _named(name, "grpc-encoding"):
+                encoding = i
+            elif accepted < 0 and _named(name, "grpc-accept-encoding"):
+                accepted = i
+        self.grpc = content >= 0 and req.header_value(content).startswith("application/grpc")
+        self.timeout_ns = grpc_timeout_ns(req.header_value(timeout)) if timeout >= 0 else 0
+        self.mentions_coding = encoding >= 0 or accepted >= 0
+        self.encoding = _encoding(req.header_value(encoding)) if encoding >= 0 else _IDENTITY
+        self.reply_encoding = _IDENTITY
+        if self.encoding == _GZIP or self.encoding == _DEFLATE:
+            # As for grpc-go, reply with the request's encoding if the
+            # client takes it back or lists nothing.
+            if accepted < 0:
+                self.reply_encoding = self.encoding
+            else:
+                var names = req.header_value(accepted)
+                if names.byte_length() == 0 or _accepts(names, self.encoding):
+                    self.reply_encoding = self.encoding
+
+    def deadline(self, req: Request) -> Int:
+        """The worker's monotonic deadline, or 0 for none."""
+        return deadline_after(req.context().now_ns(), self.timeout_ns) if self.timeout_ns > 0 else 0
 
 
 # --------------------------------------------------------------------------
@@ -461,6 +497,7 @@ struct GrpcCall:
     var _coded: Bool
     var _deadline: Int
     var _reply_enc: Int
+    var _mentions_coding: Bool
     var _watch: Int
     """The deadline's watch (an async handler's call with a deadline), or 0."""
 
@@ -473,10 +510,11 @@ struct GrpcCall:
         self._done = False
         self._plain = ByteBuf(0)
         self._coded = False
-        self._deadline = _deadline(req)
-        self._reply_enc = _reply_encoding(req)
-        var ct = req.header("content-type")
-        if not ct.startswith("application/grpc"):
+        var head = _CallHead(req)
+        self._deadline = head.deadline(req)
+        self._reply_enc = head.reply_encoding
+        self._mentions_coding = head.mentions_coding
+        if not head.grpc:
             res.status(415)
             res.header("Content-Type", "text/plain")
             res.text("gRPC wants content-type application/grpc\n")
@@ -499,7 +537,7 @@ struct GrpcCall:
             self.fail(GRPC_INTERNAL, "a unary call takes exactly one whole message")
             return
         if flag == 1:
-            var enc = _encoding(req)
+            var enc = head.encoding
             if enc == _IDENTITY:
                 self.fail(GRPC_INTERNAL, "a compressed message without a grpc-encoding")
                 return
@@ -562,7 +600,7 @@ struct GrpcCall:
 
     def _head(self):
         self.res.header("Content-Type", "application/grpc")
-        if _mentions_coding(self.req):
+        if self._mentions_coding:
             self.res.header("grpc-accept-encoding", ACCEPT_ENCODING)
         if self._reply_enc == _GZIP:
             self.res.header("grpc-encoding", "gzip")
@@ -585,11 +623,8 @@ struct GrpcCall:
         var n = len(m)
         self._head()
         if self._reply_enc == _IDENTITY or n < COMPRESS_MIN:
-            self.res.write_byte(0)  # not compressed
-            self.res.write_byte(UInt8((n >> 24) & 0xFF))
-            self.res.write_byte(UInt8((n >> 16) & 0xFF))
-            self.res.write_byte(UInt8((n >> 8) & 0xFF))
-            self.res.write_byte(UInt8(n & 0xFF))
+            var prefix = _plain_prefix(n)
+            self.res.write_bytes(Span(prefix))
             self.res.write_bytes(m)
         else:
             var out = ByteBuf(n // 2 + 64)
@@ -668,16 +703,17 @@ struct GrpcStream(Movable):
         self.req = req
         self.res = res
         self._st = 0
-        if not req.header("content-type").startswith("application/grpc"):
+        var head = _CallHead(req)
+        if not head.grpc:
             res.status(415)
             res.header("Content-Type", "text/plain")
             res.text("gRPC wants content-type application/grpc\n")
             return
         var mem = alloc(Layout[_StreamState].single())
-        mem.unsafe_ptr().unsafe_write(_StreamState(_encoding(req), _deadline(req), _reply_encoding(req)))
+        mem.unsafe_ptr().unsafe_write(_StreamState(head.encoding, head.deadline(req), head.reply_encoding))
         self._st = Int(mem^.unsafe_leak())
         res.header("Content-Type", "application/grpc")
-        if _mentions_coding(req):
+        if head.mentions_coding:
             res.header("grpc-accept-encoding", ACCEPT_ENCODING)
         var st = _StatePtr(unsafe_from_address=self._st)
         st[].watch = _watch_start(req, res, st[].deadline, self._st)
