@@ -12,6 +12,7 @@ still in cache, whichever connection is being served.
 """
 
 from std.bit import bit_width
+from std.builtin.globals import global_constant
 from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 from std.os import abort
@@ -130,11 +131,47 @@ def _write_int(at: MutPointer[UInt8, ...], v: Int) -> Int:
     return sign + _groups[5](at.unsafe_offset(sign), x)
 
 
+def _make_triples() -> Array[SIMD[DType.uint8, 4], 1000]:
+    """A word per leading group of up to three digits. The last byte
+    gives the length and lies outside the digits we commit."""
+    var table = Array[SIMD[DType.uint8, 4], 1000](fill=0)
+    for i in range(1000):
+        var h = UInt8(48 + i // 100)
+        var t = UInt8(48 + (i // 10) % 10)
+        var u = UInt8(48 + i % 10)
+        if i < 10:
+            table[i] = SIMD[DType.uint8, 4](u, 0, 0, 1)
+        elif i < 100:
+            table[i] = SIMD[DType.uint8, 4](t, u, 0, 2)
+        else:
+            table[i] = SIMD[DType.uint8, 4](h, t, u, 3)
+    return table^
+
+
+comptime _TRIPLES = _make_triples()
+
+
+@always_inline
+def _first_three(at: MutPointer[UInt8, ...], v: UInt32) -> Int:
+    """Write 0..999 into four writable bytes, using one packed load."""
+    ref table = global_constant[_TRIPLES]()
+    var packed = table.unsafe_ptr()[unsafe_offset=Int(v)]
+    at.unsafe_store(packed)
+    return Int(packed[3])
+
+
 @always_inline
 def _decimal(at: MutPointer[UInt8, ...], v: Int) -> Int:
     """Requires four writable bytes for 0..9999, otherwise _INT_ROOM."""
-    if UInt64(v) < 10000:
-        return _leading(at, UInt32(v))
+    if UInt64(v) < 1000:
+        return _first_three(at, UInt32(v))
+    if UInt64(v) < 100000:
+        # The pair overwrites the uncommitted bytes of the leading
+        # group. For 1000..9999 it ends exactly at the fourth byte.
+        var low = UInt32(v) % 100
+        var n = _first_three(at, UInt32(v) // 100)
+        _put_pair(at.unsafe_offset(n), Int(low))
+        return n + 2
     return _write_int(at, v)
 
 
@@ -334,11 +371,9 @@ struct ByteBuf(Movable):
 
     @always_inline
     def append_int(mut self, v: Int):
-        """Decimal ASCII. Up to four digits (most of the numbers a response
-        carries: counts, prices, a Content-Length) are written here, where
-        it's called, with one division at most; longer or negative ones go
-        through `_write_int`, which is given the place to write and nothing
-        of the buffer."""
+        """Append a decimal integer. Up to five digits use a packed
+        group of one to three digits and at most one trailing pair.
+        Negative and longer values go through `_write_int`."""
         self.reserve(_INT_ROOM if v < 0 or v > 9999 else 4)
         var n = _decimal(self.unsafe_tail(), v)
         self.end += n

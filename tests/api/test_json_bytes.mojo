@@ -88,6 +88,34 @@ def test_escaped_strings_and_growth_mid_object() raises:
                 assert_equal(out.to_string(), want)
 
 
+@fieldwise_init
+struct Group(Copyable):
+    var group_name: String
+    var items: List[String]
+    var selected: Bool
+
+
+def test_string_lists_with_a_following_field() raises:
+    var text: List[String] = ["", "a", "é", "😀", "a\tb", "abc", "a\\b", "1234567890123456", "abcdefghijklmnopq"]
+    for count in [0, 1, 2, 7, 31, 32, 33, 64, 95]:
+        var want = String('live{"group_name":"a","items":[')
+        var items = List[String]()
+        for i in range(count):
+            if i > 0:
+                want += ","
+            items.append(text[i % len(text)].copy())
+            write_string(items[i], want)
+        var selected = count % 2 == 0
+        want += '],"selected":true}' if selected else '],"selected":false}'
+        var g = Group("a", items^, selected)
+        for capacity in [0, 12, 33, 128, 1024]:
+            var out = ByteBuf(capacity)
+            out.append_str("consumedlive")
+            out.consume(8)
+            encode_bytes(g, out)
+            assert_equal(out.to_string(), want)
+
+
 def test_model_fields() raises:
     var tags = List[String]()
     tags.append("x")

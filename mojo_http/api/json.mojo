@@ -585,12 +585,11 @@ def _encode_dict[V: Copyable & Deinitable](ref d: Dict[String, V], mut out: Byte
 @always_inline
 def _emit_bool(v: Bool, mut out: ByteBuf):
     """Write into five bytes of reserved space."""
-    if v:
-        unsafe_memcpy(dest=out.unsafe_tail(), src="true".ptr(), count=4)
-        out.end += 4
-    else:
-        unsafe_memcpy(dest=out.unsafe_tail(), src="false".ptr(), count=5)
-        out.end += 5
+    # Both spellings fit the same store. Leave the extra space after
+    # true for the next byte of output.
+    var p = "falsetrue ".ptr()
+    unsafe_memcpy(dest=out.unsafe_tail(), src=p.unsafe_offset(5 * Int(v)), count=5)
+    out.end += 5 - Int(v)
 
 
 @always_inline
@@ -710,19 +709,29 @@ def _run_room[T: AnyType, f: Int]() -> Int:
             return 0
 
 
+def _key[first: Bool, name: StaticString]() -> Array[UInt8, _key_room[first, name]()]:
+    comptime n = _key_room[first, name]()
+    comptime lead = 1 if first else 2
+    # The punctuation around a member name is fixed by the model.
+    # Build the whole token at compile time.
+    var key = Array[UInt8, n](fill=0)
+    comptime if not first:
+        key[0] = 0x2C
+    key[lead - 1] = 0x22
+    for i in range(name.byte_length()):
+        key[lead + i] = name.as_bytes()[i]
+    key[n - 2] = 0x22
+    key[n - 1] = 0x3A
+    return key^
+
+
 @always_inline
 def _append_key[first: Bool, name: StaticString, reserved: Bool = False](mut out: ByteBuf):
     comptime n = _key_room[first, name]()
-    comptime lead = 1 if first else 2
     comptime if not reserved:
         out.reserve(n)
-    var p = out.unsafe_tail()
-    comptime if not first:
-        p[] = 0x2C  # ,
-    p[unsafe_offset=lead - 1] = 0x22  # "
-    unsafe_memcpy(dest=p.unsafe_offset(lead), src=name.unsafe_ptr(), count=name.byte_length())
-    p[unsafe_offset=n - 2] = 0x22  # "
-    p[unsafe_offset=n - 1] = 0x3A  # :
+    var key = materialize[_key[first, name]()]()
+    unsafe_memcpy(dest=out.unsafe_tail(), src=key.unsafe_ptr(), count=n)
     out.end += n
 
 

@@ -85,6 +85,24 @@ def test_integers_come_out_as_their_digits() raises:
         assert_equal(one.to_string(), String(v))
 
 
+def test_small_decimal_with_exact_room() raises:
+    # Force a four-byte store to end at the allocation boundary.
+    for n in [0, 9, 10, 99, 100, 999, 1000, 1001, 9900, 9999]:
+        var b = ByteBuf(5)
+        b.append_byte(0x5B)
+        b.append_int(n)
+        assert_equal(b.cap, 5)
+        assert_equal(b.to_string(), String("[", n))
+        b.append_byte(0x5D)
+        assert_equal(b.to_string(), String("[", n, "]"))
+    # Each table entry used as the first part of a five-digit value.
+    for hi in range(100, 1000):
+        var b = ByteBuf(0)
+        for lo in [0, 8, 19, 99]:
+            b.append_int(hi * 100 + lo)
+        assert_equal(b.to_string(), String(hi, "00", hi, "08", hi, "19", hi, "99"))
+
+
 def test_wide_integers_and_zero_padded_groups() raises:
     var b = ByteBuf(0)
     var power = 1
