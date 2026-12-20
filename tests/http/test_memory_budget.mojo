@@ -260,15 +260,20 @@ def test_tls_bytes_follow_use_and_do_not_count_empty_capacity() raises:
     session.rx.reserve(16384)
     session.tx.reserve(16384)
     assert_equal(tls_held(state), 0)
-    session.rx.append_str("abc")
+    # Four ready bytes, a two-byte tail and three more bytes of input.
+    session.rx.append_str("fghi..abc")
+    session.plain_left = 4
+    session.plain_tail = 2
     session.hs.append_str("de")
-    session.plain.append_str("fghi")
     session.tx.append_str("jklmn")
     session.pending = 3
     assert_equal(tls_held(state), 14)
-    session.rx.consume(2)
+    session.consume_plain(2)
     session.tx.clear()
     assert_equal(tls_held(state), 7)
+    session.consume_plain(2)
+    assert_equal(tls_held(state), 5)
+    assert_equal(session.rx.to_string(), "abc")
     _ = session^
 
 

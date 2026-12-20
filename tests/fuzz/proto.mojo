@@ -1484,9 +1484,9 @@ struct TlsRun(Movable):
             at = cut
             while t[].state != _FAILED and t[].state != _PEER_CLOSED:
                 var step = _process_record(t)
-                for i in range(t[].plain.readable()):
-                    self.app.append(_at(t[].plain.read_ptr(), i))
-                t[].plain.clear()
+                for i in range(t[].plain_left):
+                    self.app.append(_at(t[].rx.read_ptr(), i))
+                t[].consume_plain(t[].plain_left)
                 if step < 0:
                     _fail(t, -step)
                     self.alert = -step

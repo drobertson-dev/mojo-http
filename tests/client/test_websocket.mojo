@@ -783,9 +783,9 @@ def peer_got(addr: Int, n: Int):
             p[].open = tls_is_open(p[].tls)
         elif moved:
             p[].answers += 1
-        if t[].plain.readable() > 0:
-            p[].inp.append(t[].plain.read_ptr(), t[].plain.readable())
-            t[].plain.clear()
+        if t[].plain_left > 0:
+            p[].inp.append(t[].rx.read_ptr(), t[].plain_left)
+            t[].consume_plain(t[].plain_left)
         if p[].upgraded:
             peer_frames(p)
         else:

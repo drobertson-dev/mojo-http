@@ -158,8 +158,8 @@ struct Pair(Movable):
             return -1
         _ = self.to_server()
         var t = _tls(self.server)
-        var n = t[].plain.readable()
-        t[].plain.clear()
+        var n = t[].plain_left
+        t[].consume_plain(t[].plain_left)
         return n
 
 

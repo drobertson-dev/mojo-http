@@ -2,7 +2,7 @@
 which carries a connection's bytes over TLS (see mojo_http/net/transport.mojo).
 
 A session reads records from the socket into `rx`, reassembles handshake
-messages in `hs`, keeps decrypted application data in `plain` until the
+messages in `hs`, leaves opened application data at the front of `rx` until the
 connection takes it, and queues records for the socket in `tx`:
 
     ClientHello  ->  ServerHello, [ChangeCipherSpec], {EncryptedExtensions,
@@ -468,7 +468,10 @@ struct TlsConn(Movable):
     var state: Int
     var rx: ByteBuf
     var hs: ByteBuf
-    var plain: ByteBuf
+    var plain_left: Int
+    """Already opened bytes at the front of `rx`, ready for the reader."""
+    var plain_tail: Int
+    """Bytes to skip at the end of that record before the next header."""
     var tx: ByteBuf
     var pending: Int
     """Application bytes in the record now in `tx` (see `TlsTransport.send`)."""
@@ -554,7 +557,8 @@ struct TlsConn(Movable):
         self.state = _WAIT_HELLO
         self.rx = ByteBuf(0)
         self.hs = ByteBuf(2048)
-        self.plain = ByteBuf(0)
+        self.plain_left = 0
+        self.plain_tail = 0
         self.tx = ByteBuf(0)
         self.pending = 0
         self.send_waits = False
@@ -594,6 +598,23 @@ struct TlsConn(Movable):
         self.peer_der = List[UInt8]()
         self.peer = List[ClientCertificate]()
         self.rested = 0
+
+    @always_inline
+    def reserve_record(mut self):
+        """Compact a partial record if needed. Its prefix already counts
+        toward the space for one complete record."""
+        self.rx.reserve(HEADER_LEN + MAX_CIPHERTEXT - self.rx.readable())
+
+    @always_inline
+    def consume_plain(mut self, n: Int):
+        """Take `n` bytes of an application record. Only after its last
+        byte can we advance to the following record."""
+        self.plain_left -= n
+        if self.plain_left == 0:
+            self.rx.consume(n + self.plain_tail)
+            self.plain_tail = 0
+        else:
+            self.rx.consume(n)
 
     def __deinit__(deinit self):
         tls_cert_release(self.cert)
@@ -1362,7 +1383,9 @@ def _skip_early(t: TlsPtr, length: Int) -> Int:
 
 def _process_record(t: TlsPtr) -> Int:
     """Handle one complete record from `rx`: 1 if one was handled, 0 if
-    more input is needed, or -alert."""
+    more input is needed or the reader still has data, or -alert."""
+    if t[].plain_left:
+        return 0
     var avail = t[].rx.readable()
     if avail < HEADER_LEN:
         return 0
@@ -1425,14 +1448,13 @@ def _process_record(t: TlsPtr) -> Int:
             return -ALERT_UNEXPECTED_MESSAGE
         if content_len > 0:
             t[].idle = 0
-            if avail == HEADER_LEN + length and t[].plain.readable() == 0:
-                # The last record owns the remaining input. The record was
-                # opened in place, so the reader can take its content here.
-                swap(t[].plain, t[].rx)
-                t[].plain.start += HEADER_LEN
-                t[].plain.end = t[].plain.start + content_len
-                return 1
-            t[].plain.append(content, content_len)
+            # An application record opens in place, even when the
+            # socket read more than one. Drain this one before reading
+            # the next header or making room for another socket read.
+            t[].rx.consume(HEADER_LEN)
+            t[].plain_left = content_len
+            t[].plain_tail = length - content_len
+            return 1
     elif content_type == CT_ALERT:
         if content_len == 0:
             return -ALERT_UNEXPECTED_MESSAGE
@@ -1486,6 +1508,8 @@ def _drain(src: Int, gen: Int, t: TlsPtr) -> Int:
     before the peer reads it. WANT_READ while waiting; ERR_TLS when done."""
     if not t[].draining:
         t[].draining = True
+        t[].plain_left = 0
+        t[].plain_tail = 0
         TcpStream(src, gen).shutdown_write()
     while t[].drained < _MAX_DRAIN:
         t[].rx.clear()
@@ -1559,8 +1583,8 @@ struct TlsTransport(Transport):
     @staticmethod
     def queued(src: Int, gen: Int, state: Int) -> Int:
         var t = _tls(state)
-        if t[].plain.readable() > 0:
-            return t[].plain.readable()
+        if t[].plain_left > 0:
+            return t[].plain_left
         # With no buffered record, the bytes already received bound
         # the plaintext they can yield. They may include framing or
         # only part of a record. The caller still reads in either case.
@@ -1577,13 +1601,10 @@ struct TlsTransport(Transport):
                 if r != 1:
                     return r if r == WANT_WRITE else ERR_TLS
                 return _drain(src, gen, t)
-            if t[].plain.readable() > 0:
-                var n = min(room, t[].plain.readable())
-                copy_bytes(dst, t[].plain.read_ptr(), n)
-                t[].plain.consume(n)
-                # Return the emptied record buffer for the next receive.
-                if t[].plain.readable() == 0 and t[].rx.cap == 0:
-                    swap(t[].rx, t[].plain)
+            if t[].plain_left > 0:
+                var n = min(room, t[].plain_left)
+                copy_bytes(dst, t[].rx.read_ptr(), n)
+                t[].consume_plain(n)
                 return n
             if t[].state == _PEER_CLOSED:
                 return 0
@@ -1609,16 +1630,15 @@ struct TlsTransport(Transport):
                 # when the connection first waits: taken from it too, or every
                 # handshake would add a buffer there that none takes out.
                 pool.take(t[].tx, 2048)
-            t[].rx.reserve(HEADER_LEN + MAX_CIPHERTEXT)
+            t[].reserve_record()
             var n = TcpTransport.recv(src, gen, 0, t[].rx.write_ptr(), t[].rx.writable())
             if n > 0:
                 t[].rx.commit(n)
                 continue
             if n == WANT_READ and t[].rx.readable() == 0:
-                # Nothing to hold while waiting (`plain` is empty here, and
+                # Nothing to hold while waiting (`rx` is empty here, and
                 # `tx` unless a send is waiting to write it).
                 pool.give(t[].rx)
-                pool.give(t[].plain)
                 if t[].tx.readable() == 0:
                     pool.give(t[].tx)
                 if t[].state == _OPEN:
@@ -1747,7 +1767,7 @@ def tls_held(state: Int) -> Int:
     if state == 0:
         return 0
     var t = _tls(state)
-    var n = t[].rx.readable() + t[].hs.readable() + t[].plain.readable() + t[].tx.readable()
+    var n = t[].rx.readable() - t[].plain_tail + t[].hs.readable() + t[].tx.readable()
     if t[].q != 0:
         var q = _q(t)
         for k in range(len(q[].out)):

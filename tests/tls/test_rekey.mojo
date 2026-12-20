@@ -14,6 +14,7 @@
 from std.memory import alloc, Layout, unsafe_memcpy
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
+from mojo_http.http.buffer import ByteBuf
 from mojo_http.net import TcpListener, connect
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
 from mojo_http.platform.socket import SO_RCVBUF, SO_SNDBUF, SOL_SOCKET, sys_setsockopt_int
@@ -44,7 +45,7 @@ from mojo_http.tls.client import (
     tls_why,
 )
 from mojo_http.tls.keys import MAX_HASH
-from mojo_http.tls.record import CT_APPLICATION_DATA, HEADER_LEN, sealed_len
+from mojo_http.tls.record import CT_APPLICATION_DATA, HEADER_LEN, MAX_CIPHERTEXT, sealed_len
 from mojo_http.tls.session import (
     TlsConfig,
     TlsTransport,
@@ -118,9 +119,9 @@ struct Pair(Movable):
                 self.secret[i] = t[].client_secret[i]
             if moved:
                 self.moves += 1
-            for i in range(t[].plain.readable()):
-                self.got.append(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=t[].plain.read_ptr() + i)[])
-            t[].plain.clear()
+            for i in range(t[].plain_left):
+                self.got.append(Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=t[].rx.read_ptr() + i)[])
+            t[].consume_plain(t[].plain_left)
 
     def to_server(mut self) -> Bool:
         """The client's records to the server: whether there were any."""
@@ -260,8 +261,8 @@ def test_the_last_record_lends_its_storage_until_the_reader_finishes() raises:
     tls_taken_sent(p.client)
     var start = t[].rx.read_ptr()
     assert_equal(_process_record(t), 1)
-    assert_equal(t[].plain.read_ptr(), start + HEADER_LEN)
-    assert_equal(t[].plain.readable(), len(data))
+    assert_equal(t[].rx.read_ptr(), start + HEADER_LEN)
+    assert_equal(t[].plain_left, len(data))
     var output = List[UInt8](length=len(data), fill=0)
     var ptr = Int(output.unsafe_ptr())
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr, len(data)), len(data))
@@ -293,23 +294,73 @@ def test_buffered_application_data_across_partial_reads_and_coalesced_records() 
     # Never touch a socket. The second encrypted record must stay in rx
     # while the first is consumed, including across a partial read.
     assert_equal(TlsTransport.queued(0, 0, p.server), -1)
+    var base = t[].rx.read_ptr()
     assert_equal(_process_record(t), 1)
-    assert_equal(t[].rx.readable(), sealed_len(len(last)))
+    assert_equal(t[].rx.read_ptr(), base + HEADER_LEN)
+    assert_equal(t[].rx.readable(), sealed_len(len(first)) - HEADER_LEN + sealed_len(len(last)))
+    assert_equal(_process_record(t), 0)
     var output = List[UInt8](length=len(last), fill=0)
     var ptr = Int(output.unsafe_ptr())
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr, 1), 1)
     assert_equal(TlsTransport.queued(0, 0, p.server), len(first) - 1)
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr + 1, len(last) - 1), len(first) - 1)
     assert_true(copy_at(ptr, len(first)) == first)
+    assert_equal(t[].rx.readable(), sealed_len(len(last)))
     assert_equal(_process_record(t), 1)
-    assert_equal(t[].rx.readable(), 0)
+    assert_equal(t[].rx.read_ptr(), base + sealed_len(len(first)) + HEADER_LEN)
+    assert_equal(t[].rx.readable(), sealed_len(len(last)) - HEADER_LEN)
     assert_equal(TlsTransport.queued(0, 0, p.server), len(last))
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr, 512), 512)
     assert_equal(TlsTransport.recv(0, 0, p.server, ptr + 512, len(last) - 512), len(last) - 512)
     assert_true(output == last)
-    assert_equal(t[].plain.readable(), 0)
+    assert_equal(t[].plain_left, 0)
+    assert_equal(t[].rx.readable(), 0)
 
     # The integer handles and raw pointers above do not borrow their owners.
+    _ = p^
+    _ = roots^
+    _ = cfg^
+
+
+def test_reader_finishes_a_record_before_a_partial_next_header() raises:
+    var cfg = config()
+    var roots = store()
+    var p = pair(cfg, roots)
+    var t = _tls(p.server)
+    var capacity = HEADER_LEN + MAX_CIPHERTEXT
+    t[].rx = ByteBuf(capacity)
+    var first = message(4097)
+    var second = message(763)
+    var out = List[UInt8](length=len(first), fill=0)
+    var dst = Int(out.unsafe_ptr())
+    for cut in range(1, HEADER_LEN):
+        assert_true(p.seals(first))
+        var a = p.takes()
+        t[].rx.append(p.taken(), a)
+        tls_taken_sent(p.client)
+        assert_true(p.seals(second))
+        var b = p.takes()
+        t[].rx.append(p.taken(), cut)
+        assert_equal(_process_record(t), 1)
+        var done = 0
+        while done < len(first):
+            var k = min(len(first) - done, 83)
+            assert_equal(TlsTransport.recv(0, 0, p.server, dst + done, k), k)
+            done += k
+        assert_true(out == first)
+        assert_equal(t[].plain_left, 0)
+        assert_equal(t[].plain_tail, 0)
+        assert_equal(t[].rx.readable(), cut)
+        assert_equal(_process_record(t), 0)
+        t[].reserve_record()
+        assert_equal(t[].rx.cap, capacity)
+        assert_equal(t[].rx.writable(), capacity - cut)
+        t[].rx.append(p.taken() + cut, b - cut)
+        tls_taken_sent(p.client)
+        assert_equal(TlsTransport.recv(0, 0, p.server, dst, len(first)), len(second))
+        assert_true(copy_at(dst, len(second)) == second)
+        assert_equal(t[].rx.readable(), 0)
+    _ = out^
     _ = p^
     _ = roots^
     _ = cfg^
