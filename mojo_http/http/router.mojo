@@ -420,7 +420,8 @@ struct Router(App):
         var other = -1
         while fixed >= 0 or wild >= 0:
             var k: Int
-            if wild < 0 or (fixed >= 0 and fixed < wild):
+            # Each chain ends at -1, which sorts after every index as an unsigned value.
+            if UInt64(fixed) < UInt64(wild):
                 k = fixed
                 fixed = t[].routes[k].following
             else:
