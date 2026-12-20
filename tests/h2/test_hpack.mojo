@@ -177,8 +177,12 @@ def test_huffman_rfc_strings() raises:
     var coded = ByteBuf(32)
     t.huffman_encode(Int(s.unsafe_ptr()), s.byte_length(), False, coded)
     assert_equal(tohex(coded), "f1e3c2e5f23a6ba0ab90f4ff")
+    # A pool can be torn down while another user of the same code is live.
+    var reader = HpackTables()
+    assert_true(t._huff == reader._huff)
+    _ = t^
     var back = ByteBuf(32)
-    assert_true(t.huffman_decode(coded.read_ptr(), coded.readable(), back))
+    assert_true(reader.huffman_decode(coded.read_ptr(), coded.readable(), back))
     assert_equal(text(back, 0, back.readable()), s)
     _ = s^
     _ = coded^

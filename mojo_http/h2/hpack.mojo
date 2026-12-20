@@ -5,15 +5,17 @@ Decoding turns a header block into field bytes appended to a `ByteBuf`, with
 the buffer's base: the layout of `RequestHead.headers`), and no allocation
 per field. The dynamic table keeps its entries' bytes in one buffer, oldest
 first, compacted when the end is reached; eviction drops from the front.
-Huffman strings decode a byte at a time with a state table that
-`HpackTables` builds from the RFC's code (tables.mojo), once per worker.
+Huffman strings decode a byte at a time with a state table built
+from the RFC's code (tables.mojo), once per process.
 
 The response encoder uses the static and dynamic tables subject to the
 peer's SETTINGS_HEADER_TABLE_SIZE. Strings are Huffman-coded when shorter.
 """
 
 
+from std.ffi import _Global
 from std.memory import bitcast
+from std.os import abort
 
 from mojo_http.http.ascii import lower_ascii, same_ascii
 from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
@@ -80,14 +82,10 @@ def prefixed_int(p: Int, n: Int, mut pos: Int, prefix: Int, mut value: Int, limi
     return False
 
 
-struct HpackTables(Movable):
-    """The static table and Huffman code, read only, shared by a worker's
-    connections."""
+struct _Huffman(Movable):
+    """The RFC 7541 Appendix B code and the decoder built from it.
+    The code never changes. There are no header values here."""
 
-    var static_base: Int
-    var static_info: List[Int]
-    """3 per entry (index i at 3 * (i - 1)): name offset from static_base,
-    name length, value length; the value follows the name and a NUL."""
     var huff_code: List[UInt32]
     var huff_bits: List[Int]
     var huff_dec: List[UInt32]
@@ -96,22 +94,6 @@ struct HpackTables(Movable):
     next state and bits 16..31 hold the symbols, low byte first."""
 
     def __init__(out self):
-        self.static_base = Int(STATIC_TABLE.ptr())
-        self.static_info = List[Int](capacity=3 * STATIC_ENTRIES)
-        var at = 0
-        for _ in range(STATIC_ENTRIES):
-            var name = at
-            while _b(self.static_base + at) != 0:
-                at += 1
-            var name_len = at - name
-            at += 1
-            var value = at
-            while _b(self.static_base + at) != 0:
-                at += 1
-            self.static_info.append(name)
-            self.static_info.append(name_len)
-            self.static_info.append(at - value)
-            at += 1
         self.huff_code = List[UInt32](capacity=HUFFMAN_SYMBOLS)
         self.huff_bits = List[Int](capacity=HUFFMAN_SYMBOLS)
         var hex = Int(HUFFMAN_CODES.ptr())
@@ -184,6 +166,46 @@ struct HpackTables(Movable):
                     entry = ((lo & 0xffff) + 1) | (hi & 0xff0000) | ((lo & 0xff0000) << 8)
                 self.huff_dec[i * 16 + k] = entry | (hi & _FAIL)
 
+
+def _make_huffman() -> _Huffman:
+    return _Huffman()
+
+
+struct HpackTables(Movable):
+    """The static table and Huffman code, read only, shared by a worker's
+    connections."""
+
+    var static_base: Int
+    var static_info: List[Int]
+    """3 per entry (index i at 3 * (i - 1)): name offset from static_base,
+    name length, value length; the value follows the name and a NUL."""
+    var _huff: Pointer[_Huffman, ImmUntrackedOrigin]
+    """The process owns the code until shutdown. Workers, client pools
+    and QPACK readers all use it read-only."""
+
+    def __init__(out self):
+        self.static_base = Int(STATIC_TABLE.ptr())
+        self.static_info = List[Int](capacity=3 * STATIC_ENTRIES)
+        var at = 0
+        for _ in range(STATIC_ENTRIES):
+            var name = at
+            while _b(self.static_base + at) != 0:
+                at += 1
+            var name_len = at - name
+            at += 1
+            var value = at
+            while _b(self.static_base + at) != 0:
+                at += 1
+            self.static_info.append(name)
+            self.static_info.append(name_len)
+            self.static_info.append(at - value)
+            at += 1
+        comptime G = _Global["mojo_http.hpack.huffman", _make_huffman]
+        try:
+            self._huff = G.get_or_create_ptr()
+        except:
+            abort("could not initialize the HPACK Huffman code")
+
     @always_inline
     def static_entry(self, index: Int, mut name: Int, mut name_len: Int, mut value: Int, mut value_len: Int):
         var i = 3 * (index - 1)
@@ -203,7 +225,7 @@ struct HpackTables(Movable):
         out.reserve(n * 8 // 5 + 1)
         var w = out.unsafe_tail()
         var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
-        var table = self.huff_dec.unsafe_ptr()
+        var table = self._huff[].huff_dec.unsafe_ptr()
         var e = UInt32(0)
         var k = 0
         for i in range(n):
@@ -219,7 +241,7 @@ struct HpackTables(Movable):
 
     def huffman_length(self, src: Int, n: Int, lower: Bool) -> Int:
         var bits = 0
-        var p = self.huff_bits.unsafe_ptr()
+        var p = self._huff[].huff_bits.unsafe_ptr()
         for i in range(n):
             var c = _b(src + i)
             bits += p[unsafe_offset=_lower(c) if lower else c]
@@ -227,8 +249,8 @@ struct HpackTables(Movable):
 
     def huffman_encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf):
         out.reserve(self.huffman_length(src, n, lower))
-        var codes = self.huff_code.unsafe_ptr()
-        var lens = self.huff_bits.unsafe_ptr()
+        var codes = self._huff[].huff_code.unsafe_ptr()
+        var lens = self._huff[].huff_bits.unsafe_ptr()
         var acc = UInt64(0)
         var bits = 0
         for i in range(n):
