@@ -1077,6 +1077,32 @@ async def static_lane(port):
             check(r.get("reset") == H3_MESSAGE_ERROR, "missing body rejected before sending the file")
             r = await c.request(b"GET", path, body=b"abc")
             check(r["body"] == data, "request with a body retains streaming behavior")
+
+            # After each completed reply, a new stream must see the next
+            # change. Use both the lossy link and a direct connection.
+            file = Path(root) / "65536.bin"
+            async with connect("127.0.0.1", port, configuration=config, create_protocol=Client) as other:
+                for v in range(1, 4):
+                    replacement = bytes([v]) * len(data)
+                    stage = Path(root) / "next"
+                    stage.write_bytes(replacement)
+                    stage.replace(file)
+                    replies = await asyncio.gather(
+                        *(client.request(b"GET", path) for client in (c, other) for _ in range(2))
+                    )
+                    check(all(r["body"] == replacement for r in replies),
+                          "Static sees a replacement on both connections")
+                file.write_bytes(data)
+                r = await other.request(b"GET", path, extra=[(b"range", b"bytes=91-190")])
+                check(r["headers"].get(":status") == "206" and r["body"] == data[91:191],
+                      "Static sees an in-place edit before serving a range")
+                file.unlink()
+                replies = await asyncio.gather(c.request(b"GET", path), other.request(b"GET", path))
+                check(all(r["headers"].get(":status") == "404" for r in replies),
+                      "Static sees removal on both connections")
+                file.write_bytes(b"back")
+                r = await c.request(b"GET", path)
+                check(r["body"] == b"back", "Static sees the recreated file")
     proxy.close()
     print("== all passed")
 

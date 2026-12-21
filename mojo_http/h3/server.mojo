@@ -1797,6 +1797,16 @@ def h3_server_of(env: Int) -> Int:
     return EnvPtr(unsafe_from_address=env)[].server
 
 
+def _h3_input_step(env: Int) -> Int:
+    """The last batch received on the worker's endpoint, or 0 before the first."""
+    if env == 0:
+        return 0
+    var server = h3_server_of(env)
+    if server == 0:
+        return 0
+    return Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=server)[]._input_step
+
+
 def h3_endpoint_free(env: Int):
     """After its loop has stopped: the QuicServer (its connections end), the
     socket registration and the endpoint. The server owns the socket."""

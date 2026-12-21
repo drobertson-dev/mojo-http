@@ -57,11 +57,11 @@ compares its inode, size and modification time (to the nanosecond) with
 the cached copy's, one more `stat` for a twin. On Linux, each worker also
 watches (inotify) every directory a cached file's path goes through, up to
 `/`, and each cached file itself, and skips those `stat`s while nothing
-has happened to any of them: one read of the watch, which finds no event,
-instead. That is exact, not a delay: a file replaced before a client sent
-its request has its event queued before the request can be read. The
-file's own watch is for what its directories' can't hear: a change made
-through another hard link, wherever that link is and whenever it was made.
+has happened to any of them. Requests received in one io_uring reap or
+one QUIC input batch can share a single read of the watch. A file replaced
+before a client sent its request has its event queued before the request
+can be read. The file's own watch also catches changes made through
+another hard link, wherever that link is and whenever it was made.
 Not watched, so `stat`ed for every request: network and FUSE filesystems
 (another machine can change them unseen), a file whose own watch is
 refused (`max_user_watches`), or everything once a directory's is
@@ -396,8 +396,8 @@ struct _Cache(Movable):
     var gen: Int
     """How many times something that matters has happened in `dirs`
     (`sync`)."""
-    var synced_reap: Int
-    """The `ring_reap` of the last read of the watch, or -1."""
+    var synced_batch: Int
+    """The input batch of the last read of the watch, or -1."""
     var near: Bool
     """The root is on a file system of this kernel's own (`watchable`), so
     its files' times are this machine's clock's."""
@@ -417,7 +417,7 @@ struct _Cache(Movable):
         self.root = String()
         self.events = List[UInt8]()
         self.gen = 0
-        self.synced_reap = -1
+        self.synced_batch = -1
         self.near = False
 
     def watch_start(mut self, root: StringSpan):
@@ -454,13 +454,13 @@ struct _Cache(Movable):
             n += 1
         return n == want and bytes_equal(name, Int(self.only[k].unsafe_ptr()), n)
 
-    def sync(mut self, reap: Int) -> Int:
-        """The generation a check made now belongs to, or -1 (no watch:
-        check with `stat`). `reap` is the request's `ring_reap`: having read
-        since that many reaps, another read can't find anything sent before the
-        request, so a turn's many requests make one system call, not one each.
-        Anything that matters since the last call (a
-        change in a directory at or under the root, to the entry on the
+    def sync(mut self, batch: Int) -> Int:
+        """The current generation, or -1 to check with `stat` if no watch
+        is available. A worker drains its input before dispatching requests.
+        Once a request has checked for file changes, that check covers all
+        the others in the same ring reap or QUIC input batch.
+        Anything that matters since the last call (a change in a
+        directory at or under the root, to the entry on the
         way to it in one above, or to a cached file itself by whatever
         name) starts a new one; if a watched directory
         itself went (moved, deleted), every directory is watched again
@@ -469,9 +469,9 @@ struct _Cache(Movable):
         its event queued by the time the request is read, so this sees it."""
         if self.watch < 0:
             return -1
-        if reap >= 0 and reap == self.synced_reap:
+        if batch != -1 and batch == self.synced_batch:
             return self.gen
-        self.synced_reap = reap
+        self.synced_batch = batch
         var changed = False
         var rewatch = False
         var buf = Int(self.events.unsafe_ptr())
@@ -777,7 +777,7 @@ struct _Cache(Movable):
         if not _under(path, prefix):
             return 0
         var i = self.find(path)
-        var gen = self.sync(req.ring_reap())
+        var gen = self.sync(req._input_batch())
         if i >= 0:
             var r = 3 * i
             # Checked in this generation: nothing has happened along its

@@ -26,6 +26,7 @@ from mojo_http.h2.server import (
     h2_tables_free,
 )
 from mojo_http.h3.server import (
+    _h3_input_step,
     h3_body_step,
     h3_drain,
     h3_endpoint,
@@ -723,6 +724,16 @@ struct Request(TrivialRegisterPassable):
             return -1
         var s = src_at(_conn(a)[].src)
         return exec_at(s[].executor)[].io.reaps if s[].uring else -1
+
+    def _input_batch(self) -> Int:
+        """Identify a worker's most recent input for Static. Ring reaps
+        are nonnegative and HTTP/3 steps count down from -2, so a server
+        handling TCP and UDP never confuses the two. A value of -1 means
+        the request needs its own check."""
+        var a = self._c()
+        if a != 0 and _conn(a)[].h3 != 0:
+            return -1 - _h3_input_step(_ctx(_conn(a)[].ctx)[].h3_env)
+        return self.ring_reap()
 
     def _param_mark(self) -> Int:
         var a = self._c()
