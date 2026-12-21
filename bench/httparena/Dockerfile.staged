@@ -5,7 +5,7 @@
 # bench/httparena/prepare.sh, which puts this file there as `Dockerfile`)
 # holds entrypoint.sh, server.mojo, mojo-http.tar (`git archive` of the
 # commit measured) and the archives of the toolchain that commit pins. Pixi
-# installs AWS-LC from pixi.lock, toolchain/dist.py the compiler (Mojo 1.2.0
+# installs AWS-LC from pixi.lock, toolchain/dist.py the compiler (Mojo 1.3.0
 # with this project's patches); the server is built for the machine it runs
 # on.
 FROM ubuntu:24.04
