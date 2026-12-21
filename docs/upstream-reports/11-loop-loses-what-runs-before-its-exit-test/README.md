@@ -1,7 +1,7 @@
 # [BUG] A `while True:` loop that counts loses what it runs before its exit test on the last pass
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: fixed. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: fixed. Not on Modular's tracker.
 
 **Reproduction:** [loop_exit_effect.mojo](loop_exit_effect.mojo), [loop_nested_exit_test.mojo](loop_nested_exit_test.mojo), [loop_step_zero.mojo](loop_step_zero.mojo), [iterator_stops_on_equal.mojo](iterator_stops_on_equal.mojo), [for_else_over_range.mojo](for_else_over_range.mojo)
 <!-- status:end -->

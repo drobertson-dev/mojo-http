@@ -1,7 +1,7 @@
 # [BUG] A coroutine with two suspensions that is awaited in one place and called in another does not build: "Terminator found in the middle of a basic block!"
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker.
 
 **Reproduction:** [awaited_and_called.mojo](awaited_and_called.mojo) · **Fix:** [0049-sliced-ramp-drops-the-return-of-an-erased-suspension.patch](0049-sliced-ramp-drops-the-return-of-an-erased-suspension.patch)
 <!-- status:end -->

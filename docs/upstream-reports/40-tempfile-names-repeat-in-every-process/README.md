@@ -1,7 +1,7 @@
 # [BUG] `std.tempfile` names repeat in every process, and `gettempdir` probes through a link
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. On Modular's tracker: [#6849](https://github.com/modular/modular/issues/6849), open. #6853, also open, is about the names too.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. On Modular's tracker: [#6849](https://github.com/modular/modular/issues/6849), open. #6853, also open, is about the names too.
 
 **Reproduction:** [tempfile_names.mojo](tempfile_names.mojo) · **Fix:** [0057-tempfile-new-private-files-under-names-from-the-system.patch](0057-tempfile-new-private-files-under-names-from-the-system.patch)
 <!-- status:end -->

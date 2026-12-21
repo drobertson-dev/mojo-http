@@ -1,7 +1,7 @@
 # [BUG] `unsafe_memcmp` of elements whose size is a multiple of four orders by the last differing byte of a word, not the first
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker. Issue #6859, the signed form of the same function, is closed and its own case is fixed.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker. Issue #6859, the signed form of the same function, is closed and its own case is fixed.
 
 **Reproduction:** [memcmp_word_order.mojo](memcmp_word_order.mojo) · **Fix:** [0033-memcmp-byte-order.patch](0033-memcmp-byte-order.patch)
 <!-- status:end -->

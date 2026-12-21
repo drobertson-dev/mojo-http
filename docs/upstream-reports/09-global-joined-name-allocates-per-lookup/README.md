@@ -1,7 +1,7 @@
 # [BUG] `_Global` named by joining a parameter allocates on every lookup
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker. About 115 MiB in the program, on Linux.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker. About 115 MiB in the program, on Linux.
 
 **Reproduction:** [global_joined_name.mojo](global_joined_name.mojo) · **Fix:** [0029-static-global-keys.patch](0029-static-global-keys.patch)
 <!-- status:end -->

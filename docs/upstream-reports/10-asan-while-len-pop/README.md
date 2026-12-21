@@ -1,7 +1,7 @@
 # [BUG] `while len(list) > 0:` around `list.pop(i)` does not build with `--sanitize address`
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: fixed. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: fixed. Not on Modular's tracker.
 
 **Reproduction:** [asan_while_len_pop.mojo](asan_while_len_pop.mojo)
 <!-- status:end -->

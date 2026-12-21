@@ -1,7 +1,7 @@
 # [BUG] Awaiting a non-inlined coroutine that suspends leaks its frame
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: its program does not build there. Not on Modular's tracker. Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has; a program that drives the coroutine itself measured 64 bytes an await on the nightly of 14 December.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker. Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has; a program that drives the coroutine itself measured 64 bytes an await on the nightly of 14 December.
 
 **Reproduction:** [frame_leak.mojo](frame_leak.mojo) · **Fix:** [0004-reclaim-hot-child-frame.patch](0004-reclaim-hot-child-frame.patch)
 <!-- status:end -->

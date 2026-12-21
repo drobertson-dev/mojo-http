@@ -1,7 +1,7 @@
 # [BUG] `os.listdir` reads past the end of readdir's buffer
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026121809: present (by reading). Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026122109: present (by reading). Not on Modular's tracker.
 
 **Reproduction:** [listdir_overread.mojo](listdir_overread.mojo) · **Fix:** [0055-listdir-reads-a-name-within-its-record.patch](0055-listdir-reads-a-name-within-its-record.patch)
 <!-- status:end -->

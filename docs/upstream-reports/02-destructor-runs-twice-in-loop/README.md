@@ -1,7 +1,7 @@
 # [BUG] Value reassigned in a `while` loop whose condition reads one of its fields is destroyed twice (or the compiler hangs)
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: present. On Modular's tracker: [#7759](https://github.com/modular/modular/issues/7759), closed. The issue was closed with a fix that 1.3.0 has; the fix was reverted on main on 11 December, and the nightly shows the fault again (the second program never finishes building there). The toolchain carries no patch for it while it is built on 1.3.0.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: present. On Modular's tracker: [#7759](https://github.com/modular/modular/issues/7759), closed. The issue was closed with a fix that 1.3.0 has; the fix was reverted on main on 11 December, and the nightly shows the fault again (the second program never finishes building there). The toolchain carries no patch for it while it is built on 1.3.0.
 
 **Reproduction:** [destroyed_twice.mojo](destroyed_twice.mojo), [lifetime_hang.mojo](lifetime_hang.mojo)
 <!-- status:end -->

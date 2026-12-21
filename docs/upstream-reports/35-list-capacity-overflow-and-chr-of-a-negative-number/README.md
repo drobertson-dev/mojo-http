@@ -1,7 +1,7 @@
 # [BUG] `List` capacity overflow, and `chr` of a negative number
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. On Modular's tracker: [#7860](https://github.com/modular/modular/issues/7860), open. The issue is about `chr`; #8021, also open, is a neighbour (a negative `List` length).
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. On Modular's tracker: [#7860](https://github.com/modular/modular/issues/7860), open. The issue is about `chr`; #8021, also open, is a neighbour (a negative `List` length).
 
 **Reproduction:** [list_capacity_overflow.mojo](list_capacity_overflow.mojo), [chr_negative.mojo](chr_negative.mojo) · **Fix:** [0059-list-lengths-and-capacities-checked-chr-in-range.patch](0059-list-lengths-and-capacities-checked-chr-in-range.patch), [0073-unsafe-alloc-refuses-a-count-below-zero.patch](0073-unsafe-alloc-refuses-a-count-below-zero.patch)
 <!-- status:end -->

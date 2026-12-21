@@ -1,7 +1,7 @@
 # [BUG] `swap_elements` and `copy_from` checked only by a plain `assert`
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [swap_and_copy_from.mojo](swap_and_copy_from.mojo) · **Fix:** [0058-span-reverse-every-length-and-swaps-checked.patch](0058-span-reverse-every-length-and-swaps-checked.patch)
 <!-- status:end -->

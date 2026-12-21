@@ -1,7 +1,7 @@
 # [BUG] A `continue` of a `comptime for`, written in the `else` clause of a run-time loop of its body, does nothing at `-O0` and is refused above
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [comptime_for_continue_in_else.mojo](comptime_for_continue_in_else.mojo) · **Fix:** [0061-comptime-for-continue-leaves-its-own-pass.patch](0061-comptime-for-continue-leaves-its-own-pass.patch)
 <!-- status:end -->

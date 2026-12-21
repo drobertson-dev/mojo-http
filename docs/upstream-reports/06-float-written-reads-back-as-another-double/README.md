@@ -1,7 +1,7 @@
 # [BUG] Some Float64 values are written with too few digits, and read back as another double
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: fixed. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: fixed. Not on Modular's tracker.
 
 **Reproduction:** [float_repr.mojo](float_repr.mojo)
 <!-- status:end -->

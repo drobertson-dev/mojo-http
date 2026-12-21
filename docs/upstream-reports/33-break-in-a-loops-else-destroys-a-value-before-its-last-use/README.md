@@ -1,7 +1,7 @@
 # [BUG] A `break` in a loop's `else` clause destroys a value before its last use
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [break_in_loop_else.mojo](break_in_loop_else.mojo) · **Fix:** [0056-lifetime-check-break-finds-its-loop.patch](0056-lifetime-check-break-finds-its-loop.patch)
 <!-- status:end -->

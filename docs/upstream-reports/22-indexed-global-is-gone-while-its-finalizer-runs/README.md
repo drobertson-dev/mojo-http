@@ -1,7 +1,7 @@
 # [BUG] An indexed `_Global` is taken out of its table before its finalizer is called
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker. On Modular's builds the program stops short for another reason as well: while issue #7109 stands, the finalizer runs no destructor.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker. On Modular's builds the program stops short for another reason as well: while issue #7109 stands, the finalizer runs no destructor.
 
 **Reproduction:** [global_indexed_finalizer.mojo](global_indexed_finalizer.mojo) · **Fix:** [0030-retain-indexed-global-during-finalization.patch](0030-retain-indexed-global-during-finalization.patch)
 <!-- status:end -->

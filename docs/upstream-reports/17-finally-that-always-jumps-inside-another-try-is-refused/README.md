@@ -1,7 +1,7 @@
 # [BUG] A `try` whose `finally` always jumps, inside another `try`, is refused: "use of uninitialized value"
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker. Issue #7818 is about a `finally` too, and is another fault.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker. Issue #7818 is about a `finally` too, and is another fault.
 
 **Reproduction:** [finally_always_jumps.mojo](finally_always_jumps.mojo) · **Fix:** [0074-a-finally-that-always-jumps-ends-what-leaves-its-try.patch](0074-a-finally-that-always-jumps-ends-what-leaves-its-try.patch)
 <!-- status:end -->

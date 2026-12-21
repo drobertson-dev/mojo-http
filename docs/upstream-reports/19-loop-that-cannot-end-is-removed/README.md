@@ -1,7 +1,7 @@
 # [BUG] A loop that can never end is removed at `-O1` and above, and the program goes on past it
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [loop_that_cannot_end.mojo](loop_that_cannot_end.mojo) · **Fix:** [0040-erase-only-loops-that-end.patch](0040-erase-only-loops-that-end.patch)
 <!-- status:end -->

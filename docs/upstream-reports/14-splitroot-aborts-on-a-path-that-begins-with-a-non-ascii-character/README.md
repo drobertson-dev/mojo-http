@@ -1,7 +1,7 @@
 # [BUG] `os.path.splitroot` ends the process on a path that begins with a non-ASCII character
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [splitroot_non_ascii.mojo](splitroot_non_ascii.mojo) · **Fix:** [0064-splitroot-looks-at-the-first-bytes-as-bytes.patch](0064-splitroot-looks-at-the-first-bytes-as-bytes.patch)
 <!-- status:end -->

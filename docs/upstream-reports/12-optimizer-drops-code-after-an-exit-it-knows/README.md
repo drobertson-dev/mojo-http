@@ -1,7 +1,7 @@
 # [BUG] An `if` that leaves under a condition the optimizer knows makes it drop live code: wrong results from an `if`/`elif` in a loop, from `except` blocks, and from loops that make no pass
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present in part; its nightly 1.4.0.dev2026121809: present in part. Not on Modular's tracker. What is left is cases B and C of `loop_makes_no_pass.mojo`; the rest of the report is fixed in 1.3.0.
+**Status, 21 December 2026.** Modular's release 1.3.0: present in part; its nightly 1.4.0.dev2026122109: present in part. Not on Modular's tracker. What is left is cases B and C of `loop_makes_no_pass.mojo`; the rest of the report is fixed in 1.3.0.
 
 **Reproduction:** [loop_makes_no_pass.mojo](loop_makes_no_pass.mojo), [exit_under_known_condition.mojo](exit_under_known_condition.mojo), [set_before_known_return.mojo](set_before_known_return.mojo) · **Fix:** [0044-sccp-for-loop-that-makes-no-pass.patch](0044-sccp-for-loop-that-makes-no-pass.patch)
 <!-- status:end -->

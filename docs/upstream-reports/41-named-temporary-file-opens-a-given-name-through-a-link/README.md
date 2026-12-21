@@ -1,7 +1,7 @@
 # [BUG] `NamedTemporaryFile(name=...)` opens the name through a link
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [named_temporary_file_link.mojo](named_temporary_file_link.mojo) · **Fix:** [0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch](0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch)
 <!-- status:end -->

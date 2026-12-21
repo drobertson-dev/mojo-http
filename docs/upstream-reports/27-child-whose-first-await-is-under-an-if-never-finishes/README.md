@@ -1,7 +1,7 @@
 # [BUG] A child coroutine whose first suspension is under an `if` never finishes
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker.
 
 **Reproduction:** [first_await_under_an_if.mojo](first_await_under_an_if.mojo) · **Fix:** [0050-hot-ramp-ends-the-blocks-no-first-state-path-ends.patch](0050-hot-ramp-ends-the-blocks-no-first-state-path-ends.patch)
 <!-- status:end -->

@@ -1,7 +1,7 @@
 # [BUG] A variable set in a loop's `else` clause from the loop around it reads back wrong after the loops
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [loop_else_takes_the_outer_variable.mojo](loop_else_takes_the_outer_variable.mojo) · **Fix:** [0079-raise-for-loops-returns-what-the-break-carries.patch](0079-raise-for-loops-returns-what-the-break-carries.patch)
 <!-- status:end -->

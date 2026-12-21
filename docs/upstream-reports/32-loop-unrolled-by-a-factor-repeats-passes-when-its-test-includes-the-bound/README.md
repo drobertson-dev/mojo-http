@@ -1,7 +1,7 @@
 # [BUG] A counted loop unrolled by a factor repeats passes when its test includes the bound
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026121809: present (by reading). Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026122109: present (by reading). Not on Modular's tracker.
 
 **Fix:** [0035-keep-loop-exit-effects.patch](0035-keep-loop-exit-effects.patch)
 <!-- status:end -->

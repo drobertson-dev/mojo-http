@@ -1,7 +1,7 @@
 # [BUG] A `comptime if` arm that ends in `continue`, inside a run-time `if` in a `comptime for`, crashes the compiler
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker. The second program fails in some builds only: it is built twelve times, each from an empty cache.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker. The second program fails in some builds only: it is built twelve times, each from an empty cache.
 
 **Reproduction:** [comptime_if_jump_crash.mojo](comptime_if_jump_crash.mojo), [comptime_if_jump_build_error.mojo](comptime_if_jump_build_error.mojo) · **Fix:** [0068-comptime-for-jumps-say-which-loop-they-pass-over.patch](0068-comptime-for-jumps-say-which-loop-they-pass-over.patch)
 <!-- status:end -->

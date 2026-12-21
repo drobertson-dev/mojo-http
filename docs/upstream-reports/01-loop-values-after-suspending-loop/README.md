@@ -1,7 +1,7 @@
 # [BUG] Values modified in a `while` loop that awaits come back wrong after the loop
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: its program does not build there. Not on Modular's tracker. Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has, so it does not build there.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker. Its program starts the coroutine with `_asyncrt._run`, which the nightly no longer has, so it does not build there.
 
 **Reproduction:** [loop_values.mojo](loop_values.mojo)
 <!-- status:end -->

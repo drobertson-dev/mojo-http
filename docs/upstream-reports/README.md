@@ -40,7 +40,7 @@ told of them before they were put here, and they are given as the audit
 reported them.
 
 <!-- index:begin -->
-Checked with Modular's release 1.3.0 on 19 December 2026 and its nightly 1.4.0.dev2026121809 on 19 December 2026, on Linux x86-64.
+Checked with Modular's release 1.3.0 on 19 December 2026 and its nightly 1.4.0.dev2026122109 on 21 December 2026, on Linux x86-64.
 
 ## Present on the nightly, not on Modular's tracker
 
@@ -90,12 +90,12 @@ What this project changed to build the way it is built. Mojo's async is being re
 | Report | What the release does | Issue | Release | Nightly | Patch |
 |---|---|---|---|---|---|
 | [03](03-awaited-child-frame-leak/README.md) | Each await of a child that is not inlined leaks its frame | none | present | its program does not build there | 0004 |
-| [24](24-owned-argument-of-an-awaited-coroutine-does-not-build/README.md) | An owned `String` or `List` argument of an awaited coroutine does not build | none | present | present | 0014 |
-| [25](25-coroutine-awaited-and-called-does-not-build/README.md) | A coroutine with two suspensions that is awaited in one place and called in another does not build | none | present | present | 0049 |
-| [26](26-child-coroutine-with-a-try-or-match-crashes-the-compiler/README.md) | A child coroutine with a `try` or a `match` around its awaits crashes the compiler | none | present | present | 0050, 0060 |
-| [27](27-child-whose-first-await-is-under-an-if-never-finishes/README.md) | A child coroutine whose first suspension is under an `if` never finishes | none | present | present | 0050 |
-| [28](28-suspension-that-branches-in-a-coroutine-awaited-and-called/README.md) | An awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler | none | present | present | 0062 |
-| [31](31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop/README.md) | A child coroutine that suspends in a loop and once more after it goes back into the loop (found on 1.3.0; 1.2.0 has it too at `-O3`) | none | present | present | 0002 |
+| [24](24-owned-argument-of-an-awaited-coroutine-does-not-build/README.md) | An owned `String` or `List` argument of an awaited coroutine does not build | none | present | its program does not build there | 0014 |
+| [25](25-coroutine-awaited-and-called-does-not-build/README.md) | A coroutine with two suspensions that is awaited in one place and called in another does not build | none | present | its program does not build there | 0049 |
+| [26](26-child-coroutine-with-a-try-or-match-crashes-the-compiler/README.md) | A child coroutine with a `try` or a `match` around its awaits crashes the compiler | none | present | its program does not build there | 0050, 0060 |
+| [27](27-child-whose-first-await-is-under-an-if-never-finishes/README.md) | A child coroutine whose first suspension is under an `if` never finishes | none | present | its program does not build there | 0050 |
+| [28](28-suspension-that-branches-in-a-coroutine-awaited-and-called/README.md) | An awaitable whose suspension holds an `if`, in a coroutine that is awaited and also called, crashes the compiler | none | present | its program does not build there | 0062 |
+| [31](31-coroutine-that-suspends-in-a-loop-and-again-after-it-goes-back-into-the-loop/README.md) | A child coroutine that suspends in a loop and once more after it goes back into the loop (found on 1.3.0; 1.2.0 has it too at `-O3`) | none | present | its program does not build there | 0002 |
 | [39](39-default-hasher-has-one-fixed-key/README.md) | The default hasher has one fixed key: chosen `Dict` keys cost quadratic time | none | present | present | 0075 |
 | [40](40-tempfile-names-repeat-in-every-process/README.md) | `std.tempfile` names repeat in every process, and `gettempdir` probes through a link | [#6849](https://github.com/modular/modular/issues/6849), open | present | present | 0057 |
 | [41](41-named-temporary-file-opens-a-given-name-through-a-link/README.md) | `NamedTemporaryFile(name=...)` opens the name through a link | none | present | present | 0070 |

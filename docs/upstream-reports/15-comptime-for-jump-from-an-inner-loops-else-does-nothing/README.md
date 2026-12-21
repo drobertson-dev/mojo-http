@@ -1,7 +1,7 @@
 # [BUG] `break`/`continue` of an outer `comptime for`, in the `else` clause of an inner `comptime for`, does nothing
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [comptime_for_nested_else.mojo](comptime_for_nested_else.mojo) · **Fix:** [0068-comptime-for-jumps-say-which-loop-they-pass-over.patch](0068-comptime-for-jumps-say-which-loop-they-pass-over.patch)
 <!-- status:end -->

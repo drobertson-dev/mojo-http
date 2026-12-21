@@ -1,7 +1,7 @@
 # [BUG] The default hasher has one fixed key: chosen `Dict` keys cost quadratic time
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [default_hasher_fixed_key.mojo](default_hasher_fixed_key.mojo) · **Fix:** [0075-the-default-hasher-has-a-key-of-the-processs-own.patch](0075-the-default-hasher-has-a-key-of-the-processs-own.patch)
 <!-- status:end -->

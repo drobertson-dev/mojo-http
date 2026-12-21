@@ -1,7 +1,7 @@
 # [BUG] `atof` reads one byte past a text that is only a sign, white space or one letter
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. On Modular's tracker: [#8056](https://github.com/modular/modular/issues/8056), open. Modular opened the issue on 16 December.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. On Modular's tracker: [#8056](https://github.com/modular/modular/issues/8056), open. Modular opened the issue on 16 December.
 
 **Reproduction:** [atof_short_text.mojo](atof_short_text.mojo) · **Fix:** [0054-atof-reads-a-text-no-shorter-than-inf.patch](0054-atof-reads-a-text-no-shorter-than-inf.patch)
 <!-- status:end -->

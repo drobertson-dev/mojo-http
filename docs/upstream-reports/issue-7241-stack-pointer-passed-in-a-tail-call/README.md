@@ -1,7 +1,7 @@
 # A pointer to a caller's stack slot is passed in a call marked `tail` (Modular's issue #7241)
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present in part. On Modular's tracker: [#7241](https://github.com/modular/modular/issues/7241), open.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present in part. On Modular's tracker: [#7241](https://github.com/modular/modular/issues/7241), open.
 
 **Reproduction:** [var_arg_tail_call.mojo](var_arg_tail_call.mojo), [stack_allocation_tail_call.mojo](stack_allocation_tail_call.mojo) · **Fix:** [0020-stop-unsafe-frontend-tail-markers.patch](0020-stop-unsafe-frontend-tail-markers.patch)
 <!-- status:end -->

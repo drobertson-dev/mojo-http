@@ -1,7 +1,7 @@
 # [BUG] A loop that stores a field after a nested `for`, with the field stored again after the loop, never finishes compiling
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: fixed. Not on Modular's tracker. Fixed on main on 12 December, after 1.3.0 was cut.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: fixed. Not on Modular's tracker. Fixed on main on 12 December, after 1.3.0 was cut.
 
 **Reproduction:** [loop_field_store_hang.mojo](loop_field_store_hang.mojo), [loop_move_then_nested_for.mojo](loop_move_then_nested_for.mojo) · **Fix:** [0063-lifetime-check-loop-steps-down-to-its-fixed-point.patch](0063-lifetime-check-loop-steps-down-to-its-fixed-point.patch), [0067-a-loop-scanned-before-its-outer-loop-continues-is-not-known-yet.patch](0067-a-loop-scanned-before-its-outer-loop-continues-is-not-known-yet.patch)
 <!-- status:end -->

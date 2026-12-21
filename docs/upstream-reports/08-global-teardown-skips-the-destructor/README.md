@@ -1,7 +1,7 @@
 # [BUG] `_Global`'s teardown frees its value without destroying it
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. On Modular's tracker: [#7109](https://github.com/modular/modular/issues/7109), open.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. On Modular's tracker: [#7109](https://github.com/modular/modular/issues/7109), open.
 
 **Reproduction:** [global_teardown.mojo](global_teardown.mojo) · **Fix:** [0028-destroy-global-payloads.patch](0028-destroy-global-payloads.patch)
 <!-- status:end -->

@@ -1,13 +1,13 @@
 {
  "nightly": {
-  "date": "19 December 2026",
+  "date": "21 December 2026",
   "reports": {
    "01": {
     "checks": [
      {
       "file": "loop_values.mojo",
       "level": "",
-      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "seen": "no build: expressions must not appear at file scope; move this into a function body",
       "verdict": "unclear"
      }
     ],
@@ -35,7 +35,7 @@
      {
       "file": "frame_leak.mojo",
       "level": "",
-      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "seen": "no build: expressions must not appear at file scope; move this into a function body",
       "verdict": "unclear"
      }
     ],
@@ -46,7 +46,7 @@
      {
       "file": "optional_before_await.mojo",
       "level": "",
-      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "seen": "no build: expressions must not appear at file scope; move this into a function body",
       "verdict": "unclear"
      }
     ],
@@ -57,7 +57,7 @@
      {
       "file": "list_index_stale_stack.mojo",
       "level": "",
-      "seen": "no build: module '_asyncrt' does not contain '_run'",
+      "seen": "no build: expressions must not appear at file scope; move this into a function body",
       "verdict": "unclear"
      }
     ],
@@ -327,7 +327,7 @@
      {
       "file": "atof_short_text.mojo",
       "level": "",
-      "seen": "AddressSanitizer: heap-buffer-overflow on address 0x6e370d5e02f1 at pc 0x55ec7326390d bp",
+      "seen": "AddressSanitizer: heap-buffer-overflow on address 0x6e97c33e02f1 at pc 0x61d7683f490d bp",
       "verdict": "fault"
      }
     ],
@@ -338,55 +338,55 @@
      {
       "file": "owned_argument_await.mojo",
       "level": "",
-      "seen": "no build: use of uninitialized value '(expression temporary)'",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "25": {
     "checks": [
      {
       "file": "awaited_and_called.mojo",
       "level": "",
-      "seen": "no build: failed to produce an archive for the module: failed to translate a module slice to LLVM IR",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "26": {
     "checks": [
      {
       "file": "child_try_or_match.mojo",
       "level": "",
-      "seen": "the compiler crashes",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "27": {
     "checks": [
      {
       "file": "first_await_under_an_if.mojo",
       "level": "",
-      "seen": "-1 -1",
-      "verdict": "fault"
+      "seen": "no build: expressions must not appear at file scope; move this into a function body",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "28": {
     "checks": [
      {
       "file": "suspension_body_branches.mojo",
       "level": "",
-      "seen": "the compiler crashes",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "29": {
     "checks": [
@@ -421,17 +421,17 @@
      {
       "file": "suspension_in_a_loop_then_another.mojo",
       "level": "-O0",
-      "seen": "BROKEN",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      },
      {
       "file": "suspension_in_a_loop_then_another.mojo",
       "level": "-O3",
-      "seen": "BROKEN",
-      "verdict": "fault"
+      "seen": "no build: statement does not support decorators; remove the decorator",
+      "verdict": "unclear"
      }
     ],
-    "verdict": "present"
+    "verdict": "unclear"
    },
    "32": {
     "checks": [],
@@ -594,7 +594,7 @@
     "verdict": "present in part"
    }
   },
-  "version": "1.4.0.dev2026121809"
+  "version": "1.4.0.dev2026122109"
  },
  "release": {
   "date": "19 December 2026",

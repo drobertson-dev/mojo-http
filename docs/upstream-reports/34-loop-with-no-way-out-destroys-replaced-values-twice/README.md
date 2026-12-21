@@ -1,7 +1,7 @@
 # [BUG] A loop with no way out that stores a field destroys the replaced values twice
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: present. Not on Modular's tracker.
 
 **Reproduction:** [loop_with_no_way_out.mojo](loop_with_no_way_out.mojo) · **Fix:** [0069-a-loops-search-ends-only-on-what-its-body-gives-back.patch](0069-a-loops-search-ends-only-on-what-its-body-gives-back.patch)
 <!-- status:end -->

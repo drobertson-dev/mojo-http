@@ -1,7 +1,7 @@
 # [BUG] An owned `String` or `List` argument of an awaited coroutine does not build: "use of uninitialized value"
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026121809: present. Not on Modular's tracker.
+**Status, 21 December 2026.** Modular's release 1.3.0: present; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker.
 
 **Reproduction:** [owned_argument_await.mojo](owned_argument_await.mojo) · **Fix:** [0014-transfer-owned-async-arguments.patch](0014-transfer-owned-async-arguments.patch)
 <!-- status:end -->

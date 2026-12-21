@@ -1,7 +1,7 @@
 # [BUG] `TemporaryDirectory` cleanup walks the tree by name
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026121809: present (by reading). On Modular's tracker: [#7778](https://github.com/modular/modular/issues/7778), closed. The closed issue is the case of a link inside the tree, which is fixed.
+**Status, 21 December 2026.** Modular's release 1.3.0: present (by reading); its nightly 1.4.0.dev2026122109: present (by reading). On Modular's tracker: [#7778](https://github.com/modular/modular/issues/7778), closed. The closed issue is the case of a link inside the tree, which is fixed.
 
 **Fix:** [0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch](0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch)
 <!-- status:end -->

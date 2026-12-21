@@ -1,7 +1,7 @@
 # [BUG] A coroutine reads a stack temporary of an earlier resume (stack-use-after-return from List bounds checks)
 
 <!-- status:begin -->
-**Status, 19 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026121809: its program does not build there. Not on Modular's tracker. Its program uses `_asyncrt._run`, which the nightly no longer has; the nightly of 14 December was right with the same coroutine driven by hand.
+**Status, 21 December 2026.** Modular's release 1.3.0: fixed; its nightly 1.4.0.dev2026122109: its program does not build there. Not on Modular's tracker. Its program uses `_asyncrt._run`, which the nightly no longer has; the nightly of 14 December was right with the same coroutine driven by hand.
 
 **Reproduction:** [list_index_stale_stack.mojo](list_index_stale_stack.mojo)
 <!-- status:end -->
