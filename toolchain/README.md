@@ -136,8 +136,8 @@ version>-<recipe>-<platform>.tar.xz` (69 MiB for linux-64), which is used
 by unpacking it anywhere and running its `bin/mojo`.
 
 ```sh
-tar -xJf mojo-http-toolchain-1.3.0-e10e10a37877-linux-64.tar.xz
-mojo-http-toolchain-1.3.0-e10e10a37877-linux-64/bin/mojo build -I . app.mojo -o app
+tar -xJf mojo-http-toolchain-1.3.0-c5d863d20878-linux-64.tar.xz
+mojo-http-toolchain-1.3.0-c5d863d20878-linux-64/bin/mojo build -I . app.mojo -o app
 ```
 
 | In it | |
@@ -263,7 +263,7 @@ In order (`setup.py`), each writing its record under
 | `loop-exit-regressions` | the loop passes (patches 0035 to 0045 and 0079): the passes' own IR tests, every counted loop's pass count against simulation, no endless loop erased, the probes, the IR fuzzer (`fuzz/loops/`) and generated Mojo programs at `-O0` against `-O1` and `-O3` (`fuzz/mojo/`) |
 | `coroutine-shape-regressions` | the coroutine lowering, `simplify-cf`, the lifetime check's loops, the jumps of `comptime for` and a `finally` clause that always jumps (patches 0049 to 0053, 0060, 0062, 0063, 0067 to 0069 and 0074): probes p32 to p42 and crashers c17 to c25, each at the levels it names and under ASAN |
 | `library-regressions` | the standard library, the lifetime check and the expansion of `comptime for` (patches 0054 to 0059, 0061, 0063, 0064 and 0067 to 0075): the source tree's test files that those patches add or that test what they change, at `-O1` and under ASAN (`os.listdir`'s read past its buffer shows there only) |
-| `upstream-tests` | Linux: upstream's own lit suites from the source tree (1,228 tests, among them the ones this recipe's patches add: patch 0077's two are checked nowhere else). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
+| `upstream-tests` | Linux: upstream's own lit suites from the source tree (1,230 tests, among them the ones this recipe's patches add: patch 0077's two are checked nowhere else). Bazel runs a test again when the compiler or the test changed and keeps its result otherwise; the record says how many ran |
 | `validate-application` | code generation and runtime checks (`checks/codegen-costs.py`), tests, probes and crashers (`scripts/candidate.sh`), and tests under ASAN |
 
 ## Layout

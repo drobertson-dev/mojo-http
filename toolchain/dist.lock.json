@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
   "toolchain": {
-    "revision": 6,
-    "recipe_sha256": "3a417e67e2bbaa70aa4c2412787812078bf41fa74194a0f19cb592f6ab084cac"
+    "revision": 7,
+    "recipe_sha256": "c5d863d20878e0d8e8a6751f276d453a13207dab14d62ec1d6ac146648f8d6cf"
   },
   "archives": {
     "linux-64": {
-      "archive": "mojo-http-toolchain-1.3.0-3a417e67e2bb-linux-64.tar.xz",
-      "sha256": "9d02e246b70bf4337b282cd29113a44e109f8b587b021982813a070921b4abcb",
-      "size": 72423872,
-      "contents_sha256": "876fd80a95d375d2fcf54cce5c1f42b56d61768acc5d9dc10209da1745848b87",
-      "validated_build": "pick7check",
-      "recipe_sha256": "3a417e67e2bbaa70aa4c2412787812078bf41fa74194a0f19cb592f6ab084cac",
-      "release": "toolchain-1.3.0-3a417e67e2bb",
-      "url": "https://github.com/drobertson-dev/mojo-http/releases/download/toolchain-1.3.0-3a417e67e2bb/mojo-http-toolchain-1.3.0-3a417e67e2bb-linux-64.tar.xz"
+      "archive": "mojo-http-toolchain-1.3.0-c5d863d20878-linux-64.tar.xz",
+      "sha256": "2a82d9b57f307625e35db00d281b3b84bc0e1827755389b74b3ce19265ed0945",
+      "size": 72459796,
+      "contents_sha256": "95a484248465a693c4655a6493768d52584f3edc352353945ba26f6a8aad3e1e",
+      "validated_build": "bootstrap-linux-64-20261221T214344557585Z",
+      "recipe_sha256": "c5d863d20878e0d8e8a6751f276d453a13207dab14d62ec1d6ac146648f8d6cf",
+      "release": "toolchain-1.3.0-c5d863d20878",
+      "url": "https://github.com/drobertson-dev/mojo-http/releases/download/toolchain-1.3.0-c5d863d20878/mojo-http-toolchain-1.3.0-c5d863d20878-linux-64.tar.xz"
     }
   }
 }
