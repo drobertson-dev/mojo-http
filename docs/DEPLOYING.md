@@ -26,6 +26,15 @@ for it once, in the moment they take to spread: 5% on the mean latency of the 20
 followed, in the same measurements. `share_idle_core = false` keeps every worker on its
 own CPU always.
 
+The kernel gives each worker about the same number of connections. It can't know
+which of them will be busy. When one worker has more work than time and others are
+idle, the busy one hands plain HTTP/1.1 connections to the idle ones, each as its next
+request begins, until the load is about even. Nothing changes for the client: the
+connection stays open and every request is answered in order.
+`HttpServer.stats().moved` counts the connections handed on.
+`balance_workers = false` keeps every connection on the worker that accepted it.
+Connections over TLS and HTTP/2 always stay where they were accepted.
+
 ## Settings
 
 Use `ServerConfig.load` to change settings without rebuilding the server.
@@ -48,6 +57,7 @@ max_body = 10_485_760
 | `date_header = false` | A proxy supplies `Date`. Leave it enabled for direct connections. |
 | `pin_workers = false` | Workers share CPUs with other busy processes. |
 | `share_idle_core = false` | Keep each worker on its own CPU even at low traffic. |
+| `balance_workers = false` | Keep every connection on the worker that accepted it, even when that worker is overloaded and others are idle. |
 | [`h1 = false`](#http2-only-listeners) | Reserve a TCP listener for HTTP/2. |
 | `h3 = true` | Enable HTTP/3 over UDP. On the public internet, `h3_retry = true` checks the client address at the cost of a round trip. |
 | [`memory_budget`](#memory) | Adjust when workers start closing connections to recover memory. |

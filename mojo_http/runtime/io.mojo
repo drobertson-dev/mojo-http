@@ -169,6 +169,10 @@ struct IoSource(Movable):
     """The ring's own fd, in epoll: its events mean completions to reap."""
     var rx_stop: Bool
     """The receive was cancelled (too much queued); it ends on its own."""
+    var leaving: Bool
+    """The descriptor is being handed to another worker (`release_begin`): once the
+    receive in flight has ended none is armed again, and the reader is woken to take
+    the descriptor away (`release`)."""
     var tx_fin: Bool
     """A shutdown waits for the queue to be sent (the FIN goes after)."""
     var tx_full: Bool
@@ -246,6 +250,7 @@ struct IoSource(Movable):
         self.rx_q = List[Int]()
         self.rx_off = 0
         self.rx_stop = False
+        self.leaving = False
         self.rx_end = 1
         self.rx_hold = ByteBuf(0)
         self.rx_turn = 0
@@ -596,6 +601,7 @@ struct IoDriver(Movable):
         s[].rx_q.clear()
         s[].rx_off = 0
         s[].rx_stop = False
+        s[].leaving = False
         s[].rx_end = 1
         s[].rx_hold.clear()
         s[].tx_op = 0
@@ -713,6 +719,78 @@ struct IoDriver(Movable):
         self._recycle(addr)
         self.open_sources -= 1
         return woken^
+
+    # ------------------------------------------- handing a descriptor on
+
+    def can_release(self, addr: Int) -> Bool:
+        """Whether a connection's descriptor could leave this driver for another worker's
+        now: it is open and the driver's own to close, its input has not ended or
+        failed, and nothing of its output is left with the driver (io_uring: no send in
+        flight, none queued, none failed, no FIN waiting for one). Whoever asks answers
+        for the tasks: that the one asking is the only one using the source."""
+        var s = src_at(addr)
+        if not s[].open or s[].borrowed or s[].connecting or s[].hup or s[].err or s[].g_rec != 0:
+            return False
+        if s[].uring:
+            return (
+                s[].rx_end == 1 and s[].tx_op == 0 and s[].tx_err == 0 and not s[].tx_fin
+                and not s[].tx_kicked and s[].tx_pend.readable() == 0
+            )
+        return True
+
+    def release_begin(mut self, addr: Int) -> Bool:
+        """Start handing the descriptor on (`can_release` said it may be). An io_uring
+        source's receive in flight is cancelled; until its last completion has come
+        the kernel may still deliver into this worker's buffers, so the descriptor
+        stays here (`released` says when it need not), and its reader is woken by that
+        completion as by any bytes before it. False: no entry was free to cancel with,
+        and nothing has changed."""
+        var s = src_at(addr)
+        if s[].uring and s[].rx_op != 0 and not s[].rx_stop:
+            if not self._try_cancel_op(s[].rx_op - 1):
+                return False
+            s[].rx_stop = True
+        s[].leaving = True
+        return True
+
+    @always_inline
+    def released(self, addr: Int) -> Bool:
+        """No receive of the source's is in flight: `release` may take it."""
+        return src_at(addr)[].rx_op == 0
+
+    def release_cancel(mut self, addr: Int):
+        """The descriptor stays after all. A receive still ending is armed again when
+        it has ended, as one stopped for a reader behind is; with none in flight the
+        next read arms one."""
+        src_at(addr)[].leaving = False
+
+    def release(mut self, addr: Int, mut into: ByteBuf) -> Int:
+        """Take the descriptor out of this driver without closing it, and return it:
+        what was received and not yet read is appended to `into`, in order, the ring's
+        buffers go back to the ring, an epoll source is deregistered, and the source
+        is recycled as by `close`. Only once `released`."""
+        var s = src_at(addr)
+        var fd = s[].fd
+        if s[].uring:
+            if s[].rx_hold.readable() > 0:
+                into.append(s[].rx_hold.read_ptr(), s[].rx_hold.readable())
+            self.bufs.give(s[].rx_hold)
+            if len(s[].rx_q) > 0:
+                var r = _ring_at(self.ring)
+                for k in range(len(s[].rx_q)):
+                    var q = s[].rx_q[k]
+                    var bid = q >> 32
+                    var skip = s[].rx_off if k == 0 else 0
+                    into.append(r[].buffer(bid) + skip, (q & 0xFFFFFFFF) - skip)
+                    r[].give_back(bid)
+                s[].rx_q.clear()
+            s[].rx_off = 0
+        else:
+            self.poller.deregister(fd, s[].has_write)
+        s[].leaving = False
+        self._recycle(addr)
+        self.open_sources -= 1
+        return fd
 
     # ---------------------------------------------------------------- io_uring
 
@@ -1318,7 +1396,10 @@ struct IoDriver(Movable):
             for k in range(retry):
                 var src = self.rx_retry[k]
                 var s = src_at(src)
-                if s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_end == 1:
+                if (
+                    s[].open and s[].uring and s[].rx_op == 0 and len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0
+                    and s[].rx_end == 1 and not s[].leaving
+                ):
                     self._arm_recv(src)
             _drop_front(self.rx_retry, retry)
         var kicked = len(self.tx_kick)
@@ -1515,13 +1596,17 @@ struct IoDriver(Movable):
             # armed again before the next submission if nothing
             # is queued (else the reader arms it when it's read).
             self.out_of_buffers = self.out_of_buffers or res == -_ENOBUFS
-            if len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_op == 0:
-                self.rx_retry.append(op.src)
-            return
+            if not s[].leaving:
+                if len(s[].rx_q) == 0 and s[].rx_hold.readable() == 0 and s[].rx_op == 0:
+                    self.rx_retry.append(op.src)
+                return
+            # (A descriptor on its way to another worker: no receive is armed again,
+            # and its reader hears that this one is over.)
         elif res == -_EINVAL and self.multishot:
             self.multishot = False  # a kernel without multishot receives
-            self.rx_retry.append(op.src)
-            return
+            if not s[].leaving:
+                self.rx_retry.append(op.src)
+                return
         else:
             self._give_back(flags)
             s[].rx_end = errno_code(-res)

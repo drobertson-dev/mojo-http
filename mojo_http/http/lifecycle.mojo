@@ -61,6 +61,8 @@ from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
     exec_at,
+    measure_load,
+    measure_load_end,
     raw_cancel,
     raw_cancel_first,
     raw_done,
@@ -76,6 +78,7 @@ from mojo_http.runtime.io import (
     src_at,
 )
 from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.notice import rearm_notice, wait_notice
 from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
 from .app import (
     App,
@@ -92,6 +95,7 @@ from .app import (
     _resolve,
     _wants_head,
 )
+from .balance import BALANCE_WINDOW_NS, balance_close, balance_free, balance_new, balance_open, balance_take, moved_drop
 from .buffer import ByteBuf
 from .budget import SHED_FLOOR, WATCH_MS, WATCH_PACE_MS, BudgetWatch
 from .parser import (
@@ -147,6 +151,8 @@ from .server import (
     _conn,
     _ctx,
     _serve_conn,
+    balance_look,
+    conn_adopt,
     conn_buffers,
 )
 
@@ -220,6 +226,10 @@ struct _ServeArgs(Movable):
     """What the container held just before the server's first connection, which an
     automatic memory budget is worked out from (`_budget_base`); -1 until there is
     one. One figure for every worker, so that all hold to the same budget."""
+    var balance: Int
+    """The workers' `Balance` (`balance.mojo`) when a busy one hands connections to
+    the others (`ServerConfig.balance_workers`: several threaded workers, plain TCP),
+    else 0. Freed after the workers stop."""
 
     def __init__(
         out self,
@@ -271,6 +281,7 @@ struct _ServeArgs(Movable):
         self.tls_held = no_tls_held
         self.share = 0
         self.budget_base = Atomic[Int](-1)
+        self.balance = 0
 
 comptime _ArgsPtr = Pointer[_ServeArgs, MutUntrackedOrigin]
 
@@ -339,7 +350,10 @@ def _ctx_new(args: Int, worker: Int) -> Int:
     cx[].tls_held = a[].tls_held
     var cap = a[].config.max_connections
     if cap > 0:
+        cx[].capped = True
         cx[].conn_cap = connection_share(cap, a[].workers, worker)
+    cx[].worker = worker
+    cx[].balance = a[].balance
     # io_uring for this worker's connections (Linux; runtime/io.mojo).
     var uring = a[].config.io_uring
     var env = getenv("MOJO_HTTP_IO_URING")
@@ -401,7 +415,7 @@ def _slot_step(ctx: Int, resumed: Bool) -> Int:
         var w = io_wake_check(cx[].executor)
         if w == ERR_CANCELLED:
             return w
-    if cx[].conn_cap == 0 or cx[].connections < cx[].conn_cap:
+    if not cx[].capped or cx[].connections < cx[].conn_cap:
         return 0
     if rec_at(ex[].current)[].cancel_requested:
         return ERR_CANCELLED
@@ -428,6 +442,8 @@ def _begin_drain(ctx: Int):
     var cx = _ctx(ctx)
     cx[].draining = True
     raw_cancel(cx[].accept_task)
+    if cx[].adopt_task.rec != 0:
+        raw_cancel(cx[].adopt_task)  # it takes what is in its place once more, and no more
     if cx[].h3_task.rec != 0 and cx[].h3_env != 0:
         # HTTP/3 drains as HTTP/2 does (GOAWAY, then each connection closes
         # once its requests are over: h3_drain), waited for as pending work.
@@ -891,6 +907,64 @@ __async def _budget_pacer(ctx: Int, budget: Int) -> Int:
     _ctx_release(ctx)
     return 0
 
+# --------------------------------------------------------------------------
+# Connections from other workers (`balance.mojo`, `ServerConfig.balance_workers`)
+# --------------------------------------------------------------------------
+
+@no_inline
+def _adopter_begin(ctx: Int) -> Int:
+    """This worker starts measuring how busy it is, and taking the connections others
+    hand it: its place's notice. 0 if the worker is already shutting down (a shutdown
+    asked for before this task's first turn found no task to cancel): it takes none."""
+    var cx = _ctx(ctx)
+    if cx[].draining:
+        return 0
+    var ex = exec_at(cx[].executor)
+    cx[].adopt_task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
+    measure_load(ex, BALANCE_WINDOW_NS, balance_look, ctx)
+    return balance_open(cx[].balance, cx[].worker, cx[].executor)
+
+@no_inline
+def _adopter_take(ctx: Int, notice: Int):
+    var cx = _ctx(ctx)
+    rearm_notice(notice)  # (before the place is read: a connection put there from now on posts again)
+    var taken = balance_take(cx[].balance, cx[].worker)
+    for moved in taken:
+        conn_adopt(ctx, moved)
+
+@no_inline
+def _adopter_end(ctx: Int):
+    """The worker is stopping. Its place closes, so a connection offered from now on
+    stays with whoever has it. What the place still held is taken if the stop is a
+    graceful one (a request that has begun is answered, as this worker's own are),
+    and closed if everything here is being cancelled."""
+    var cx = _ctx(ctx)
+    var ex = exec_at(cx[].executor)
+    measure_load_end(ex)
+    cx[].shedding = False
+    cx[].counted = False
+    cx[].shed_left = 0
+    cx[].shed_to.clear()
+    cx[].adopt_task = RawTask(0, 0)
+    var left = balance_close(cx[].balance, cx[].worker)
+    for moved in left:
+        if cx[].draining:
+            conn_adopt(ctx, moved)
+        else:
+            moved_drop(moved)
+    _ctx_release(ctx)
+
+__async def _adopter(ctx: Int) -> Int:
+    var notice = _adopter_begin(ctx)
+    while notice != 0:
+        var st = __await wait_notice(notice)
+        if not st.ok():
+            break  # cancelled: the worker is stopping
+        _adopter_take(ctx, notice)
+    _adopter_end(ctx)
+    return 0
+
+
 __async def _http_worker(worker: Int, args: Int) -> Int:
     var a = _ArgsPtr(unsafe_from_address=args)
     if a[].share != 0:
@@ -907,6 +981,9 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
     _h3_begin(ctx, args, worker)
     spawn(_http_supervisor(ctx)).detach()
     _budget_begin(ctx)
+    if _ctx(ctx)[].balance != 0:
+        _ctx(ctx)[].holders += 1
+        spawn(_adopter(ctx)).detach()
     while True:
         if __await _ConnSlot(ctx) != 0:
             l.close()  # cancelled while at the connection cap
@@ -921,7 +998,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
                 if _ctx(ctx)[].delay_ack:
                     _ = sys_setsockopt_int(c_int(a.stream.fd()), IPPROTO_TCP, TCP_QUICKACK, 0)
             _admit(ctx)
-            spawn(_serve_conn(a.stream.src, a.stream.gen, ctx)).detach()
+            spawn(_serve_conn(a.stream.src, a.stream.gen, ctx, 0)).detach()
         elif a.err == ERR_CANCELLED:
             # `stop` (everything is cancelled) or `shutdown` (the
             # supervisor drains the connections). The context lives until
@@ -1314,6 +1391,8 @@ struct HttpServer(Movable):
             var cpus = own_cpus()
             if len(cpus) == workers:
                 a.unsafe_ptr()[].share = core_share_new(cpus)
+        if config.balance_workers and workers > 1 and not driven and tls == 0:
+            a.unsafe_ptr()[].balance = balance_new(workers)
         var args = Int(a^.unsafe_leak())
         var group = WorkerGroup.start_driven[_http_worker](args) if driven else WorkerGroup.start[_http_worker](workers, args)
         return HttpServer(listener, group^, args, app_addr, _free_app[A], tls)
@@ -1358,7 +1437,7 @@ struct HttpServer(Movable):
         server is alive; each counter is read on its own, so a snapshot
         taken under load may be off by the requests in flight)."""
         var p = _ArgsPtr(unsafe_from_address=self._args)
-        var t = ServerStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var t = ServerStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         var closed = 0
         for i in range(p[].workers):
             var st = _StatsPtr(unsafe_from_address=p[].stats).unsafe_offset(i)
@@ -1373,6 +1452,7 @@ struct HttpServer(Movable):
             t.s4xx += st[].s4xx.load[ordering=Ordering.relaxed]()
             t.s5xx += st[].s5xx.load[ordering=Ordering.relaxed]()
             t.shed += st[].shed.load[ordering=Ordering.relaxed]()
+            t.moved += st[].moved.load[ordering=Ordering.relaxed]()
         t.connections = t.accepted - closed
         return t
 
@@ -1419,6 +1499,8 @@ struct HttpServer(Movable):
         dealloc(ThinAllocation(unsafe_owned_ptr=stats).unsafe_with_layout(Layout[_Stats](length=p[].workers)))
         if p[].share != 0:
             core_share_free(p[].share)
+        if p[].balance != 0:
+            balance_free(p[].balance)
         p.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=p).unsafe_with_layout(Layout[_ServeArgs].single()))
         self._app_free(self._app)

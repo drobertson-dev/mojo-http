@@ -365,6 +365,13 @@ def _adopt_socket(fd: c_int, executor: Int, uring: Bool = False) -> TcpStream:
     return TcpStream(src, src_at(src)[].gen)
 
 
+def adopt_connection(fd: Int, executor: Int) -> TcpStream:
+    """A connected socket that another worker accepted and has let go of (`IoDriver.release`),
+    registered with this one as a connection of its own is; not valid, and the socket
+    closed, if it couldn't be."""
+    return _adopt_socket(c_int(fd), executor, exec_at(executor)[].io.uring_wanted)
+
+
 comptime _IPV6 = -2
 """`Connect.ip` for an IPv6 address (in `Connect.v6`)."""
 

@@ -4736,3 +4736,103 @@ All twelve runs finished without errors. Throughput rose 47.0% and server
 CPU time per response fell 31.9%. Request p99 fell 50.1%. These local
 measurements use fewer server CPUs and a different processor from the
 published Arena runs.
+
+## Uneven load on eight workers
+
+On 21 December 2026 we measured what a server does when a few of its
+connections carry all the traffic and they are all two workers' (see
+[Workers and CPUs](../docs/DEPLOYING.md#workers-and-cpus)). The load is
+HTTP Arena's uneven-con at an eighth of its size: 8,000 keep-alive
+connections send the baseline GET in a closed loop for a ten-second window,
+the even one. The generator (gcannon 0.16.1, `--skew-keep 2`) then reads
+which of the server's CPUs answers each connection. The connections of all
+but two CPUs go quiet, and a set number stay busy on those two, half on
+each. Ten seconds later it measures the same window again, the skewed one.
+
+The server ran on CPUs 0–7 of a Ryzen 7 9800X3D under WSL2 with eight
+workers, the generator on CPUs 8–15 with eight threads, over loopback in
+the server's network namespace. `bc81fb0` keeps every connection on the
+worker that accepted it. `9446aae` hands connections from a busy worker to
+idle ones. Both were built with the pinned compiler and ran the Arena
+application with default settings. Server CPU is the container's over each
+window. Each row is a fresh server.
+
+| Busy connections | Revision | Even window (req/s) | Skewed window (req/s) | Server CPU, skewed | p99, skewed (µs) |
+|---:|---|---:|---:|---:|---:|
+| 64 | `bc81fb0` | 1,307,608 | 146,937 | 199% | 640 |
+| 64 | `9446aae` | 1,284,967 | 914,877 | 729% | 166 |
+| 64 | `9446aae` | 1,309,428 | 983,048 | 741% | 146 |
+| 256 | `bc81fb0` | 1,295,533 | 172,172 | 195% | 2,098 |
+| 256 | `9446aae` | 1,299,098 | 1,429,815 | 797% | 378 |
+| 256 | `9446aae` | 1,299,662 | 1,418,034 | 797% | 407 |
+| 1,024 | `bc81fb0` | 1,292,502 | 171,956 | 191% | 8,003 |
+| 1,024 | `bc81fb0` | 1,282,401 | 179,232 | 189% | 7,857 |
+| 1,024 | `9446aae` | 1,280,244 | 1,418,932 | 795% | 1,062 |
+| 1,024 | `9446aae` | 1,305,868 | 1,426,405 | 793% | 1,402 |
+
+Every run finished without a failed request or a reconnect, and the server
+closed no busy connection. Without the hand-off two workers answer
+everything and six sleep. With it all eight work: six to seven times the
+requests with 64 busy connections, and about eight times with 256 or 1,024,
+where the skewed window is a little faster than the even one because fewer
+connections share each worker. With 64 connections each worker ends up
+with about eight, and how evenly they fall varies from run to run: 0.87 to
+1.30 million a second over six runs of this and the two revisions before
+it. In every run the idle timeout (five seconds by default) closed the
+quiet connections, with either revision.
+
+### Requests that cost much more than others
+
+A worker can also fall behind with no more requests than the rest, when the
+ones it gets are expensive. We measured that with the load HTTP Arena has
+proposed as uneven-cost, at an eighth of its size: all 8,000 connections
+send four requests a second each, and 256 of them ask for a request that
+keeps the worker's thread busy for 5 ms. For this measurement only, the
+Arena application was given that route (`GET /spin/5000`) on both
+revisions. In the even window the 256 are spread over the workers. Then
+the generator puts them all on two workers, waits 60 seconds and measures
+again. Each of the two is then asked for two and a half times the
+processor time it has.
+
+| Revision | Window | Costly requests answered | Their p50 (ms) | Their p99 (ms) | Other requests' p50 (ms) | Other requests' p99 (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| `bc81fb0` | Even | 99.99% | 9.1 | 32.5 | 5.3 | 31.3 |
+| `bc81fb0` | Skewed | 37.8% | 784.0 | 913.8 | 0.1 | 885.5 |
+| `9446aae` | Even | 100% | 8.3 | 44.1 | 5.1 | 37.5 |
+| `9446aae` | Skewed | 99.99% | 22.2 | 112.3 | 8.1 | 93.2 |
+| `9446aae` | Even | 100% | 9.5 | 59.3 | 6.7 | 56.0 |
+| `9446aae` | Skewed | 100% | 18.9 | 76.8 | 9.2 | 71.4 |
+
+Without the hand-off the two workers answer little more than a third of the
+costly requests, a second late, and the cheap requests that share those
+workers wait with them. With it every request is answered. Over a run of
+about 100 seconds the server moved some 2,400 connections.
+
+This load is why a worker measures itself over a quarter of a second
+before it compares itself with the others. With a window of 20 ms, which
+was enough for the load of small requests above, a 5 ms request is a
+quarter of a window: each worker read as idle in one window and full in the
+next, and the workers handed 1,000 to 2,000 connections a second to
+whichever had just looked idle, evenly loaded or not. The median latency
+of the even window was then 17 ms where it is 5 ms.
+
+### Even loads
+
+On even loads the hand-off has nothing to do, and should cost nothing. The
+table gives user-space instructions per request for the same two revisions
+on Arena's baseline and compressed-JSON loads, eight workers, two runs
+each, with the request rates beside them.
+
+| Load | Connections | `bc81fb0` instructions | `9446aae` instructions | `bc81fb0` req/s | `9446aae` req/s |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 16 | 5,897 and 5,812 | 5,964 and 5,974 | 167,159 and 158,933 | 159,410 and 162,797 |
+| Baseline | 512 | 5,524 and 5,535 | 5,473 and 5,504 | 1,407,308 and 1,400,082 | 1,402,215 and 1,392,398 |
+| Baseline | 4,096 | 5,511 and 5,546 | 5,548 and 5,552 | 1,366,823 and 1,366,026 | 1,365,935 and 1,368,324 |
+| JSON, compressed | 4,096 | 209,817 and 210,254 | 210,336 and 210,127 | 281,775 and 282,026 | 281,135 and 279,564 |
+
+Instructions differ by 2% at 16 connections, where each request wakes a
+worker and the worker now marks that it slept, and by less than 1%
+elsewhere. Rates differ by half a percent or less at 512 connections and
+more. At 16 connections two runs of one revision differ by more than the
+revisions do. Over one of these runs of about fifteen seconds the server
+moved 11 connections at 16 and none at 64, 512 or 4,096.

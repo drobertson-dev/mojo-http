@@ -221,6 +221,23 @@ The following sequence covers TCP. For HTTP/3, see the
      server is nearly idle they all run on the first two of those CPUs, so that
      a request finds a warm core, and spread again as soon as there is more to
      do than that (`runtime/share.mojo`, `share_idle_core`).
+   - **Moving:** the kernel spreads connections evenly between the workers,
+     but not what the connections then ask for. A worker that is busy nearly
+     all the time while others are not hands some of its connections on to
+     them (`ServerConfig.balance_workers`, on by default; `http/balance.mojo`).
+     Each worker's executor publishes the share of its last quarter of a
+     second it was at work: all of it if the worker never ran out of tasks,
+     else the processor time its thread used, since the kernel sends and
+     receives for it during a wait. A worker above 85% and well above the
+     mean looks at the others', and if some are a
+     quarter of the scale below it, it counts the connections that begin a
+     request in the next window and hands on the share of them that puts it
+     above the mean. Only a plain HTTP/1.1 connection goes, as a request of
+     its begins and with nothing of an earlier response left to send: its
+     socket, the bytes received and not yet parsed, and its place under a
+     connection cap are all that travel. The receiving worker registers the
+     socket and serves it as one it had accepted. Connections over TLS and
+     HTTP/2 stay with the worker that accepted them.
 2. **Transports.** Each connection holds a table of transport functions
    (`TransportOps`): plain TCP, or TLS (`mojo_http/tls/session.mojo`) over
    TCP. A transport never waits. It answers `WANT_READ` or `WANT_WRITE`, and

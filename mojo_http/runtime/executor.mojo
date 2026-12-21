@@ -17,7 +17,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import align_of, size_of
 
-from mojo_http.platform.clock import WorkerClock, counter_trusted
+from mojo_http.platform.clock import WorkerClock, counter_trusted, thread_cpu_ns
 from mojo_http.platform.tls import current_executor_addr, set_current_executor
 from ._coro import (
     Coroutine,
@@ -143,6 +143,10 @@ def _no_tick(ex: Int):
     pass
 
 
+def _no_load(arg: Int, busy: Int):
+    pass
+
+
 struct Executor(Movable):
     var _records: List[Int]
     var _free: Int
@@ -229,6 +233,26 @@ struct Executor(Movable):
     a look when memory is nearly gone. (Within the batch, and not by making batches
     shorter: each turn of the loop reaps what has arrived, and a worker that did so
     every four tasks took a flood's input in faster than it could deal with it.)"""
+    var load: Atomic[Int]
+    """How busy this executor has been, for any thread to read (`executor_load`): when its
+    last window ended, in milliseconds, << 11; the parts in a thousand of that window it
+    was at work (`measure_load`), << 1; and 1 while it is asleep now. 0 until it is
+    measured."""
+    var load_every: Int
+    """The window, in nanoseconds; 0: not measured (`measure_load`)."""
+    var load_due: Int
+    var load_from: Int
+    """When the window in progress ends, and when it began."""
+    var load_waits: Int
+    """How many times in it the loop ran out of tasks and went to wait."""
+    var cpu_from: Int
+    """The processor time the thread had used when it began (`thread_cpu_ns`)."""
+    var load_asleep: Bool
+    """The loop is in such a wait, or has not yet said that it is back."""
+    var load_fn: def(Int, Int) thin -> None
+    var load_arg: Int
+    """Called at each window's end, between two batches of tasks, with `load_arg` and
+    the window's parts in a thousand: so only while the executor has turns to make."""
 
     def __init__(out self, manual_clock: Bool = False):
         self._records = List[Int](capacity=64)
@@ -248,6 +272,15 @@ struct Executor(Movable):
         self.tick_fn = _no_tick
         self.tick_args = List[Int]()
         self.tick_every = 0
+        self.load = Atomic[Int](0)
+        self.load_every = 0
+        self.load_due = 0
+        self.load_from = 0
+        self.load_waits = 0
+        self.cpu_from = 0
+        self.load_asleep = False
+        self.load_fn = _no_load
+        self.load_arg = 0
         self._now = 0 if manual_clock else self.clock.now()
         self.budget = COOP_BUDGET
         self._next_id = 1
@@ -647,6 +680,12 @@ def run_executor(ex: ExecPtr) -> Bool:
                 _ = ex[].wake(tok, WAKE_NOTIFY)
             ex[].drain_waiters.clear()
         ex[].refresh_clock()
+        if ex[].load_every != 0:
+            if ex[].load_asleep:
+                ex[].load_asleep = False
+                ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() & ~_LOAD_ASLEEP)
+            if ex[]._now >= ex[].load_due:
+                _load_window(ex)
         if ex[].share != 0:
             core_share_turn(ex[].share, ex[]._now)
         ex[]._fire_timers()
@@ -698,6 +737,10 @@ def run_executor(ex: ExecPtr) -> Bool:
                 timeout = due - ex[].clock.now()
                 if timeout < 0:
                     timeout = 0
+        if ex[].load_every != 0 and timeout != 0:
+            ex[].load_asleep = True
+            ex[].load_waits += 1
+            ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() | _LOAD_ASLEEP)
         if not _poll_io(ex, timeout, woken, due):
             ex[].stalled = True
             break
@@ -705,6 +748,76 @@ def run_executor(ex: ExecPtr) -> Bool:
         ex[].io.uring_settle()  # closed connections' last bytes, on this thread
     set_current_executor(prev)
     return not ex[].stalled
+
+
+# --------------------------------------------------------------------------
+# How busy an executor is
+# --------------------------------------------------------------------------
+
+comptime _LOAD_STAMP = 11
+comptime _LOAD_BUSY = 1023 << 1
+comptime _LOAD_ASLEEP = 1
+
+
+def measure_load(ex: ExecPtr, every_ns: Int, hook: def(Int, Int) thin -> None, arg: Int):
+    """Have `ex` measure how busy it is (`Executor.load`) over windows of `every_ns`,
+    and call `hook(arg, busy)` at the end of each, `busy` the window's parts in a
+    thousand spent at work. Called on the executor's own thread.
+
+    A window in which the loop never ran out of tasks is all work: such a worker is
+    behind, whether or not its thread had a processor for all of that time. In any
+    other window the figure is the share of it the thread had a processor for, read
+    once a window. Not the time outside the loop's waits: a wait is also where the
+    kernel sends what the turn queued and takes in what has arrived, and for a
+    server of small requests that is most of the work there is. A worker that
+    empties its queue every turn and is kept at that without a pause is as busy as
+    one that never empties it, and by the time outside its waits it read as idle."""
+    ex[].load_from = ex[]._now
+    ex[].cpu_from = thread_cpu_ns()
+    ex[].load_waits = 0
+    ex[].load_asleep = False
+    ex[].load_due = ex[]._now + every_ns
+    ex[].load_fn = hook
+    ex[].load_arg = arg
+    ex[].load_every = every_ns
+
+
+def measure_load_end(ex: ExecPtr):
+    """Stop measuring, and calling the hook. What was last published stays, and goes
+    stale: `executor_load` then reads the executor as busy, so nothing is sent its way."""
+    ex[].load_every = 0
+    ex[].load_fn = _no_load
+    ex[].load_arg = 0
+    ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() & ~_LOAD_ASLEEP)
+
+
+@no_inline
+def _load_window(ex: ExecPtr):
+    """A window is over: publish it, start the next, tell the hook."""
+    var span = ex[]._now - ex[].load_from
+    var cpu = thread_cpu_ns()
+    var busy = 1000
+    if span > 0 and ex[].load_waits > 0:
+        busy = min((cpu - ex[].cpu_from) * 1000 // span, 1000)
+    ex[].cpu_from = cpu
+    ex[].load.store[ordering=Ordering.relaxed](((ex[]._now // 1_000_000) << _LOAD_STAMP) | (busy << 1))
+    ex[].load_from = ex[]._now
+    ex[].load_waits = 0
+    ex[].load_due = ex[]._now + ex[].load_every
+    ex[].load_fn(ex[].load_arg, busy)
+
+
+def executor_load(ex: ExecPtr, now_ns: Int, fresh_ns: Int) -> Int:
+    """How busy `ex` is, in parts in a thousand, read from any thread while its memory
+    is alive: its last window's figure while that is no older than `fresh_ns` (by
+    `now_ns`, the reader's clock: every worker's stays within microseconds of the
+    system's); after that 0 if it is asleep, and 1000 if it is not: an executor that
+    has not come round to publishing for that long is in the middle of a long turn,
+    or is not measured at all."""
+    var v = ex[].load.load[ordering=Ordering.relaxed]()
+    if now_ns // 1_000_000 - (v >> _LOAD_STAMP) <= fresh_ns // 1_000_000:
+        return (v & _LOAD_BUSY) >> 1
+    return 0 if (v & _LOAD_ASLEEP) != 0 else 1000
 
 
 comptime WIND_DOWN_RESUMES = 4096
