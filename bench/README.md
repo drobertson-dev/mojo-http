@@ -4687,3 +4687,47 @@ All twelve runs finished without errors. Throughput rose 47.0% and server
 CPU time per response fell 31.9%. Request p99 fell 50.1%. These local
 measurements use fewer server CPUs and a different processor from the
 published Arena runs.
+
+## POST JSON on four logical CPUs
+
+On 21 December 2026 we compared three library revisions on one Ryzen 7
+9800X3D under WSL2. The server used CPUs 0–3 and the client used CPUs
+4–15 with eight threads. All three builds used the same pinned 1.3
+compiler and server application. `9710545` is the original 1.3 checkout.
+`bc81fb0` includes the earlier buffer and routing changes. `94a4e94`
+adds the new `JsonDocument` implementation.
+
+The client draws from 4,096 generated requests. For every request the
+handler parses the whole document, reverses each array, rotates it by the
+number in the URL and writes the document back. We used HTTP Arena
+`3433ebf3` and gcannon v0.16.1 over loopback at MTU 1,500.
+Each server started fresh. The client ran for 15 seconds to warm it up
+and then measured another 15 seconds with 4,096 connections, one request
+in flight per connection and up to 25 requests on each.
+
+```sh
+gcannon http://localhost:8080 --raw-dir /requests/json --seed 2026 -c 4096 -t 8 -d 15s -p 1 -r 25
+```
+
+The table shows the three builds with the pinned compiler from a larger
+comparison in their original order. The second round reversed the order.
+Rates use completed responses divided by the client duration. Server CPU
+time comes from the container's cgroup around that client run, including
+startup and shutdown of the load generator. Divide by completions for CPU
+time per response.
+
+| Round | Revision | Completed | Requests/s | p99 (ms) | Server CPU (µs) | Checked |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | `9710545` | 657,556 | 43,837.1 | 255.00 | 58,314,918 | 136 |
+| 1 | `bc81fb0` | 657,627 | 43,841.8 | 260.60 | 58,382,822 | 148 |
+| 1 | `94a4e94` | 913,387 | 60,892.5 | 194.50 | 57,140,123 | 201 |
+| 2 | `94a4e94` | 912,433 | 60,828.9 | 195.20 | 57,218,482 | 205 |
+| 2 | `bc81fb0` | 676,076 | 45,071.7 | 247.50 | 58,397,578 | 148 |
+| 2 | `9710545` | 661,340 | 44,089.3 | 257.60 | 58,334,292 | 145 |
+
+All 4,478,419 completed responses had a 2xx status. The live JSON checker
+verified 983 sampled results with no mismatches or checker errors. Against
+`bc81fb0`, throughput rose 36.9%, server CPU per response fell 28.5% and
+p99 fell 23.3%. Against `9710545`, throughput rose 38.4%, server CPU per
+response fell 29.2% and p99 fell 24.0%. These are geometric means of the
+two paired ratios on this machine.
