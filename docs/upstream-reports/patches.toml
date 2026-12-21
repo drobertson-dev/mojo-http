@@ -10,6 +10,9 @@
 "0024" = "Python bindings that work under a free-threaded CPython"
 "0077" = "The `--align-functions` build option"
 "0078" = "`async` and `await` written plainly, without the experimental warning"
+"0080" = "Keep constant aggregates and temporaries used only on exit out of coroutine frames"
+"0081" = "Pass large aggregate arguments in memory to avoid copying a whole record across a call"
+"0082" = "Use LLVM memcpy for host copies so fixed sizes can be inlined and variable sizes can use the platform implementation"
 "linux-0001" = "Linux: an external sanitizer runtime is linked first"
 
 # Faults of the release that the nightly no longer has, with no report.
