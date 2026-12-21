@@ -221,8 +221,15 @@ def test_deflate_round_trips() raises:
     mixed.extend(lcg_bytes(20_000, 11))
     mixed.extend(words(20_000, 9))  # a match far back
     inputs.append(mixed^)
+    # End a literal run around the block boundary, then repeat a long
+    # prefix from almost a full window back in the next block.
+    for n in [16380, 16381, 16382, 16383, 16384]:
+        inputs.append(lcg_bytes(n, 23))
+    var far = lcg_bytes(32767, 37)
+    far.extend(lcg_bytes(257, 37))
+    inputs.append(far^)
     var inf = Inflater()
-    for level in [1, 4, 6, 9]:
+    for level in [1, 2, 4, 6, 9]:
         var d = Deflater(level)  # one encoder for every input: its tables are reused
         for k in range(len(inputs)):
             ref data = inputs[k]

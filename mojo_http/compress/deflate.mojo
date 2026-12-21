@@ -487,6 +487,17 @@ struct Deflater(Movable):
         var best = floor
         var cand = first
         var chain = max_chain
+        if floor == 0:
+            # The first candidate needs a common prefix, with no previous
+            # match length to beat. Compare the word directly.
+            if cand < g0 or g - cand >= self.reach:
+                return 0
+            best = _match_len(src + (cand - g0), src + pos, limit)
+            dist = g - cand
+            if best >= self.nice or best == limit:
+                return best
+            cand = Int(self.prev.unsafe_ptr()[unsafe_offset=cand & _WMASK]) - 1
+            chain -= 1
         while cand >= g0 and g - cand < self.reach and chain > 0:
             var cp = src + (cand - g0)
             if byte_at(cp + best) == byte_at(src + pos + best):
@@ -546,6 +557,11 @@ struct Deflater(Movable):
                 pos += 1
             else:
                 var first = self._insert(src, g0, pos)
+                # Stay on the literal path while each chain is empty.
+                while first < g0 and pos + _MIN_MATCH < n and self.nsyms < _BLOCK_SYMBOLS - 4:
+                    self._literal(byte_at(src + pos))
+                    pos += 1
+                    first = self._insert(src, g0, pos)
                 var dist = 0
                 var len = self._longest(src, g0, pos, n, first, dist, self.max_chain)
                 if len >= _MIN_MATCH and self.lazy and len < self.nice and pos + 1 + _MIN_MATCH <= n:
@@ -893,15 +909,17 @@ struct Deflater(Movable):
             if dist == 0:
                 _put_wide(acc, held, dst, lc[unsafe_offset=s], ll[unsafe_offset=s])
             else:
-                # A code and its extra bits in one put (20 bits at most for a
-                # length, 28 for a distance): no branch on whether there are any.
+                # Under eight bits are pending. The length (up to 20 bits)
+                # and distance (up to 28) fit together in one store.
                 var len = s & 0xFFFF
                 var c = len_code[unsafe_offset=len]
                 var cl = ll[unsafe_offset=257 + c]
-                _put_wide(acc, held, dst, lc[unsafe_offset=257 + c] | ((len - len_base[unsafe_offset=c]) << cl), cl + len_extra[unsafe_offset=c])
+                var length = lc[unsafe_offset=257 + c] | ((len - len_base[unsafe_offset=c]) << cl)
+                var n = cl + len_extra[unsafe_offset=c]
                 var d = self._dist_code(dist)
                 var dn = 5 if fixed else dl[unsafe_offset=d]
-                _put_wide(acc, held, dst, dc_[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << dn), dn + dist_extra[unsafe_offset=d])
+                var delta = dc_[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << dn)
+                _put_wide(acc, held, dst, length | (delta << n), n + dn + dist_extra[unsafe_offset=d])
         _put_wide(acc, held, dst, lc[unsafe_offset=END_BLOCK], ll[unsafe_offset=END_BLOCK])
         w.acc = acc
         w.n = held

@@ -178,6 +178,10 @@ struct QuicServer(Movable):
     """The loop's wait while it waits (rec 0 otherwise): `wake` ends it."""
     var joining: List[RawTask]
     """The application's tasks whose return should wake the loop."""
+    var _input_step: Int
+    """Number of input batches processed on this endpoint. Incremented
+    after receiving the last datagram and before calling the application
+    on any connection."""
     var next_deadline: Int
     var gso: Bool
     """Linux's UDP GSO works here (until the kernel says otherwise)."""
@@ -256,6 +260,7 @@ struct QuicServer(Movable):
         self.executor = src_at(sock.src)[].executor
         self.notify = WaitToken(0, 0, 0)
         self.joining = List[RawTask]()
+        self._input_step = 0
         self.next_deadline = 0
         self.gso = CompilationTarget.is_linux()
         var batch = _BATCH if CompilationTarget.is_linux() else 1
@@ -556,6 +561,7 @@ struct QuicServer(Movable):
                     break  # NO_DATAGRAM, or an error the next wait reports
                 self._datagram(Int(self.recv_buf.unsafe_ptr()), n, Int(self.peer.unsafe_ptr()), now)
                 count += 1
+        self._input_step += 1
         now = monotonic_ns()
         var i = 0
         while i < len(self.conns):
