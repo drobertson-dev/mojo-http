@@ -305,12 +305,13 @@ def run_uneven(config: ServerConfig, run_ms: Int) raises -> Int:
 
 
 def check_moves(config: ServerConfig) raises:
-    var r = run_uneven(config, 1500)
+    var r = run_uneven(config, 2500)
     assert_equal(r & WRONG, 0, "a request went unanswered, or was answered wrongly")
     assert_true((r & MOVED) != 0, "the busy worker handed no connection on")
     assert_true((r & ELSEWHERE) != 0, "no connection was answered by a second worker")
-    # One worker alone answers 3,000 a second at a third of a millisecond each.
-    assert_true((r >> 3) > 1500, String("only ", r >> 3, " requests answered"))
+    # One worker alone answers 3,000 a second at a third of a millisecond each:
+    # 7,500 in this time. With the others' help from half a second in, far more.
+    assert_true((r >> 3) > 9000, String("only ", r >> 3, " requests answered"))
 
 
 def test_a_busy_worker_hands_connections_to_idle_ones() raises:
@@ -361,7 +362,7 @@ def test_places_under_a_limit_move_with_the_connections() raises:
     var server = start_server(config)
     var stopping = new_flag()
     var rt = Runtime()
-    var r = rt.block_on(uneven(server.port(), 1000, 0, 0, stopping, FEW))
+    var r = rt.block_on(uneven(server.port(), 2000, 0, 0, stopping, FEW))
     var moved = server.stats().moved
     var open = rt.block_on(fill(server.port(), Int(Pointer(to=server)), WORKERS * FEW))
     server.stop()
@@ -382,7 +383,9 @@ def test_off_every_connection_stays_where_it_was_accepted() raises:
 def check_ends(how: Int, io_uring: Bool) raises:
     """The server is stopped, or shut down, while a worker is handing connections on:
     it stops, and nothing is answered wrongly before it has."""
-    for run_ms in [120, 180, 240, 300, 400]:
+    # (A worker looks at the others every quarter of a second, counts for one window
+    # and hands on during the next: connections are moving from half a second in.)
+    for run_ms in [1100, 1300, 1500]:
         var config = ServerConfig.default()
         config.io_uring = io_uring
         var server = start_server(config)

@@ -30,6 +30,9 @@ with what it finds there, is in `lifecycle.mojo`.
   all go, shared out between them; with the others nearly as busy, hardly any. Then
   it counts again before it hands on more, so that each round starts from what the
   last one left.
+- **When.** A worker hands connections on only when it has been busy for most of two
+  windows running (the one it counts in comes between), is well above the mean of all
+  the workers, and has somewhere to send them.
 - **To whom.** Only to workers a quarter of the scale below it, so workers about as
   busy as each other send each other nothing, and a server with every worker full
   moves none. And only to workers below it by twice what one of its connections
@@ -47,16 +50,25 @@ from mojo_http.runtime.executor import ExecPtr, executor_load
 from mojo_http.runtime.notice import Notice, post_notice
 from .buffer import ByteBuf
 
-comptime BALANCE_WINDOW_NS = 20_000_000
-"""How long a worker measures itself for before it looks at the others."""
-comptime BALANCE_FRESH_NS = 3 * BALANCE_WINDOW_NS
-"""How long a worker's figure stands for it (`executor_load`)."""
+comptime BALANCE_WINDOW_NS = 250_000_000
+"""How long a worker measures itself for before it looks at the others. Long enough
+to hold many requests of any ordinary cost: a window is what one worker's figure is
+compared with another's over, and a request that takes 5 ms is a quarter of a window
+of 20. With windows that short each worker read as idle in one and full in the next,
+by how many such requests happened to fall in it, and the workers handed a thousand
+connections a second back and forth on an even load."""
+comptime BALANCE_FRESH_NS = BALANCE_WINDOW_NS + BALANCE_WINDOW_NS // 2
+"""How long a worker's figure stands for it (`executor_load`): a worker that is
+running publishes one every window."""
 comptime BALANCE_HIGH = 850
 """Parts in a thousand of a window a worker is busy for before it hands any on. (A
 worker with no more than it can do, kept at it without a pause, reads 950 and more:
 the rest is the moments between one completion and the next.)"""
 comptime BALANCE_GAP = 250
 """How far below it another must be to be sent any."""
+comptime BALANCE_ABOVE = BALANCE_GAP // 2
+"""And how far above the mean of all the workers it must be itself: one worker's
+figure a little low in one window is no reason for the rest to send it theirs."""
 
 
 @always_inline

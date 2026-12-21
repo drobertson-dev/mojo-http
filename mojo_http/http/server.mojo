@@ -138,6 +138,7 @@ from .app import (
     _resolve,
 )
 from .balance import (
+    BALANCE_ABOVE,
     BALANCE_GAP,
     BALANCE_HIGH,
     balance_post,
@@ -2266,7 +2267,7 @@ def balance_look(ctx: Int, busy: Int):
         var mean = balance_survey(
             cx[].balance, cx[].worker, busy, gap, exec_at(cx[].executor)[].now(), cx[].shed_to
         )
-        if len(cx[].shed_to) > 0:
+        if len(cx[].shed_to) > 0 and busy - mean >= BALANCE_ABOVE:
             if cx[].counted:
                 # (To the nearest, and one at least: a worker with a few connections,
                 # each of them much work, hands one on.)
