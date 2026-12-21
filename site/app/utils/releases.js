@@ -1,14 +1,15 @@
 import { releases, github } from '../generated/navigation.json'
 
 const highlights = {
-  unreleased: {
-    title: 'Built on Mojo 1.3.0; cheaper HTTP/3 and JSON; forms read as Starlette reads them',
+  '0.0.11': {
+    title: 'Faster HTTP/2, HTTP/3 and gRPC, on Mojo 1.3.0',
     points: [
-      "The toolchain is Mojo 1.3.0 with this project's patches: 28 of the 78 it carried on 1.2.0 are no longer needed.",
-      "HTTP/3 requests cost 40% less of the server's own CPU: header values decoded once, responses written in one piece, QUIC's in-order fast paths.",
-      'JSON documents cost 28% less CPU a request: strings without escapes copied as they came, one parse loop, floats written in place.',
-      'read_form reads a whole form in a plain handler, and urlencoded forms keep to Starlette\'s limits.',
+      'HTTP/2 and gRPC serve 23% to 46% more requests a second than 0.0.9 in our four-CPU comparison, and HTTP/3 49% to 59% more.',
+      'A busy worker hands plain HTTP/1.1 connections to workers that have time, so a few heavy clients no longer hold up one CPU.',
+      'JSON documents parse and write with less CPU, and read_form reads a whole form in a plain handler.',
+      'The toolchain is Mojo 1.3.0 with 54 patches: 28 of the 78 it carried on 1.2.0 are no longer needed.',
     ],
+    guide: ['Workers and CPUs', '/docs/deploying#workers-and-cpus'],
   },
   '0.0.10': {
     title: 'Fixed memory budgets for large applications',

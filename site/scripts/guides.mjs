@@ -200,7 +200,7 @@ function guideText(g) {
   if (g.slug !== 'measurements') return text
   const sections = text.split(/(?=^## )/m)
   const selected = sections.filter((s) =>
-    /^## (The ASGI bridge|WebSockets in the bridge|Workers pinned|The fixed-rate profiles|0\.0\.5 against 0\.0\.6|What a held connection keeps|HTTP\/3: what the client pays)/.test(
+    /^## (The ASGI bridge|WebSockets in the bridge|Workers pinned|The fixed-rate profiles|0\.0\.5 against 0\.0\.6|What a held connection keeps|HTTP\/3: what the client pays|JSON on Mojo 1\.3|POST JSON on four|HTTP\/2 on four|Uneven load on eight|Every scored load)/.test(
       s,
     ),
   )

@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.0.11 (2026-12-22)
 
-### Built on Mojo 1.3.0; cheaper HTTP/3 and JSON; forms read as Starlette reads them
+### Built on Mojo 1.3.0; HTTP/2, HTTP/3 and gRPC a quarter to a half faster; busy workers share their connections
 
 - **The toolchain is Mojo 1.3.0 with this project's patches** (it was
   1.2.0). Of the 78 patches on 1.2.0, 28 are gone, because 1.3.0 does what
@@ -11,8 +11,8 @@
   judged, and its notes list them). The library, its tests and the examples
   follow 1.3.0's standard library; what the library offers is unchanged.
   `mojo --version` prints the release it is built from.
-- **Three more patches make compiled code cheaper**
-  ([measurements](toolchain/NOTES.md#code-generation-on-mojo-130)). A
+- **Three more patches make compiled code cheaper** ([the toolchain's
+  page](toolchain/README.md) lists them, its notes have the figures). A
   suspended task no longer keeps constants, or values used only on the way
   out, in its frame. A call hands a large structure over by its address
   instead of copying it in and out. A copy of memory uses the C library's
@@ -37,6 +37,11 @@
 - **A program the toolchain builds loads four libraries, not three**:
   `libLLVMSupport.so` is beside the other three in the toolchain's `lib/`,
   and the wheel carries it.
+- **HTTP/2, gRPC and HTTP/3 serve more requests with less CPU.** Against
+  0.0.9, on four CPUs: 23% to 46% more on HTTP/2, 35% to 43% on gRPC, and
+  49% to 59% on HTTP/3 (two CPUs); HTTP/1.1 and WebSockets are about where
+  they were ([every load](bench/README.md#every-scored-load-against-009-2026-12-21)).
+  The next items say what changed.
 - **The router matches the current request.** It indexes registered
   patterns and records parameters as it matches. HTTP/2 and HTTP/3
   decode each literal and encode response headers from the current

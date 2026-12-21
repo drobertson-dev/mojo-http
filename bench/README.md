@@ -4836,3 +4836,57 @@ elsewhere. Rates differ by half a percent or less at 512 connections and
 more. At 16 connections two runs of one revision differ by more than the
 revisions do. Over one of these runs of about fifteen seconds the server
 moved 11 connections at 16 and none at 64, 512 or 4,096.
+
+## Every scored load against 0.0.9 (2026-12-21)
+
+The build of 0.0.11 against the release HttpArena last measured, 0.0.9, and
+against Plod at the revision its board had on 20 December, on every load the
+board scores by throughput. All three are Arena images with their default
+settings, on one Ryzen 7 9800X3D under WSL2: the server on CPUs 0 to 3 (0
+and 1 for HTTP/3), the load generator on 4 to 15, a loopback with Arena's
+1500-byte MTU. Each figure is the mean of two runs of 7 seconds after 2 of
+warming up, from two rounds in opposite orders; a build got a fresh server
+for each family of loads in each round.
+
+| Load | Connections | 0.0.9 (requests/s) | 0.0.11 | Change | CPU a request | Plod |
+|---|---:|---:|---:|---:|---:|---:|
+| `async` | 32,000 | 203,600 | 207,123 | +2% | −1% | 225,388 |
+| `baseline` | 4,096 | 256,784 | 267,524 | +4% | −4% | 265,024 |
+| `baseline-h2` | 256 | 7,066,551 | 8,770,730 | +24% | −19% | 8,445,340 |
+| `baseline-h2` | 1,024 | 7,152,567 | 8,772,849 | +23% | −19% | 8,521,518 |
+| `baseline-h2c` | 256 | 7,242,254 | 8,889,016 | +23% | −19% | 8,858,266 |
+| `baseline-h2c` | 1,024 | 7,312,246 | 9,143,780 | +25% | −20% | 9,024,686 |
+| `baseline-h2c` | 4,096 | 6,697,760 | 8,346,170 | +25% | −20% | 8,402,750 |
+| `baseline-h3` | 64 | 1,480,894 | 2,210,978 | +49% | −33% | 1,922,714 |
+| `echo-ws` | 512 | 259,819 | 261,142 | +1% | −1% | 249,840 |
+| `echo-ws` | 4,096 | 264,482 | 283,836 | +7% | −7% | 270,724 |
+| `echo-ws` | 16,384 | 203,067 | 201,724 | −1% | 0% | 305,884 |
+| `echo-ws-limited` | 512 | 196,690 | 201,334 | +2% | −2% | 191,816 |
+| `echo-ws-limited` | 4,096 | 210,610 | 212,227 | +1% | −1% | 205,379 |
+| `echo-ws-pipeline` | 512 | 4,042,144 | 4,143,353 | +3% | −3% | 3,858,318 |
+| `echo-ws-pipeline` | 4,096 | 4,155,567 | 4,198,170 | +1% | −1% | 3,951,903 |
+| `echo-ws-pipeline` | 16,384 | 3,331,204 | 3,212,874 | −4% | +3% | 4,568,652 |
+| `json-comp` | 4,096 | 110,730 | 112,628 | +2% | −2% | 110,783 |
+| `json-comp` | 16,384 | 106,388 | 109,360 | +3% | −4% | 116,705 |
+| `json-h2c` | 1,024 | 1,415,112 | 1,927,584 | +36% | −27% | 1,282,242 |
+| `json-h2c` | 4,096 | 1,379,030 | 1,843,758 | +34% | −26% | 1,236,123 |
+| `json-tls` | 4,096 | 211,386 | 219,149 | +4% | −4% | 186,886 |
+| `limited-conn` | 4,096 | 236,488 | 233,284 | −1% | +1% | 224,100 |
+| `static-h2` | 256 | 512,910 | 687,682 | +34% | −25% | 628,259 |
+| `static-h2` | 1,024 | 457,473 | 668,180 | +46% | −31% | 610,891 |
+| `static-h3` | 64 | 167,169 | 265,119 | +59% | −39% | 152,510 |
+| `unary-grpc` | 256 | 4,121,126 | 5,879,856 | +43% | −32% | 4,688,784 |
+| `unary-grpc` | 1,024 | 4,146,394 | 5,774,474 | +39% | −29% | 4,612,689 |
+| `unary-grpc-tls` | 256 | 4,045,844 | 5,652,219 | +40% | −32% | 4,631,744 |
+| `unary-grpc-tls` | 1,024 | 4,001,377 | 5,401,188 | +35% | −28% | 4,468,921 |
+
+A build's two runs are mostly within 5% of each other, but not always:
+0.0.9's were 20% apart on `static-h3`, and 7 to 14% on `baseline` and on
+`echo-ws` and `echo-ws-pipeline` at 4,096. So a change of a few percent here
+is no change: that is `async`, `baseline`, `json-comp`, `json-tls`,
+`limited-conn` and all the WebSocket loads. Plod leads clearly on `echo-ws`
+and `echo-ws-pipeline` at 16,384 connections, which this release leaves as
+they were.
+
+The board's own machine has 64 workers and older cores with less cache, so
+these shares do not carry over as they are.
