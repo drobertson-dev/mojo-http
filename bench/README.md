@@ -4687,3 +4687,72 @@ All twelve runs finished without errors. Throughput rose 47.0% and server
 CPU time per response fell 31.9%. Request p99 fell 50.1%. These local
 measurements use fewer server CPUs and a different processor from the
 published Arena runs.
+
+## Uneven load on eight workers
+
+On 21 December 2026 we measured what a server does when a few of its
+connections carry all the traffic and they are all two workers' (see
+[Workers and CPUs](../docs/DEPLOYING.md#workers-and-cpus)). The load is
+HTTP Arena's uneven-con at an eighth of its size: 8,000 keep-alive
+connections send the baseline GET in a closed loop for a ten-second window,
+the even one. The generator (gcannon 0.16.1, `--skew-keep 2`) then reads
+which of the server's CPUs answers each connection. The connections of all
+but two CPUs go quiet, and a set number stay busy on those two, half on
+each. Ten seconds later it measures the same window again, the skewed one.
+
+The server ran on CPUs 0–7 of a Ryzen 7 9800X3D under WSL2 with eight
+workers, the generator on CPUs 8–15 with eight threads, over loopback in
+the server's network namespace. `bc81fb0` keeps every connection on the
+worker that accepted it. `bc7b18f` hands connections from a busy worker to
+idle ones. Both were built with the pinned compiler and ran the Arena
+application with default settings. Server CPU is the container's over each
+window. Each row is a fresh server.
+
+| Busy connections | Revision | Even window (req/s) | Skewed window (req/s) | Server CPU, skewed | p99, skewed (µs) |
+|---:|---|---:|---:|---:|---:|
+| 64 | `bc81fb0` | 1,307,608 | 146,937 | 199% | 640 |
+| 64 | `bc7b18f` | 1,136,550 | 838,856 | 717% | 164 |
+| 64 | `bc7b18f` | 1,298,421 | 1,274,243 | 782% | 119 |
+| 256 | `bc81fb0` | 1,295,533 | 172,172 | 195% | 2,098 |
+| 256 | `bc7b18f` | 1,281,518 | 1,398,638 | 795% | 364 |
+| 256 | `bc7b18f` | 1,286,819 | 1,395,073 | 793% | 616 |
+| 1,024 | `bc81fb0` | 1,292,502 | 171,956 | 191% | 8,003 |
+| 1,024 | `bc81fb0` | 1,282,401 | 179,232 | 189% | 7,857 |
+| 1,024 | `bc7b18f` | 1,296,660 | 1,418,826 | 796% | 1,959 |
+| 1,024 | `bc7b18f` | 1,279,378 | 1,414,914 | 790% | 2,091 |
+
+Every run finished without a failed request or a reconnect, and the server
+closed no busy connection. Without the hand-off two workers answer
+everything and six sleep. With it all eight work: 5.7 to 8.7 times the
+requests with 64 busy connections, and about 8 times with 256 or 1,024,
+where the skewed window is a little faster than the even one because fewer
+connections share each worker. The first run with 64 connections began
+while another process on the machine was reading the disk, which is why
+its even window is low. With 64 connections each worker ends up with about
+eight, and how evenly they fall varies from run to run. In every run the
+idle timeout (five seconds by default) closed the quiet connections, with
+either revision.
+
+On even loads the hand-off has nothing to do, and should cost nothing. The
+table gives user-space instructions per request for the same two revisions
+on Arena's baseline and compressed-JSON loads, eight workers, two runs
+each, with the request rates beside them.
+
+| Load | Connections | `bc81fb0` instructions | `bc7b18f` instructions | `bc81fb0` req/s | `bc7b18f` req/s |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 16 | 5,790 and 5,986 | 5,926 and 6,080 | 171,655 and 165,832 | 162,604 and 164,031 |
+| Baseline | 512 | 5,536 and 5,513 | 5,508 and 5,518 | 1,391,538 and 1,387,456 | 1,386,545 and 1,367,330 |
+| Baseline | 4,096 | 5,551 and 5,548 | 5,586 and 5,571 | 1,359,354 and 1,370,299 | 1,351,679 and 1,355,322 |
+| JSON, compressed | 4,096 | 210,147 and 210,482 | 210,639 and 209,549 | 281,106 and 275,688 | 278,233 and 276,321 |
+
+Instructions differ by 2% at 16 connections and by half a percent or less
+elsewhere. At 512 connections and more the rates of `bc7b18f` are lower by
+0.4% to 0.9% here, and by 0.1% to 0.5% in two earlier rounds of the same
+comparison. Two runs of one revision differ by as much on this machine,
+which other work shared, but the difference was on the same side every
+time: a cost of about half a percent is not ruled out. At 16 connections
+two runs of one revision differ by more than the revisions do. Over one of
+these runs of about fifteen seconds the server moved 7 connections at 16,
+10 at 64 and 455 at 512: the kernel does not spread a few hundred
+connections exactly evenly, and the workers settle the difference between
+them.
