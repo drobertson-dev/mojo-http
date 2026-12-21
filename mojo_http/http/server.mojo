@@ -76,7 +76,7 @@ from mojo_http.h3.server import (
 from mojo_http.quic.server import serve_quic
 from .shared import shared_bytes
 from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
-from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
+from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, adopt_connection, unbind_unix, unix_path
 from mojo_http.net.transport import (
     LINGER_BYTES,
     LINGER_NS,
@@ -136,6 +136,15 @@ from .app import (
     _no_head_hook,
     _on_response,
     _resolve,
+)
+from .balance import (
+    BALANCE_HIGH,
+    balance_post,
+    balance_survey,
+    moved_at,
+    moved_drop,
+    moved_free,
+    moved_new,
 )
 from .buffer import ByteBuf
 from .parser import (
@@ -345,6 +354,13 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
     the container: other processes, and this one's memory that is nobody's buffer. So is
     the automatic one for what an application comes to hold after the first connection:
     one that grows far past what it started with is given a budget in bytes."""
+    var balance_workers: Bool
+    """A worker that is busy nearly all the time while others are not hands some of its
+    connections on to them (the default; `http/balance.mojo`): plain HTTP/1.1
+    connections, each as a request of its begins, with nothing of an earlier one left
+    to send. The kernel spreads connections evenly between the workers; this is for
+    when what they ask for is not even. Off, a connection stays with the worker that
+    accepted it, as one over TLS or HTTP/2 does either way."""
 
     @staticmethod
     def default() -> Self:
@@ -374,6 +390,7 @@ struct ServerConfig(ImplicitlyCopyable, TrivialRegisterPassable):
             10_000,
             True,
             0,
+            True,
         )
 
     @staticmethod
@@ -412,12 +429,14 @@ struct _Stats(Movable):
     var s4xx: Atomic[Int]
     var s5xx: Atomic[Int]
     var shed: Atomic[Int]
-    var _pad: Array[Int, 5]
+    var moved: Atomic[Int]
+    var _pad: Array[Int, 4]
 
     def __init__(out self):
         comptime assert size_of[Self]() == 128, "_Stats is padded to 128 bytes"
-        self._pad = Array[Int, 5](fill=0)
+        self._pad = Array[Int, 4](fill=0)
         self.shed = Atomic[Int](0)
+        self.moved = Atomic[Int](0)
         self.accepted = Atomic[Int](0)
         self.closed = Atomic[Int](0)
         self.requests = Atomic[Int](0)
@@ -460,12 +479,15 @@ struct ServerStats(ImplicitlyCopyable, Writable):
     """Complete responses by status class."""
     var shed: Int
     """Connections closed to keep within the memory budget (`ServerConfig.memory_budget`)."""
+    var moved: Int
+    """Connections a busy worker handed to one with time for them (`ServerConfig.balance_workers`)."""
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
             "connections=", self.connections, " accepted=", self.accepted, " requests=", self.requests,
             " 2xx=", self.s2xx, " 3xx=", self.s3xx, " 4xx=", self.s4xx, " 5xx=", self.s5xx,
             " aborted=", self.aborted, " body_bytes=", self.body_bytes, " shed=", self.shed,
+            " moved=", self.moved,
         )
 
 
@@ -549,7 +571,28 @@ struct ServerCtx(Movable):
     var stats: Int
     """This worker's `_Stats` (owned by `_ServeArgs`)."""
     var conn_cap: Int
-    """This worker's share of max_connections (0: no limit)."""
+    """This worker's share of max_connections, while `capped`. A connection handed to
+    another worker takes its place with it (`Moved.slot`), so the shares move as the
+    connections do and add up to the limit as before."""
+    var capped: Bool
+    """`max_connections` is set."""
+    var balance: Int
+    """The server's `Balance` (`balance.mojo`) while this worker hands connections on
+    and takes them, else 0: one worker, TLS, or `balance_workers` off."""
+    var worker: Int
+    var shedding: Bool
+    """The last window found this worker busy and others not (`balance_look`):
+    connections that begin a request are counted, and handed on while `shed_left`."""
+    var shed_left: Int
+    """How many more to hand on before the next look."""
+    var shed_to: List[Int]
+    """To which workers, in turn (`shed_next`)."""
+    var shed_next: Int
+    var active: Int
+    """Connections that began a request since the last look (`Conn.window`)."""
+    var window: Int
+    var adopt_task: RawTask
+    """The task that takes connections other workers hand this one (rec 0 if none)."""
     var slot_wait: WaitToken
     """The accept loop waiting for a connection to close (at the cap)."""
     var pending: Int
@@ -619,6 +662,16 @@ struct ServerCtx(Movable):
         self.client_cert = no_client_certificate
         self.stats = 0
         self.conn_cap = 0
+        self.capped = False
+        self.balance = 0
+        self.worker = 0
+        self.shedding = False
+        self.shed_left = 0
+        self.shed_to = List[Int]()
+        self.shed_next = 0
+        self.active = 0
+        self.window = 1
+        self.adopt_task = RawTask(0, 0)
         self.slot_wait = WaitToken(0, 0, 0)
         self.pending = 0
         self.background = List[RawTask]()
@@ -655,6 +708,11 @@ comptime S_WS_CLOSE = 13
 comptime S_HANDLER = 14
 """An async handler runs in the connection's own task: `_serve_conn`
 awaits it."""
+comptime S_LEAVE = 15
+"""The connection is being handed to another worker (`_shed_step`): its receive in
+flight has been cancelled, and it waits here for that to end (`_in_leave`)."""
+comptime S_MOVED = 16
+"""It has gone (`Conn.moved`): this task has only to finish."""
 
 comptime EXT_WEBSOCKET = 1
 """`Conn.ext_connect`: an extended CONNECT with `:protocol websocket`."""
@@ -860,6 +918,11 @@ struct Conn(Movable):
     """A synchronous handler called from one that runs as a task (a
     middleware that waits, around it) registered a producer
     (`Response.stream`): that task is to await it (`produce_registered`)."""
+    var window: Int
+    """The worker's `window` when this connection was last counted as active."""
+    var moved: Int
+    """The connection's `Moved` record once it has left for another worker (S_MOVED),
+    which its task hands on as it ends (`_conn_free`); else 0."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx_state: Int):
         self.src = src
@@ -947,6 +1010,8 @@ struct Conn(Movable):
         self.zcrc = 0
         self.zsize = 0
         self.ws = 0
+        self.window = 0
+        self.moved = 0
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -2173,8 +2238,166 @@ def _linger(c: ConnPtr):
     c[].state = S_LINGER
 
 
+# --------------------------------------------------------------------------
+# Handing a connection to another worker (`balance.mojo`)
+# --------------------------------------------------------------------------
+
+
+def balance_look(ctx: Int, busy: Int):
+    """The executor's hook at the end of each of its windows (`measure_load`), `busy`
+    the parts in a thousand of the window this worker was not asleep for. Busy for
+    nearly all of it, with other workers well below: the connections that begin a
+    request during the next window are counted, and at the look after that as many of
+    them as put this worker above the mean of all are to be handed on, as their next
+    requests begin. Whenever a look finds it otherwise, nothing more goes."""
+    var cx = _ctx(ctx)
+    if busy >= BALANCE_HIGH and not cx[].draining:
+        var mean = balance_survey(cx[].balance, cx[].worker, busy, exec_at(cx[].executor)[].now(), cx[].shed_to)
+        if len(cx[].shed_to) > 0:
+            # (Rounded up: a worker with few connections, each of them much work, hands
+            # one on where its share came to less than one.)
+            cx[].shed_left = (cx[].active * (busy - mean) + busy - 1) // busy if cx[].shedding else 0
+            cx[].shedding = True
+            cx[].active = 0
+            cx[].window += 1
+            return
+    cx[].shedding = False
+    cx[].shed_left = 0
+    cx[].shed_to.clear()
+
+
+@no_inline
+def _shed_step(c: ConnPtr):
+    """S_HEAD, the first bytes of a request just read, on a worker that is handing
+    connections on (`ServerCtx.shedding`): the connection is counted, and if some are
+    still to go and this one can, it starts to.
+
+    One can when its socket is all there is to it: plain HTTP/1.1 (no TLS session,
+    no HTTP/2 preface still possible, no WebSocket), nothing of an earlier response
+    unsent here or in the worker's ring, its input not ended. Then the descriptor,
+    the bytes received and not yet parsed, and a few facts about the connection
+    (`Moved`) are everything its next worker needs; this worker frees the rest."""
+    var cx = _ctx(c[].ctx)
+    if c[].window != cx[].window:
+        c[].window = cx[].window
+        cx[].active += 1
+    if cx[].shed_left <= 0:
+        return
+    if (
+        c[].tx_state != 0 or c[].tls != 0 or cx[].tx_config != 0 or c[].h2_probe or c[].ws != 0 or c[].h2 != 0
+        or c[].out.readable() > 0 or c[].peer_eof or c[].shut
+    ):
+        return
+    var ex = exec_at(cx[].executor)
+    if not ex[].io.can_release(c[].src) or not ex[].io.release_begin(c[].src):
+        return
+    cx[].shed_left -= 1
+    c[].state = S_LEAVE
+
+
+def _stay(c: ConnPtr):
+    """S_LEAVE, and the connection is not to go after all: it waits for the rest of
+    its request's head here, as it did."""
+    exec_at(_ctx(c[].ctx)[].executor)[].io.release_cancel(c[].src)
+    c[].state = S_HEAD
+
+
+@no_inline
+def _in_leave(c: ConnPtr) -> Int:
+    """S_LEAVE: wait until the kernel delivers nothing more of this connection to this
+    worker (its receive in the ring has ended; an epoll source has none), then take
+    its descriptor out and make its record. It stays instead if the worker is
+    shutting down or has no one left to send it to, or if its input ended while it
+    waited: what is left of it is then this worker's to answer and close."""
+    var cx = _ctx(c[].ctx)
+    var ex = exec_at(cx[].executor)
+    var s = src_at(c[].src)
+    if cx[].draining or len(cx[].shed_to) == 0 or s[].rx_end != 1 or s[].hup or s[].err:
+        _stay(c)
+        return _RUN_ON
+    if not ex[].io.released(c[].src):
+        var r = io_begin_wait[False](c[].src, c[].deadline)
+        if r != IO_PENDING:
+            _on_wait_failure(c, r)
+            return _RUN_ON
+        return IO_PENDING
+    var left = c[].inbuf.readable()
+    var queued = ex[].io.uring_queued(c[].src) if s[].uring else 0
+    var m = moved_new(-1, s[].peer, s[].peer6, left + queued)
+    var mv = moved_at(m)
+    if left > 0:
+        mv[].input.append(c[].inbuf.read_ptr(), left)
+        c[].inbuf.consume(left)
+    mv[].fd = ex[].io.release(c[].src, mv[].input)
+    mv[].requests = c[].requests
+    mv[].waited = max(_now_ns(c) - c[].head_since, 0)
+    mv[].alt_svc_sent = c[].alt_svc_sent
+    c[].moved = m
+    c[].state = S_MOVED
+    return _RUN_ON
+
+
+def _send_on(ctx: Int, moved: Int):
+    """A connection that has left its task here goes to the next of the workers this
+    one is handing on to; if that one takes none (it is stopping), it is this
+    worker's again."""
+    var cx = _ctx(ctx)
+    var n = len(cx[].shed_to)
+    if n > 0:
+        var to = cx[].shed_to[cx[].shed_next % n]
+        cx[].shed_next += 1
+        if balance_post(cx[].balance, to, moved):
+            _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].moved, 1)
+            return
+    conn_adopt(ctx, moved)
+
+
+def conn_adopt(ctx: Int, moved: Int):
+    """The connection `moved` becomes this worker's: registered with it, counted, and
+    served by a task of its own from the bytes that came with it. While the worker
+    shuts down one with no request begun is closed, as its idle connections are."""
+    var cx = _ctx(ctx)
+    var m = moved_at(moved)
+    if cx[].draining and m[].input.readable() == 0:
+        moved_drop(moved)
+        return
+    var stream = adopt_connection(m[].fd, cx[].executor)
+    if not stream.is_valid():
+        moved_free(moved)  # (its socket is closed)
+        return
+    var s = src_at(stream.src)
+    s[].peer = m[].peer
+    s[].peer6 = m[].peer6
+    cx[].connections += 1
+    cx[].holders += 1
+    if m[].slot:
+        cx[].conn_cap += 1
+    spawn(_serve_conn(stream.src, stream.gen, ctx, moved)).detach()
+
+
+@no_inline
+def _conn_arrive(c: ConnPtr, moved: Int):
+    """A connection another worker handed on begins here where it left off there: an
+    HTTP/1.1 connection past its first request, with what was received of the next."""
+    var cx = _ctx(c[].ctx)
+    var m = moved_at(moved)
+    c[].h2_probe = False
+    c[].requests = m[].requests
+    c[].alt_svc_sent = m[].alt_svc_sent
+    var n = m[].input.readable()
+    if n > 0:
+        conn_borrow_input(c, n)
+        c[].inbuf.append(m[].input.read_ptr(), n)
+        c[].request_started = True
+        c[].head_since = _now_ns(c) - m[].waited
+        c[].deadline = deadline_after(c[].head_since, cx[].request_ns)
+    moved_free(moved)
+
+
 def _on_wait_failure(c: ConnPtr, code: Int):
     """A wait ended by timeout, cancellation or an I/O error."""
+    if c[].state == S_LEAVE:
+        _stay(c)  # it ends here, as the connection it was: one waiting for a request's head
     if c[].state == S_STREAM_WAIT or c[].state == S_TASK_WAIT:
         # The producer (or handler) task still uses this connection: never
         # abandon it. Cancel it and keep waiting for it to return. (At the front
@@ -2229,6 +2452,8 @@ def _head_wait(c: ConnPtr, cfg: ServerConfig, avail: Int, undecided: Bool) -> In
         c[].request_started = True
         c[].head_since = _now_ns(c)
         c[].deadline = deadline_after(c[].head_since, _ctx(c[].ctx)[].request_ns)
+        if _ctx(c[].ctx)[].shedding:
+            _shed_step(c)  # this worker is behind and others are not: it may go to one
     if r == 0:
         _on_eof(c)  # clean between requests
     elif r < 0:
@@ -2556,6 +2781,10 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
                 c[].state = S_CLOSE
         elif st == S_H2:
             return h2_step(ca, False)  # the preface just arrived
+        elif st == S_LEAVE:
+            r = _in_leave(c)
+        elif st == S_MOVED:
+            return 0  # its socket is another worker's now: nothing to close
         else:
             conn_tx(c)[].close(c[].src, c[].gen, c[].tx_state)
             return 0
@@ -2569,7 +2798,9 @@ def _conn_step(ca: Int, resumed: Bool) -> Int:
 
 
 @no_inline
-def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
+def _conn_new(src: Int, gen: Int, ctx: Int, moved: Int) -> Int:
+    """A connection's record, as its task starts: one just accepted, or (`moved`) one
+    another worker handed on."""
     var cx = _ctx(ctx)
     var tx_state = cx[].tx.open(src, gen, cx[].tx_config)
     var a = alloc(Layout[Conn].single())
@@ -2577,7 +2808,8 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     var addr = Int(a^.unsafe_leak())
     var c = _conn(addr)
     var ex = exec_at(cx[].executor)
-    _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].accepted, 1)
+    if moved == 0:
+        _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].accepted, 1)
     c[].reg = len(cx[].conns)
     cx[].conns.append(addr)
     c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
@@ -2586,6 +2818,8 @@ def _conn_new(src: Int, gen: Int, ctx: Int) -> Int:
     c[].deadline = deadline_after(ex[].now(), cx[].idle_ns)
     if tx_state < 0:
         c[].state = S_CLOSE  # the transport refused the connection
+    if moved != 0:
+        _conn_arrive(c, moved)
     return addr
 
 
@@ -2594,9 +2828,16 @@ def _conn_free(addr: Int):
     var c = _conn(addr)
     var ctx = c[].ctx
     var cx = _ctx(ctx)
+    var moved = c[].moved
     cx[].connections -= 1
     _req_end(addr)
-    _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
+    if moved == 0:
+        _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
+    elif cx[].capped:
+        # Handed to another worker (neither closed nor, there, accepted): under
+        # `max_connections` its place goes with it.
+        cx[].conn_cap -= 1
+        moved_at(moved)[].slot = True
     if cx[].slot_wait.rec != 0 and cx[].connections < cx[].conn_cap:
         _ = exec_at(cx[].executor)[].wake(cx[].slot_wait, WAKE_NOTIFY)
         cx[].slot_wait = WaitToken(0, 0, 0)
@@ -2607,6 +2848,8 @@ def _conn_free(addr: Int):
     conn_return_buffers(c)
     c.unsafe_deinit_pointee()
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
+    if moved != 0:
+        _send_on(ctx, moved)
     if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
         _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
         cx[].watch = WaitToken(0, 0, 0)
@@ -2690,8 +2933,8 @@ def _handler_end(ca: Int, code: Int) -> Int:
     return _conn_step(ca, False)
 
 
-__async def _serve_conn(src: Int, gen: Int, ctx: Int) -> Int:
-    var c = _conn_new(src, gen, ctx)
+__async def _serve_conn(src: Int, gen: Int, ctx: Int, moved: Int) -> Int:
+    var c = _conn_new(src, gen, ctx, moved)
     var code = _conn_step(c, False)
     while code == IO_PENDING or code == _RUN_HANDLER:
         if code == _RUN_HANDLER:
