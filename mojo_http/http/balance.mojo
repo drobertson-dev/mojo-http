@@ -7,8 +7,8 @@ most of the requests, or the expensive ones, and they can all be one worker's. T
 worker falls behind while the rest have nothing to do.
 
 So each worker's executor publishes how busy it is (`Executor.load`: the share of its
-last window it was not asleep), and a worker that has been busy for nearly all of a
-window looks at the others'. If some are well below it, it hands connections on to
+last window it was at work, the kernel's work for it included), and a worker that has
+been busy for nearly all of a window looks at the others'. If some are well below it, it hands connections on to
 them until it is back near the mean: plain HTTP/1.1 connections, each at the start of
 a request and with nothing of an earlier one left to send (`server.mojo`: what is
 taken, when, and what goes with it). The time a worker is busy is what is compared,
@@ -45,8 +45,10 @@ comptime BALANCE_WINDOW_NS = 20_000_000
 """How long a worker measures itself for before it looks at the others."""
 comptime BALANCE_FRESH_NS = 3 * BALANCE_WINDOW_NS
 """How long a worker's figure stands for it (`executor_load`)."""
-comptime BALANCE_HIGH = 900
-"""Parts in a thousand of a window a worker is busy for before it hands any on."""
+comptime BALANCE_HIGH = 850
+"""Parts in a thousand of a window a worker is busy for before it hands any on. (A
+worker with no more than it can do, kept at it without a pause, reads 950 and more:
+the rest is the moments between one completion and the next.)"""
 comptime BALANCE_GAP = 250
 """How far below it another must be to be sent any."""
 

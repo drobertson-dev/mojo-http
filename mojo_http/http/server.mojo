@@ -2245,7 +2245,7 @@ def _linger(c: ConnPtr):
 
 def balance_look(ctx: Int, busy: Int):
     """The executor's hook at the end of each of its windows (`measure_load`), `busy`
-    the parts in a thousand of the window this worker was not asleep for. Busy for
+    the parts in a thousand of the window this worker was at work for. Busy for
     nearly all of it, with other workers well below: the connections that begin a
     request during the next window are counted, and at the look after that as many of
     them as put this worker above the mean of all are to be handed on, as their next

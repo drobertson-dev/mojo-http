@@ -17,7 +17,7 @@ from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys import align_of, size_of
 
-from mojo_http.platform.clock import WorkerClock, counter_trusted
+from mojo_http.platform.clock import WorkerClock, counter_trusted, thread_cpu_ns
 from mojo_http.platform.tls import current_executor_addr, set_current_executor
 from ._coro import (
     Coroutine,
@@ -236,14 +236,17 @@ struct Executor(Movable):
     var load: Atomic[Int]
     """How busy this executor has been, for any thread to read (`executor_load`): when its
     last window ended, in milliseconds, << 11; the parts in a thousand of that window it
-    was not asleep, << 1; and 1 while it is asleep now. 0 until it is measured."""
+    was at work (`measure_load`), << 1; and 1 while it is asleep now. 0 until it is
+    measured."""
     var load_every: Int
     """The window, in nanoseconds; 0: not measured (`measure_load`)."""
     var load_due: Int
     var load_from: Int
     """When the window in progress ends, and when it began."""
     var slept: Int
-    """How much of it was spent asleep, waiting for I/O or a timer."""
+    """How much of it went by in the loop's waits for I/O or a timer."""
+    var cpu_from: Int
+    """The processor time the thread had used when it began (`thread_cpu_ns`)."""
     var sleep_from: Int
     """When the wait in progress began; 0 while awake."""
     var load_fn: def(Int, Int) thin -> None
@@ -274,6 +277,7 @@ struct Executor(Movable):
         self.load_due = 0
         self.load_from = 0
         self.slept = 0
+        self.cpu_from = 0
         self.sleep_from = 0
         self.load_fn = _no_load
         self.load_arg = 0
@@ -755,11 +759,19 @@ comptime _LOAD_ASLEEP = 1
 def measure_load(ex: ExecPtr, every_ns: Int, hook: def(Int, Int) thin -> None, arg: Int):
     """Have `ex` measure how busy it is (`Executor.load`) over windows of `every_ns`,
     and call `hook(arg, busy)` at the end of each, `busy` the window's parts in a
-    thousand spent not asleep. Called on the executor's own thread. The time is the
-    loop's own: a wait is timed from just before it to the turn that follows, so what
-    the worker does is busy time whether or not its thread had a processor for all of
-    it (one kept waiting for a processor is behind, as one with too much to do is)."""
+    thousand spent at work. Called on the executor's own thread.
+
+    At work is the larger of two shares of the window. One is the time outside the
+    loop's waits (a wait timed from just before it to the turn that follows): a
+    worker that never comes to wait is behind, whether or not its thread had a
+    processor for all of that time. The other is the processor time its thread
+    used, read once a window: a wait is also where the kernel sends what the turn
+    queued and takes in what has arrived, and for a server of small requests that
+    is most of the work there is, done inside the call that the first share counts
+    as waiting. A worker that empties its queue every turn and is kept at that
+    without a pause is as busy as one that never empties it."""
     ex[].load_from = ex[]._now
+    ex[].cpu_from = thread_cpu_ns()
     ex[].slept = 0
     ex[].sleep_from = 0
     ex[].load_due = ex[]._now + every_ns
@@ -795,9 +807,13 @@ def _load_woke(ex: ExecPtr):
 def _load_window(ex: ExecPtr):
     """A window is over: publish it, start the next, tell the hook."""
     var span = ex[]._now - ex[].load_from
+    var cpu = thread_cpu_ns()
     var busy = 1000
     if span > 0:
-        busy = (span - min(ex[].slept, span)) * 1000 // span
+        var awake = (span - min(ex[].slept, span)) * 1000 // span
+        var worked = min((cpu - ex[].cpu_from) * 1000 // span, 1000)
+        busy = max(awake, worked)
+    ex[].cpu_from = cpu
     ex[].load.store[ordering=Ordering.relaxed](((ex[]._now // 1_000_000) << _LOAD_STAMP) | (busy << 1))
     ex[].load_from = ex[]._now
     ex[].slept = 0

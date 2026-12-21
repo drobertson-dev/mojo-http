@@ -81,6 +81,20 @@ def process_cpu_ns() -> Int:
     return ts[0] * 1_000_000_000 + ts[1]
 
 
+comptime _THREAD_CPU = 3 if CompilationTarget.is_linux() else 16
+"""CLOCK_THREAD_CPUTIME_ID."""
+
+
+def thread_cpu_ns() -> Int:
+    """The processor time the calling thread has used, in nanoseconds, what the
+    kernel did on its behalf included: a system call each time, for an occasional
+    look."""
+    var ts = Array[Int, 2](fill=0)
+    if external_call["clock_gettime", c_int](c_int(_THREAD_CPU), ts.unsafe_ptr()) != 0:
+        return 0
+    return ts[0] * 1_000_000_000 + ts[1]
+
+
 comptime _COUNTER = CompilationTarget.is_x86() and CompilationTarget.is_linux()
 """This build can read a counter (`_counter`); whether to is decided as it runs."""
 comptime _SOURCE = "/sys/devices/system/clocksource/clocksource0/current_clocksource"
