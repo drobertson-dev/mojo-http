@@ -24,6 +24,7 @@ import sysconfig
 import threading
 import traceback
 import warnings
+from urllib.parse import unquote
 
 import _mojo_http_asgi as _m
 
