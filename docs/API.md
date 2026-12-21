@@ -204,6 +204,11 @@ def main() raises:
 `array_count()` counts all arrays. Their indexes start at zero in the
 order their closing brackets appear, so nested arrays come before their
 parents. `rotate_array(i, by)` shifts the elements right by `by` places.
+
+A document owns its decoded strings and keys, so you can reuse the
+input buffer as soon as parsing succeeds. Rearranging an array leaves
+the indexes of its nested arrays unchanged.
+
 The parser preserves object member order and repeated names. It raises
 an error for invalid JSON or more than 64 levels of nesting. Set
 `max_depth` to a smaller value to lower that limit.
