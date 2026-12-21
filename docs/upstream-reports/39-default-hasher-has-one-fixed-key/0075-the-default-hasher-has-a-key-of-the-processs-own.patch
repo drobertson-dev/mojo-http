@@ -1176,10 +1176,10 @@ index 0000000000000000000000000000000000000000..746744c7705b60692f37009e2d28ef4e
 +    TestSuite.discover_tests[__functions_in_module()]().run()
 diff --git a/Mojo/stdlib/test/hashlib/test_default_hasher.mojo b/Mojo/stdlib/test/hashlib/test_default_hasher.mojo
 new file mode 100644
-index 0000000000000000000000000000000000000000..242daa4d800c332558c605f6e2af783ab425558a
+index 0000000000000000000000000000000000000000..f9314a607d9e084bc90f053e269e44449c543135
 --- /dev/null
 +++ b/Mojo/stdlib/test/hashlib/test_default_hasher.mojo
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,125 @@
 +# ===----------------------------------------------------------------------=== #
 +# Copyright (c) 2026, Modular Inc. All rights reserved.
 +#
@@ -1202,6 +1202,15 @@ index 0000000000000000000000000000000000000000..242daa4d800c332558c605f6e2af783a
 +
 +comptime NAME_AT_COMPILE_TIME = hash("name7")
 +comptime NUMBER_AT_COMPILE_TIME = hash(7919)
++
++
++def _name(x0: UInt64) -> String:
++    var x = x0
++    var s = String()
++    for _ in range(8):
++        s += chr(Int(97 + (x % 26)))
++        x //= 26
++    return s
 +
 +
 +def test_explicit_key_gives_a_fixed_value() raises:
@@ -1251,6 +1260,47 @@ index 0000000000000000000000000000000000000000..242daa4d800c332558c605f6e2af783a
 +        return len(x)
 +
 +    assert_equal(takes_plain(d), 1)
++
++
++def test_chosen_names_do_not_share_a_window() raises:
++    # Names chosen so that bits 12 to 17 of their fixed-key hash are zero all
++    # start in one 4,096-slot window of a table hashed with the fixed key.
++    # Under the default hasher one name in 64 does, by chance.
++    comptime wanted = 512
++    var names = List[String](capacity=wanted)
++    var x: UInt64 = 88172645463325252
++    while len(names) < wanted:
++        x ^= x << 13
++        x ^= x >> 7
++        x ^= x << 17
++        var name = _name(x)
++        if (hash[FixedKey](name) & 0x3F000) == 0:
++            names.append(name^)
++
++    var in_window = 0
++    for name in names:
++        if (hash(name) & 0x3F000) == 0:
++            in_window += 1
++    # Expected 8, standard deviation under 3.
++    assert_true(in_window < 64, "chosen names share a window of the table")
++
++
++def test_chosen_numbers_do_not_share_a_window() raises:
++    comptime wanted = 512
++    var numbers = List[Int](capacity=wanted)
++    var x: UInt64 = 88172645463325252
++    while len(numbers) < wanted:
++        x ^= x << 13
++        x ^= x >> 7
++        x ^= x << 17
++        if (hash[FixedKey](Int(x)) & 0x3F000) == 0:
++            numbers.append(Int(x))
++
++    var in_window = 0
++    for number in numbers:
++        if (hash(number) & 0x3F000) == 0:
++            in_window += 1
++    assert_true(in_window < 64, "chosen numbers share a window of the table")
 +
 +
 +def main() raises:
