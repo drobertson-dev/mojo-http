@@ -138,6 +138,7 @@ from .app import (
     _resolve,
 )
 from .balance import (
+    BALANCE_GAP,
     BALANCE_HIGH,
     balance_post,
     balance_survey,
@@ -585,6 +586,9 @@ struct ServerCtx(Movable):
     connections that begin a request are counted, and handed on while `shed_left`."""
     var shed_left: Int
     """How many more to hand on before the next look."""
+    var counted: Bool
+    """The window in progress is one of counting only: the look that ends it works
+    out how many go during the next (`balance_look`)."""
     var shed_to: List[Int]
     """To which workers, in turn (`shed_next`)."""
     var shed_next: Int
@@ -667,6 +671,7 @@ struct ServerCtx(Movable):
         self.worker = 0
         self.shedding = False
         self.shed_left = 0
+        self.counted = False
         self.shed_to = List[Int]()
         self.shed_next = 0
         self.active = 0
@@ -2247,21 +2252,34 @@ def balance_look(ctx: Int, busy: Int):
     """The executor's hook at the end of each of its windows (`measure_load`), `busy`
     the parts in a thousand of the window this worker was at work for. Busy for
     nearly all of it, with other workers well below: the connections that begin a
-    request during the next window are counted, and at the look after that as many of
-    them as put this worker above the mean of all are to be handed on, as their next
-    requests begin. Whenever a look finds it otherwise, nothing more goes."""
+    request during the next window are counted, and during the one after that as
+    many of them as put this worker above the mean of all are handed on, as their
+    next requests begin. Then a window of counting again, and so on by turns, for as
+    long as a look finds it so. Whenever one finds it otherwise, nothing more goes."""
     var cx = _ctx(ctx)
     if busy >= BALANCE_HIGH and not cx[].draining:
-        var mean = balance_survey(cx[].balance, cx[].worker, busy, exec_at(cx[].executor)[].now(), cx[].shed_to)
+        # A worker is sent connections only if that leaves both the better for it: it
+        # must be below this one by twice what one connection here accounts for.
+        var gap = BALANCE_GAP
+        if cx[].counted and cx[].active > 0:
+            gap = max(gap, 2 * busy // cx[].active)
+        var mean = balance_survey(
+            cx[].balance, cx[].worker, busy, gap, exec_at(cx[].executor)[].now(), cx[].shed_to
+        )
         if len(cx[].shed_to) > 0:
-            # (Rounded up: a worker with few connections, each of them much work, hands
-            # one on where its share came to less than one.)
-            cx[].shed_left = (cx[].active * (busy - mean) + busy - 1) // busy if cx[].shedding else 0
+            if cx[].counted:
+                # (To the nearest, and one at least: a worker with a few connections,
+                # each of them much work, hands one on.)
+                cx[].shed_left = max((cx[].active * (busy - mean) + busy // 2) // busy, 1)
+            else:
+                cx[].shed_left = 0
+            cx[].counted = not cx[].counted
             cx[].shedding = True
             cx[].active = 0
             cx[].window += 1
             return
     cx[].shedding = False
+    cx[].counted = False
     cx[].shed_left = 0
     cx[].shed_to.clear()
 

@@ -43,6 +43,21 @@
   removes the separate buffer for assembling and copying header blocks.
   See the [four-CPU measurements](bench/README.md#http2-on-four-logical-cpus)
   for static files and JSON across the changes in this release.
+- **A busy worker hands connections to workers that have time.** The kernel
+  spreads connections evenly between the workers, but not the work they
+  bring: a few clients may send most of the requests, and they can all be
+  one worker's. A worker at work for 85% of its time while others are well
+  below it now hands plain HTTP/1.1 connections on to them, each as its next
+  request begins, with the bytes already received and its place under
+  `max_connections`. Clients notice nothing: the connection stays open and
+  every request is answered in order. With 1,024 busy connections on two of
+  eight workers and the other six idle, the server answered 1.4 million
+  requests a second where it answered 0.17 million
+  ([measurements](bench/README.md#uneven-load-on-eight-workers)).
+  `ServerConfig.balance_workers = false` turns it off, and
+  `HttpServer.stats().moved` counts the connections handed on. Connections
+  over TLS and HTTP/2 stay with the worker that accepted them. See
+  [Deploying](docs/DEPLOYING.md#workers-and-cpus).
 - **The JSON writer reserves space for nested fields together.** It
   assembles member names at compile time and writes strings, integers
   and separators into the response buffer. See the

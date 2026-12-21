@@ -25,11 +25,17 @@ with what it finds there, is in `lifecycle.mojo`.
   and the sender keeps the connection. A worker closes its place before it stops, and
   is given what was still in it.
 - **How many go.** A worker counts the connections that begin a request during one
-  window, and hands on the share of them by which it is above the mean of all the
-  workers (itself included): with every other worker asleep nearly all go, shared
-  out between them; with the others nearly as busy, hardly any. Only workers a
-  quarter of the scale below it are sent any, so workers about as busy as each other
-  send each other nothing, and a server with every worker full moves none.
+  window, and during the next hands on the share of them by which it is above the
+  mean of all the workers (itself included): with every other worker asleep nearly
+  all go, shared out between them; with the others nearly as busy, hardly any. Then
+  it counts again before it hands on more, so that each round starts from what the
+  last one left.
+- **To whom.** Only to workers a quarter of the scale below it, so workers about as
+  busy as each other send each other nothing, and a server with every worker full
+  moves none. And only to workers below it by twice what one of its connections
+  accounts for: a connection goes where both workers are the better for it. A
+  worker kept busy by two connections gives one to an idle worker, not to one half
+  busy, which would then be the busier of the two and hand it back.
 """
 
 from std.atomic import Atomic, Ordering
@@ -242,10 +248,10 @@ def balance_post(b: Int, worker: Int, moved: Int) -> Bool:
     return True
 
 
-def balance_survey(b: Int, worker: Int, busy: Int, now_ns: Int, mut targets: List[Int]) -> Int:
+def balance_survey(b: Int, worker: Int, busy: Int, gap: Int, now_ns: Int, mut targets: List[Int]) -> Int:
     """For `worker`, which has just been busy for `busy` parts in a thousand of a
     window: the mean over every worker (itself at `busy`), and in `targets` the
-    workers that take connections and are `BALANCE_GAP` or more below it."""
+    workers that take connections and are `gap` or more below it."""
     var p = _BalancePtr(unsafe_from_address=b)
     targets.clear()
     var sum = busy
@@ -256,7 +262,7 @@ def balance_survey(b: Int, worker: Int, busy: Int, now_ns: Int, mut targets: Lis
         var load = 1000
         if box[].open.load[ordering=Ordering.acquire]() != 0:
             load = executor_load(ExecPtr(unsafe_from_address=box[].executor), now_ns, BALANCE_FRESH_NS)
-            if load <= busy - BALANCE_GAP:
+            if load <= busy - gap:
                 targets.append(i)
         sum += load
     return sum // p[].workers

@@ -941,6 +941,7 @@ def _adopter_end(ctx: Int):
     var ex = exec_at(cx[].executor)
     measure_load_end(ex)
     cx[].shedding = False
+    cx[].counted = False
     cx[].shed_left = 0
     cx[].shed_to.clear()
     cx[].adopt_task = RawTask(0, 0)
