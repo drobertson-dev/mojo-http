@@ -47,6 +47,10 @@
   assembles member names at compile time and writes strings, integers
   and separators into the response buffer. See the
   [before and after measurements](bench/README.md#json-on-mojo-13).
+- **Parsing and rewriting a JSON document takes less CPU.** The new
+  `JsonDocument` served 36.9% more requests per second and used 28.5%
+  less server CPU per response in a [four-CPU POST comparison](bench/README.md#post-json-on-four-logical-cpus)
+  with the same compiler.
 - **A connection's streams are found eight IDs at a time, and once per
   turn.** The HTTP/3 layer asked for each stream by ID up to three times a
   turn, through a one-at-a-time scan.

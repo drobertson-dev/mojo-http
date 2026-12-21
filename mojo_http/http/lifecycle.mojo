@@ -194,8 +194,9 @@ struct _ServeArgs(Movable):
     var h3_tls: Int
     """HTTP/3's TlsConfig (ALPN h3), or 0."""
     var h3_fds: List[Int]
-    """Each worker's UDP socket, bound in order (their places in the SO_REUSEPORT
-    group); none if they couldn't be had: HTTP/1.1 and HTTP/2 go on."""
+    """The server owns these UDP sockets in SO_REUSEPORT group order.
+    Each worker borrows its socket until its endpoint stops. Empty when
+    HTTP/3 is unavailable."""
     var h3_routed: Bool
     var h3_port: Int
     var h3_start: def(Int, Int, Int) thin -> None
@@ -1387,10 +1388,17 @@ struct HttpServer(Movable):
 
     def join(mut self) -> Int:
         var failures = self.group.join()
+        # Closing a socket can move the last socket into its place in a
+        # reuseport group. Preserve connection ID routing until the last
+        # worker has finished draining its connections.
+        var p = _ArgsPtr(unsafe_from_address=self._args)
+        for fd in p[].h3_fds:
+            _ = sys_close(c_int(fd))
+        p[].h3_fds.clear()
         return failures
 
     def __deinit__(deinit self):
-        _ = self.group.join()
+        _ = self.join()
         var p = _ArgsPtr(unsafe_from_address=self._args)
         if len(p[].own_fds) > 0:
             for fd in p[].own_fds:

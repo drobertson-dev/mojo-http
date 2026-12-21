@@ -426,8 +426,8 @@ def test_decimal_tokens_in_documents() raises:
         var t = a_decimal(rng)
         if trial & 1:
             t = String("[", t, ",-0.0]")
-        var want = String()
-        var got = String()
+        var want: String
+        var got: String
         try:
             want = to_json(OldDocument(t))
         except e:
@@ -437,6 +437,67 @@ def test_decimal_tokens_in_documents() raises:
         except e:
             got = String("error ", e)
         assert_equal(got, want, t)
+
+
+def test_changing_nested_arrays_between_writes() raises:
+    # Each edit can move a previously edited inner array or move
+    # elements of an array that has itself been moved.
+    var rng = Rng(0xAC4509)
+    for width in range(37):
+        var text = String('[[],[0],["","α","\\u0000"],[true,{"v":[1,2,3]},null],[')
+        for i in range(width):
+            if i:
+                text += ","
+            text += String(i)
+        text += "]]"
+        var old = OldDocument(text)
+        var doc = JsonDocument(text)
+        assert_equal(doc.array_count(), old.array_count())
+        for j in range(256):
+            var a = rng.below(old.array_count())
+            if j % 4 == 1:
+                old.reverse_array(a)
+                doc.reverse_array(a)
+            else:
+                var k = rng.below(2001) - 1000
+                if j % 7 == 0:
+                    k = Int.min
+                if j % 7 == 3:
+                    k = Int.max
+                old.rotate_array(a, k)
+                doc.rotate_array(a, k)
+            assert_equal(to_json(doc), to_json(old))
+
+
+def _append_to_some_output(text: StringSpan) raises:
+    var want = to_json(OldDocument(text))
+    var doc = JsonDocument(text)
+    for slack in range(-2, 74):
+        var b = ByteBuf(max(10, 9 + want.byte_length() + slack))
+        b.append_str("abcdefghi")
+        b.consume(6)
+        doc.write_json(b)
+        assert_equal(b.to_string(), String("ghi", want))
+        doc.write_json(b)
+        assert_equal(b.to_string(), String("ghi", want, want))
+
+
+def test_document_writes_at_capacity_boundaries() raises:
+    for middle in ["false", "true", "{}", "[]", "-9223372036854775808", "-0e0",
+                   "1e15", "-1e-4", "5e-324", "1.7976931348623157e308", "null",
+                   '"\\ud800\\uDC01\\u000f"', '"\\f\\f\\r\\n\\b"', '"z"', '""', '"😀"']:
+        _append_to_some_output(middle)
+        var text = String(middle)
+        for _ in range(62):
+            text = String("[", text, "]")
+        _append_to_some_output(String("[", text, ",-1e15]"))
+        _append_to_some_output(String('{"":[],"name":', text, "}"))
+    var padded = String("[")
+    for _ in range(512):
+        padded += "1e15, -1e-4, -1e15, 1e20, -1e-6, 1e-3, "
+    padded += '9.25, {"\\u1234":"\\u0002"}, ["\\u00F9","\\uD800"]] '
+    _append_to_some_output(padded)
+    _append_to_some_output(String(String(" ") * 32768, "[[],1.0,true]"))
 
 
 def main() raises:

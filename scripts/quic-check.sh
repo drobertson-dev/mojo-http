@@ -96,6 +96,11 @@ echo "== QUIC"
 MODE="" run_check quic_echo tests/quic/quic_check.py 0 || STATUS=1
 echo "== HTTP/3"
 MODE="" run_check h3_server tests/h3/h3_check.py || STATUS=1
+if [ "$(uname -s)" = Linux ]; then
+    echo "== HTTP/3 uploads during multi-worker shutdown"
+    MODE=workers run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 16 ||
+        STATUS=1
+fi
 echo "== HTTP/3 with Retry (h3_retry)"
 MODE=retry run_check h3_server tests/h3/h3_check.py tests/tls/data/test_ecdsa_cert.pem tests/tls/data/test_ecdsa_key.pem 1 retry ||
     STATUS=1

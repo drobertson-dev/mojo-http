@@ -9,7 +9,7 @@
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.testing import assert_equal, TestSuite
 
-from mojo_http.net.udp import NO_DATAGRAM, PEER_SIZE, UdpSocket
+from mojo_http.net.udp import NO_DATAGRAM, PEER_SIZE, UdpSocket, udp_bound_fd
 from mojo_http.platform.socket import Ipv6, SockAddrIn6, parse_ipv4, parse_ipv6
 from mojo_http.runtime import Runtime, now_ns
 from mojo_http.runtime.io import ERR_TIMED_OUT
@@ -188,6 +188,19 @@ def test_ipv4() raises:
 def test_ipv6() raises:
     var rt = Runtime()
     assert_equal(rt.block_on(run("::1")), 0)
+
+
+def test_borrowed_socket() raises:
+    var rt = Runtime()
+    var fd = udp_bound_fd("127.0.0.1", 0)
+    var first = UdpSocket._register(rt.executor(), fd, borrowed=True)
+    var port = first.local_port()
+    first.close()
+    var second = UdpSocket.adopt(rt.executor(), fd)
+    first.close()  # a stale handle must leave the new registration alone
+    assert_equal(second.local_port(), port)
+    second.close()
+    _ = rt.executor()
 
 
 def main() raises:
