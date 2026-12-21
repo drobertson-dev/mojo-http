@@ -8,7 +8,6 @@ including frames allocated on one thread and resumed on another.
 from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
-from std.sys import num_logical_cores
 from std.sys.info import CompilationTarget
 
 from .signal import block_stop_signals
@@ -76,11 +75,6 @@ def spawn_thread(entry: ThreadEntry, arg: Int) -> Thread:
     var t = Thread(tid)
     _ = tid  # keep the out-parameter's storage alive past the call
     return t
-
-
-def cpu_count() -> Int:
-    """Logical CPUs available to the process."""
-    return num_logical_cores()
 
 
 comptime _CPU_WORDS = 16

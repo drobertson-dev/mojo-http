@@ -6,7 +6,7 @@
 # Optional data; then the errors a template is refused with at load
 # time, each with its line and column.
 
-from std.testing import assert_equal, assert_raises, assert_true, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.template import Template, TextRef, escape_html
 

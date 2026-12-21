@@ -28,14 +28,7 @@ from std.os import abort
 from ._coro import suspend_into
 from .executor import ExecPtr, current_executor, exec_at, _cont_slot
 from .queue import IntRing
-from .task import (
-    Status,
-    WaitToken,
-    rec_at,
-    WAKE_CANCEL,
-    WAKE_NOTIFY,
-    WAKE_TIMER,
-)
+from .task import Status, WaitToken, rec_at, WAKE_CANCEL, WAKE_NOTIFY
 
 
 struct _ChanState[T: Movable & Deinitable](Movable):

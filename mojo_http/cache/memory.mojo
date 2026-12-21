@@ -27,7 +27,7 @@ outside to fill one shard.
 from std.atomic import Atomic, Ordering
 from std.collections import Dict
 from std.ffi import c_int, external_call
-from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy
+from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns

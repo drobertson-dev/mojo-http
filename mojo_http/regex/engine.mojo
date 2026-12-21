@@ -225,12 +225,9 @@ def _single(c: Int) -> List[Int]:
 # Unicode data (mojo_http/regex/unicode.mojo)
 # --------------------------------------------------------------------------
 
-comptime _TERM = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
-comptime _MORE = "abcdefghijklmnopqrstuvwxyz!#$%&*"
-
-
 def _digit(b: UInt8) -> Int:
-    """A data character's base-32 value, plus 32 for a continuation."""
+    """A data character's base-32 value: 0-9 then A-V for a number's last digit; a-z
+    then !#$%&* for one that more follow (plus 32)."""
     var c = Int(b)
     if c >= 0x30 and c <= 0x39:
         return c - 0x30

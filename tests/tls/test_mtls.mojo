@@ -18,7 +18,6 @@ from mojo_http.tls.client import (
     tls_client_free,
     tls_client_new,
     tls_code,
-    tls_open,
     tls_out,
     tls_out_len,
     tls_received,

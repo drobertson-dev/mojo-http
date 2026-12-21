@@ -21,7 +21,7 @@ from mojo_http.platform.socket import ECONNREFUSED, SO_SNDBUF, SOL_SOCKET, sys_s
 from mojo_http.runtime.executor import current_executor
 from mojo_http.platform.uring import Uring
 from mojo_http.runtime.io import _BUF_GROUP, _RING_BUFFER, _RING_BUFFERS, _RING_CQ, _RING_ENTRIES, _RING_START, _THROUGH_MAX, TURN_SEND_MAX, URING_TX_SLACK, src_at
-from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn, yield_now
+from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 
 comptime Buf = Pointer[UInt8, MutUntrackedOrigin]
 

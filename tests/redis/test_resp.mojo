@@ -10,7 +10,7 @@ from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from mojo_http.tls.client import VERIFY_CA
 from mojo_http.redis.client import _Sub, _sub_pop, _sub_push
 from mojo_http.redis.resp import MAX_BULK
-from mojo_http.redis import R_ARRAY, R_BULK, R_ERROR, R_INT, R_NIL, R_STATUS, Cmd, Reply, RedisConfig, ReplyScan, reply_length
+from mojo_http.redis import R_ARRAY, R_BULK, R_STATUS, Cmd, Reply, RedisConfig, ReplyScan, reply_length
 
 
 def _bytes(s: StringSpan) -> List[UInt8]:

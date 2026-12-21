@@ -18,7 +18,7 @@ from std.sys.info import CompilationTarget
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.net.tcp import TcpStream, _adopt_socket
 from mojo_http.net.transport import WANT_READ, WANT_WRITE, TcpTransport
-from mojo_http.platform.socket import AF_INET, SOCK_STREAM, SockAddrIn, sys_close, sys_connect, sys_socket
+from mojo_http.platform.socket import SOCK_STREAM, SockAddrIn, sys_close, sys_connect, sys_socket
 from mojo_http.runtime import Runtime
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import current_executor

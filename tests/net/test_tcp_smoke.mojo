@@ -3,7 +3,7 @@ from std.testing import assert_equal, assert_true, TestSuite
 from std.time import sleep
 
 from mojo_http.runtime import Runtime, spawn
-from mojo_http.net import TcpListener, TcpStream, connect
+from mojo_http.net import TcpListener, connect
 from mojo_http.platform.socket import (
     ECONNRESET,
     EPIPE,

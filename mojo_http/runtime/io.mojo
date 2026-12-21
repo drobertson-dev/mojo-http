@@ -115,7 +115,7 @@ from mojo_http.platform.uring import (
     sqe_op_flags,
     sqe_set,
 )
-from .task import WaitToken, WAKE_NOTIFY
+from .task import WaitToken
 
 
 struct IoSource(Movable):

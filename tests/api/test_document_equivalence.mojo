@@ -2,7 +2,7 @@
 OldDocument, as it was at 0.0.10): the same text written back, after the
 same reversals and rotations, for random documents; and the same failures
 for broken ones."""
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, TestSuite
 
 from mojo_http.api import JsonDocument, to_json
 from mojo_http.api.document import _json_float

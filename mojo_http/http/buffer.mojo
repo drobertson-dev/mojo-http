@@ -15,7 +15,6 @@ from std.bit import bit_width
 from std.builtin.globals import global_constant
 from std.ffi import c_int, external_call
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
-from std.os import abort
 
 
 @always_inline

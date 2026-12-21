@@ -28,7 +28,6 @@ from mojo_http.pg.client import (
 from mojo_http.platform.socket import Ipv6, parse_ipv4, parse_ipv6
 from mojo_http.pg.rows import Params, Rows
 from mojo_http.pg.wire import (
-    get_i16,
     get_i32,
     message_header,
     parse_error,

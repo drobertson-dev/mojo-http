@@ -14,7 +14,6 @@
 
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
-from std.os import abort
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true, TestSuite
 
@@ -53,7 +52,7 @@ from mojo_http.client.h2 import (
 from mojo_http.http import HttpServer, Request as ServerRequest, Response as ServerResponse, Router, ServerConfig
 from mojo_http.net import TcpListener
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
+from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.tls.x509 import TrustStore
 
 

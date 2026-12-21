@@ -39,7 +39,6 @@ comptime SYS_IO_URING_ENTER = 426
 comptime SYS_IO_URING_REGISTER = 427
 """The same numbers on x86-64 and arm64 (asm-generic)."""
 
-comptime OP_NOP = 0
 comptime OP_ASYNC_CANCEL = 14
 comptime OP_SEND = 26
 comptime OP_RECV = 27

@@ -15,7 +15,7 @@
 
 from std.ffi import _Global
 from std.os import getenv, listdir, remove, rmdir, setenv, stat, symlink, unsetenv
-from std.os.path import exists, islink
+from std.os.path import exists
 from std.tempfile import gettempdir, mkdtemp
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 

@@ -5,9 +5,8 @@
 # small ones, and holding none.
 
 from std.ffi import external_call, c_int
-from std.memory import alloc, dealloc, Layout, ThinAllocation
+from std.memory import alloc
 from std.os import getenv, makedirs, remove, rmdir, symlink
-from std.os.path import exists
 from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from std.time import sleep

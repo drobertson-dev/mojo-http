@@ -54,10 +54,9 @@ Its frame holds Ints only, and each wait is the last thing in its
 statement: the work is in `@no_inline` helpers on the heap's `_Call` (the
 async envelope, docs/ASYNC-ENVELOPE.md)."""
 
-from std.ffi import c_int, external_call
+from std.ffi import c_int
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
 from std.memory.alloc import unsafe_alloc
-from std.os import abort
 
 from mojo_http.http.parser import ChunkedDecoder
 from mojo_http.net.tcp import ConnectResult, Connect, IoResult, IPV6, TcpStream, connect_address

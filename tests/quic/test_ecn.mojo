@@ -2,7 +2,7 @@
 # that fall short or go down mean something on the path is clearing them, but an ACK that
 # arrives after a newer one isn't that, and must not turn ECN off.
 
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, TestSuite
 
 from mojo_http.net.udp import PEER_SIZE
 from mojo_http.quic.conn import _ECN_CAPABLE, _ECN_FAILED, _ECN_TESTING, QuicConn

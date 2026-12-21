@@ -9,10 +9,25 @@
 from std.sys import argv
 
 from mojo_http.api import (
-    APIKeyCookie, APIKeyHeader, APIKeyQuery, Api, Depends, HTTPAuthorizationCredentials, HTTPBasic,
-    HTTPBasicCredentials, HTTPBearer, HTTPException, OAuth2AuthorizationCodeBearer, OAuth2PasswordBearer,
-    OAuth2PasswordRequestForm, OAuth2PasswordRequestFormStrict, OpenIdConnect, Resolver, Route, Scope, Security,
-    SecurityScopes, serve,
+    APIKeyCookie,
+    APIKeyHeader,
+    APIKeyQuery,
+    Api,
+    Depends,
+    HTTPBasic,
+    HTTPBearer,
+    HTTPException,
+    OAuth2AuthorizationCodeBearer,
+    OAuth2PasswordBearer,
+    OAuth2PasswordRequestForm,
+    OAuth2PasswordRequestFormStrict,
+    OpenIdConnect,
+    Resolver,
+    Route,
+    Scope,
+    Security,
+    SecurityScopes,
+    serve,
 )
 
 comptime oauth2 = OAuth2PasswordBearer["token", Scope["items", "Read items"], Scope["me", "Read me"]]

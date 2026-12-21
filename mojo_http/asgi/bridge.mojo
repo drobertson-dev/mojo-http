@@ -53,7 +53,7 @@ from std.sys import size_of, stderr
 
 from mojo_http.http import AccessLog, App, Endpoint, HttpServer, ProxyHeaders, Request, Response, ServerConfig
 from mojo_http.http.buffer import copy_bytes
-from mojo_http.http.parser import is_token, sendable_value, utf8_valid
+from mojo_http.http.parser import is_token, sendable_value
 from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
 from mojo_http.net.tcp import LISTEN_FD_ENV, bind_unix, unbind_unix, unix_path

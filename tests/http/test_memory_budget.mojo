@@ -2,7 +2,7 @@
 # it, the connections holding the most are closed, heaviest first, and the small ones go
 # on being answered.
 
-from std.atomic import Atomic, Ordering
+from std.atomic import Atomic
 from std.os import getenv
 from std.testing import assert_equal, assert_true, TestSuite
 

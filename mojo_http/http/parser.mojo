@@ -20,7 +20,7 @@ Errors are returned as negative HTTP status codes (-400, -431, -501, -505).
 """
 
 from std.bit import count_trailing_zeros
-from std.memory import alloc, dealloc, Layout, unsafe_memcpy
+from std.memory import unsafe_memcpy
 
 from mojo_http.http.ascii import ascii_prefix, same_ascii
 from mojo_http.http.buffer import FIELDS_CAPACITY, bytes_equal

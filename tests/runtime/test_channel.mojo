@@ -1,6 +1,6 @@
 # Channel behaviour. No `await` inside `for` loops (Mojo 1.1.0).
 
-from std.memory import alloc, dealloc, Layout
+from std.memory import alloc, Layout
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.runtime import (

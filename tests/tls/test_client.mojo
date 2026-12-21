@@ -9,7 +9,6 @@
 from std.memory import unsafe_memcpy
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 
-from mojo_http.http.buffer import ByteBuf
 from mojo_http.tls.client import (
     ERR_TLS_CLIENT,
     tls_client_free,

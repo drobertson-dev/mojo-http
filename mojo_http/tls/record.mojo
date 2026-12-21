@@ -33,7 +33,6 @@ from .crypto import (
 )
 from .keys import (
     IV_LEN,
-    MAX_HASH,
     Suite,
     TLS_AES_128_GCM_SHA256,
     TLS_AES_256_GCM_SHA384,

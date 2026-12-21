@@ -1,120 +1,19 @@
 """What a route adds to the OpenAPI document: its parameters, body, security and operation, worked out from its struct at compile time."""
 
-from std.collections.string.string_span import get_static_string
-from std.ffi import _Global
-from std.memory import dealloc, Layout, ThinAllocation
-from std.memory.alloc import unsafe_alloc
-from std.os import abort, remove
-from std.sys import stderr
-from mojo_http.http import App, Context, Endpoint, ERR_TOO_LARGE, Handler, Request, Response, ResponseInfo, Router
-from mojo_http.http.server import (
-    app_work_begin,
-    app_work_end,
-    app_work_track,
-    app_work_untrack,
-    cleanup_context,
-    close_cleanup_context,
-    request_ends_after_write,
-    worker_drain_deadline,
-)
-from mojo_http.runtime.ops import cancel_requested
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
-from .json import (
-    K_LIST,
-    K_MODEL,
-    K_NONE,
-    K_OPTIONAL,
-    K_BOOL,
-    K_FLOAT,
-    K_INT,
-    K_STRING,
-    K_CHOICE,
-    K_DATE,
-    K_DATETIME,
-    K_INT_CHOICE,
-    K_UUID,
-    JsonReader,
-    Unfiltered,
-    bound_error,
-    chars,
-    choice_error,
-    int_choice_error,
-    invalid_error,
-    INT_OK,
-    INT_SIZE,
-    float_text,
-    int_text,
-    is_integer_text,
-    decode,
-    detail_json,
-    drop,
-    encode,
-    send_json,
-    error_json,
-    kind,
-    length_error,
-    pattern_error,
-    parse_bool,
-    parse_float,
-    parse_int,
-    put,
-    quote,
-    span,
-    zero,
-)
-from .rules import (
-    HIGH,
-    LOW,
-    NO_DEFAULT,
-    Checked,
-    Choice,
-    Enum,
-    Field,
-    IntChoice,
-    IntEnum,
-    IntOneOf,
-    Map,
-    OneOf,
-    is_choice,
-    is_int_choice,
-    matches,
-    pattern_refusal,
-    NO_PATTERN,
-)
-from .types import (
-    Date,
-    DateTime,
-    Invalid,
-    UUID,
-    date_from_text,
-    datetime_from_text,
-    uuid_from_text,
-)
+from mojo_http.http import Response
+from .json import K_LIST, K_NONE, K_OPTIONAL, Unfiltered, kind, quote
+from .rules import NO_DEFAULT, Checked
 from .schema import (
-    HTTP_VALIDATION_ERROR,
     constraint_keys,
     default_json,
     inject,
     with_default,
-    VALIDATION_ERROR,
     Schemas,
     schema,
     snake,
-    oauth2_redirect_page,
-    swagger_page,
     title,
     with_title,
     words,
-)
-from .multipart import (
-    ERR_FORM,
-    _close_spool,
-    _content,
-    _file_error,
-    _open_spool,
-    _receive,
-    _spool_at,
-    _upload,
 )
 
 from .api import (

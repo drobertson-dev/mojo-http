@@ -15,7 +15,7 @@ from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.platform.uring import CQE_F_BUFFER, CQE_F_MORE, Uring
-from mojo_http.runtime.io import IoDriver, URING_NOT_YET, _OP_RECV, _RX_HOLD_MAX, _ring_at, src_at
+from mojo_http.runtime.io import IoDriver, _OP_RECV, _RX_HOLD_MAX, _ring_at, src_at
 from mojo_http.runtime.task import WaitToken
 
 comptime BUFFERS = 64

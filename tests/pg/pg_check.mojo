@@ -24,7 +24,7 @@ from mojo_http.client.client import Client, ClientTlsConfig
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutRequest, Response as OutResponse
 from mojo_http.http import HttpServer, Request, Response, Router
-from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LIMIT, ERR_PG_LOST, Batch, BatchRows, Listener, Params, PgConfig, Postgres, Rows, Transaction, sqlstate
+from mojo_http.pg import ERR_PG, ERR_PG_CONNECT, ERR_PG_LOST, Batch, BatchRows, Listener, Params, PgConfig, Postgres, Rows, Transaction, sqlstate
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT
 from mojo_http.platform.clock import monotonic_ns

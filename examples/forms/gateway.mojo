@@ -10,7 +10,7 @@ from std.ffi import _Global
 from std.os import abort, getenv, setenv
 from std.sys import argv
 
-from mojo_http.http import HttpServer, Request, Response, Router, ServerConfig, serve
+from mojo_http.http import Request, Response, Router, ServerConfig, serve
 from mojo_http.http.upstream import Upstream, UpstreamConfig
 
 

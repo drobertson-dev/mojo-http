@@ -3,10 +3,10 @@
 # arrive), the router, and graceful shutdown. Raw TCP clients, as in
 # test_server.mojo.
 
-from std.atomic import Atomic, Ordering
+from std.atomic import Atomic
 from std.os import remove
 from std.memory import alloc, dealloc, Layout, ThinAllocation
-from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 from std.sys import CompilationTarget
 from std.time import sleep
 
@@ -25,7 +25,6 @@ from mojo_http.http import (
     ServerConfig,
 )
 from mojo_http.http.buffer import ByteBuf
-from mojo_http.http.parser import find_head_end
 from mojo_http.http.lifecycle import connection_share, grace_deadline_ns
 from mojo_http.http.server import _buf, _conn
 from mojo_http.net import connect

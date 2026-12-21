@@ -2,7 +2,6 @@
 # Each number is wall time / operation for one executor on one thread.
 
 from std.time import perf_counter_ns
-from std.memory import alloc, dealloc, Layout
 
 from mojo_http.runtime import (
     Channel,

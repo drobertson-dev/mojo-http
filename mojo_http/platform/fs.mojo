@@ -429,7 +429,6 @@ def watch_remove(fd: Int, wd: Int):
         _ = external_call["inotify_rm_watch", c_int](c_int(fd), c_int(wd))
 
 
-comptime IN_ISDIR = 0x40000000
 comptime IN_IGNORED = 0x8000
 """The watch is gone (its directory deleted, or unmounted)."""
 comptime IN_Q_OVERFLOW = 0x4000

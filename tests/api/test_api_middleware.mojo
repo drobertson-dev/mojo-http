@@ -3,7 +3,7 @@
 # the 422 and the 404 the layer answers itself, the document, and with the
 # layer's own cleanups.
 
-from std.testing import assert_equal, assert_true, TestSuite
+from std.testing import assert_equal, TestSuite
 
 from mojo_http.api import (
     Api,

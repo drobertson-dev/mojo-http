@@ -4,7 +4,6 @@
 from std.testing import assert_equal, assert_false, assert_true, TestSuite
 from std.time import sleep
 
-from mojo_http.client.protocol import Header
 from mojo_http.http import Request, Response, Router, WithMiddleware
 from mojo_http.middleware import Sessions, session
 from mojo_http.middleware.digest import base64url, base64url_decode, hmac_sha256, same_bytes, sha256

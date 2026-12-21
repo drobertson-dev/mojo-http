@@ -16,7 +16,6 @@ from mojo_http.runtime import (
     current_executor,
     now_ns,
     sleep_ms,
-    sleep_ns,
     spawn,
     spawn_raising,
     yield_now,

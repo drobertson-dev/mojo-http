@@ -19,7 +19,7 @@ from std.os import abort
 
 from mojo_http.platform.thread import Thread, spawn_thread
 from mojo_http.platform.tls import current_executor_addr
-from .executor import DRIVE_DONE, JoinHandle, Runtime, drive_executor, exec_at, request_drain, request_stop, wind_down
+from .executor import DRIVE_DONE, JoinHandle, Runtime, drive_executor, request_drain, request_stop, wind_down
 
 comptime WorkerMain = __async def(Int, Int) thin -> Int
 """A worker's root task: `(worker_id, arg) -> exit code` (0 = success)."""

@@ -406,26 +406,6 @@ struct RawJson(ImplicitlyCopyable, JsonWritable, Movable):
 
 
 @always_inline
-def _specials(w: UInt64) -> UInt64:
-    """The top bit of each of the eight bytes of `w` that is a control byte,
-    " or \\ (the zero-byte test for the two, the less-than test for the
-    rest; bytes from 0x80 have their top bit set and pass). A byte above
-    one that is flagged may be flagged too, by the borrow; the lowest
-    flagged is the first such byte."""
-    comptime ONES: UInt64 = 0x0101010101010101
-    comptime HIGH: UInt64 = 0x8080808080808080
-    var q = w ^ (ONES * 0x22)
-    var b = w ^ (ONES * 0x5C)
-    var hit = ((q - ONES) & ~q) | ((b - ONES) & ~b) | ((w - ONES * 0x20) & ~w)
-    return hit & HIGH
-
-
-@always_inline
-def _load64(addr: Int) -> UInt64:
-    return Pointer[UInt64, ImmUntrackedOrigin](unsafe_from_address=addr)[]
-
-
-@always_inline
 def _store8(addr: Int, v: Int):
     Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)[] = UInt8(v)
 
@@ -1450,19 +1430,6 @@ def int_of_float(f: Float64, mut v: Int) -> Int:
         return 2
     v = Int(f)
     return 0
-
-
-def is_integer_text(s: StringSpan) -> Bool:
-    """A sign and digits only: an integer, if one too large for 64 bits."""
-    var b = s.as_bytes()
-    var i = 1 if len(b) > 1 and (b[0] == 0x2D or b[0] == 0x2B) else 0
-    if i >= len(b):
-        return False
-    while i < len(b):
-        if b[i] < 0x30 or b[i] > 0x39:
-            return False
-        i += 1
-    return True
 
 
 def parse_float(s: StringSpan) -> Optional[Float64]:

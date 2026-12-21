@@ -1,7 +1,7 @@
 # HTTP/3 framing (`mojo_http/h3/frames.mojo`): frame headers, this server's
 # SETTINGS read back, and the settings HTTP/3 refuses.
 
-from std.testing import assert_equal, assert_false, assert_true, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 
 from mojo_http.h3.frames import (
     H3_FRAME_ERROR,

@@ -77,7 +77,6 @@ from mojo_http.http.server import (
     stream_borrow_buffers,
     Request,
     Response,
-    Stream,
     ERR_FILE,
     ERR_TOO_LARGE,
     EXT_OTHER,
@@ -100,7 +99,7 @@ from mojo_http.http.server import (
 )
 from mojo_http.http.compress import compress_buffered, compress_file_piece, compress_piece, stream_end
 from mojo_http.http.websocket import ws_closing_input, ws_end, ws_open_input, ws_unaccepted
-from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE, TcpTransport
+from mojo_http.net.transport import LINGER_BYTES, LINGER_NS, WANT_READ, WANT_WRITE
 from mojo_http.http.shared import shared_bytes, shared_release, shared_retain
 from mojo_http.platform.fs import close_file, dup_fd, pread
 from mojo_http.platform.clock import deadline_after, ms_to_ns

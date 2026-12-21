@@ -61,7 +61,7 @@ handlers with a `GrpcStream`:
         return 0
 """
 
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
+from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.compress.gzip import Gunzip
 from mojo_http.compress.inflate import INFLATE_OK, INFLATE_TOO_LARGE, Inflater

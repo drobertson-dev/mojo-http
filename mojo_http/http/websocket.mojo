@@ -142,7 +142,7 @@ from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import exec_at
 from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
 from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
-from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+from mojo_http.runtime.task import WAKE_NOTIFY, rec_at
 from mojo_http.compress import INFLATE_OK, INFLATE_TOO_LARGE
 from mojo_http.h2.server import h2_ws_accept, h2_ws_input, h2_ws_out
 from mojo_http.h3.server import h3_ws_accept, h3_ws_input, h3_ws_out

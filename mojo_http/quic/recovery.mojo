@@ -39,7 +39,6 @@ comptime MAX_DATAGRAM = 1350
 Cloudflare's quiche chooses. Path MTU discovery (the connection's) may
 raise it (`Recovery.max_datagram`); a client's max_udp_payload_size can
 lower it; Initial packets are padded to QUIC's 1200 minimum regardless."""
-comptime MIN_WINDOW = 2 * MAX_DATAGRAM
 comptime INITIAL_WINDOW = 10 * MAX_DATAGRAM
 
 comptime TIMEOUT_NONE = 0

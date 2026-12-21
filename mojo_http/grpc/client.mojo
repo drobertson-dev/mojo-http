@@ -63,8 +63,6 @@ from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.h2 import (
-    ERR_H2_CONNECT,
-    ERR_H2_REFUSED,
     ERR_H2_RESET,
     H2_NEXT,
     H2_SENT,
@@ -93,7 +91,7 @@ from mojo_http.compress.gzip import Gzip
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.platform.tls import pthread_key_t
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_TIMED_OUT
 from mojo_http.runtime.ops import wait_drain
 from mojo_http.runtime.task import rec_at
 from mojo_http.tls.client import VERIFY_FULL, TlsIdentity

@@ -35,7 +35,6 @@ from .queue import IntRing
 from .share import CROWD_WINDOW_NS, core_share_spread, core_share_sharing, core_share_turn, crowded
 from .task import (
     RecPtr,
-    Status,
     TaskRecord,
     WaitToken,
     rec_at,

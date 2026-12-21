@@ -63,7 +63,6 @@ from mojo_http.http.server import (
     ERR_TOO_LARGE,
     EXT_OTHER,
     EXT_WEBSOCKET,
-    Stream,
     _buf,
     _collect_begin,
     _conn,
@@ -80,7 +79,6 @@ from mojo_http.http.server import (
     _stream_result,
     conn_buffers,
 )
-from mojo_http.http.shared import shared_bytes
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import AF_INET, Ipv6, SockAddrIn6
 from mojo_http.quic.conn import STATE_CLOSING, QuicConn
@@ -129,7 +127,6 @@ from .frames import (
 )
 from .qpack import (
     QPACK_DECOMPRESSION_FAILED,
-    QPACK_OK,
     QPACK_TOO_LARGE,
     QpackEncoder,
     QpackTables,

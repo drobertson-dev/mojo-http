@@ -21,7 +21,7 @@ them with ERR_CANCELLED, and the stream dropped then closes the upstream
 connection: a handler that relays a stream stops its upstream when its
 own client goes away."""
 
-from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig, ResponseStream, ServerEvents, Upload, follow_any
+from mojo_http.client.client import DEFAULT_DEADLINE_NS, Client as _Native, ClientTlsConfig, ResponseStream, Upload, follow_any
 from mojo_http.client.outcome import TaskOutcome
 from mojo_http.client.protocol import Request as OutboundRequest, Response as OutboundResponse, URL
 from mojo_http.http import Context

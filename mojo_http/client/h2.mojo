@@ -66,7 +66,7 @@ The frames of the awaiting functions hold Ints only (the async envelope);
 the work is in `@no_inline` helpers over heap records.
 """
 
-from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import _ip_bytes
@@ -98,7 +98,6 @@ from mojo_http.client.link import (
     link_writable,
 )
 from mojo_http.client.protocol import host_is_an_address_or_a_name
-from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.h2.frame import (
     CANCEL,
     CONTINUATION,
@@ -143,14 +142,14 @@ from mojo_http.h2.frame import (
     frame_type,
     u32,
 )
-from mojo_http.h2.hpack import COMPRESSION_ERROR as HPACK_COMPRESSION_ERROR, HPACK_OK, LIST_ABUSIVE, LIST_TOO_LARGE, HpackDecoder, HpackEncoder, HpackTables
+from mojo_http.h2.hpack import COMPRESSION_ERROR as HPACK_COMPRESSION_ERROR, LIST_ABUSIVE, LIST_TOO_LARGE, HpackDecoder, HpackEncoder, HpackTables
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import eq_ignore_case, is_token, sendable_value
-from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
-from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
+from mojo_http.net.tcp import ConnectResult, Connect
+from mojo_http.platform.socket import errno
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, spawn
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING
 from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
@@ -158,17 +157,10 @@ from mojo_http.platform.clock import deadline_after, ms_to_ns
 from mojo_http.tls.client import (
     VERIFY_FULL,
     tls_alpn_chosen,
-    tls_client_free,
     tls_client_new,
     tls_code,
     tls_open,
-    tls_out,
     tls_out_len,
-    tls_received,
-    tls_room,
-    tls_room_len,
-    tls_seal,
-    tls_sent_part,
     tls_why,
 )
 

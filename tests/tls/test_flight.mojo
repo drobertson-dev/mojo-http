@@ -5,7 +5,7 @@
 # their DER encodings saved by `openssl x509 -outform DER`.
 
 from std.ffi import c_int, c_uint, external_call
-from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from std.testing import assert_equal, assert_true, TestSuite
 from std.time import monotonic
 
 from mojo_http.http.buffer import ByteBuf

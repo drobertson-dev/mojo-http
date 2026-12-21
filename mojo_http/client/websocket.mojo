@@ -55,7 +55,7 @@ from mojo_http.http.handles import ERR_MALFORMED, ERR_TOO_LARGE
 from mojo_http.http.parser import eq_ignore_case, utf8_valid
 from mojo_http.http.websocket import WS_BINARY, WS_TEXT, _unmask, accept_value, base64, close_code_ok, has_token
 from mojo_http.runtime.executor import current_executor
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT
+from mojo_http.runtime.io import ERR_CLOSED
 from mojo_http.net.tcp import IoResult
 from mojo_http.tls.crypto import random_bytes
 

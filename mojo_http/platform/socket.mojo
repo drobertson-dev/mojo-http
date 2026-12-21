@@ -56,7 +56,6 @@ comptime EINTR = 4
 comptime EINPROGRESS = platform_map["EINPROGRESS", linux=115, macos=36]()
 comptime ECONNRESET = platform_map["ECONNRESET", linux=104, macos=54]()
 comptime EPIPE = 32
-comptime EBADF = 9
 comptime ECONNREFUSED = platform_map["ECONNREFUSED", linux=111, macos=61]()
 comptime EADDRINUSE = platform_map["EADDRINUSE", linux=98, macos=48]()
 
@@ -82,9 +81,6 @@ struct SockAddrIn(TrivialRegisterPassable):
 
     def port(self) -> Int:
         return Int(byte_swap(self.port_be))
-
-    def addr_host_order(self) -> UInt32:
-        return byte_swap(self.addr_be)
 
 
 @fieldwise_init

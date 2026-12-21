@@ -15,7 +15,7 @@
 from std.sys import argv
 from std.time import sleep
 
-from mojo_http.http import WS_TEXT, AccessLog, HttpServer, Request, Response, Router, ServerConfig, Static, serve
+from mojo_http.http import WS_TEXT, AccessLog, HttpServer, Request, Response, Router, Static, serve
 from mojo_http.runtime import sleep_ms
 
 

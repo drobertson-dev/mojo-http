@@ -34,7 +34,7 @@ from mojo_http.http import (
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.handles import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_BINARY, WS_TEXT, accept_value
-from mojo_http.net import TcpListener, TcpStream
+from mojo_http.net import TcpListener
 from mojo_http.platform.socket import SO_RCVBUF, SOL_SOCKET, sys_setsockopt_int
 from mojo_http.runtime import Runtime, now_ns, sleep_ms, spawn
 from mojo_http.runtime.io import ERR_CLOSED, ERR_TIMED_OUT, src_at

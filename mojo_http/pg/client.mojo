@@ -184,33 +184,23 @@ from mojo_http.client.link import (
     link_wait,
     link_writable,
 )
-from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
 from mojo_http.client.outcome import TaskOutcome
-from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
-from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
+from mojo_http.net.tcp import ConnectResult, Connect
+from mojo_http.platform.socket import errno
 from mojo_http.platform.tls import pthread_key_t
 from mojo_http.tls.client import (
     VERIFY_CA,
     VERIFY_FULL,
     VERIFY_NONE,
-    tls_client_free,
     tls_client_new,
     tls_code,
-    tls_open,
-    tls_out,
-    tls_out_len,
-    tls_received,
-    tls_room,
-    tls_room_len,
-    tls_seal,
-    tls_sent_part,
     tls_why,
 )
 from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.runtime.executor import RawTask, current_executor, exec_at, raw_cancel, spawn
-from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING, src_at
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_CLOSED, ERR_TIMED_OUT, IO_PENDING
 from mojo_http.runtime.io_wait import io_budget_yield, io_slot, io_wake_check
 from mojo_http.runtime.notice import wait_notice_until
 from mojo_http.runtime.ops import wait_drain

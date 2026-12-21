@@ -2,7 +2,6 @@
 # awaits its requests' handlers, so pipelined requests on one connection
 # spawn nothing.
 
-from std.memory import dealloc, Layout, ThinAllocation
 from std.testing import assert_equal, TestSuite
 
 from mojo_http.http import HttpServer, Request, Response, Router

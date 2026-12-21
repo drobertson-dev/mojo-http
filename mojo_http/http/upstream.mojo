@@ -107,7 +107,7 @@ the work is in `@no_inline` helpers over heap records.
 
 from std.atomic import Atomic, Ordering
 from std.ffi import c_int, external_call
-from std.memory import dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
+from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.client.client import Client as OutClient, ClientTlsConfig, _UPLOADED, _call_new as _out_new, _ip_bytes
@@ -151,7 +151,7 @@ from mojo_http.client.h2 import (
     h2_request_take,
 )
 from mojo_http.client.websocket import ws_begin
-from mojo_http.client.dns import lookup_count, lookup_failed, lookup_ip, lookup_notice, lookup_v6, release_lookup, start_lookup
+from mojo_http.client.dns import lookup_failed
 from mojo_http.client.protocol import (
     FRAME_CHUNKED,
     FRAME_EOF,
@@ -164,24 +164,10 @@ from mojo_http.client.protocol import (
     URL,
     parse_response_head,
 )
-from mojo_http.net.tcp import ConnectResult, Connect, IPV6, TcpStream, connect_address
-from mojo_http.platform.socket import EAGAIN, EINTR, Ipv6, errno, parse_ipv4, parse_ipv6, sys_recv, sys_send
+from mojo_http.net.tcp import ConnectResult, Connect
+from mojo_http.platform.socket import errno
 from mojo_http.platform.tls import pthread_key_t
-from mojo_http.tls.client import (
-    VERIFY_FULL,
-    tls_client_free,
-    tls_client_new,
-    tls_code,
-    tls_open,
-    tls_out,
-    tls_out_len,
-    tls_received,
-    tls_room,
-    tls_room_len,
-    tls_seal,
-    tls_sent_part,
-    tls_why,
-)
+from mojo_http.tls.client import VERIFY_FULL, tls_client_new, tls_code, tls_open, tls_why
 from mojo_http.tls.client import TlsIdentity
 from mojo_http.tls.x509 import TrustStore
 from mojo_http.runtime._coro import suspend_into

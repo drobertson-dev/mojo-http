@@ -21,7 +21,7 @@ from std.ffi import c_int, external_call
 from std.os.path import exists
 from std.sys.info import CompilationTarget
 
-from .crypto import PublicKey, digest_once, sha256
+from .crypto import digest_once, sha256
 from mojo_http.platform.socket import Ipv6, ends_in_number, parse_ipv4, parse_ipv6
 
 from .identity import ClientCertificate

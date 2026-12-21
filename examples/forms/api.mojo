@@ -44,7 +44,7 @@ from mojo_http.client.protocol import Request as OutRequest
 from mojo_http.grpc import GRPC_NOT_FOUND, GRPC_OK, GRPC_UNAVAILABLE, GrpcCall, GrpcStream, ProtoWriter
 from mojo_http.http import ServerConfig, WebSocket
 from mojo_http.http.websocket import WsOp
-from mojo_http.pg import Params, Postgres, Rows, Transaction
+from mojo_http.pg import Params, Postgres, Rows
 from mojo_http.runtime import Hub, Mailbox, now_ns, sleep_ms, spawn
 from mojo_http.platform.clock import deadline_after, scaled
 from mojo_http.tls.crypto import random_bytes
