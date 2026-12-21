@@ -37,7 +37,7 @@ from mojo_http.h3.server import (
     h3_tables_free,
 )
 from mojo_http.quic.server import serve_quic
-from .shared import shared_bytes
+from .shared import shared_bytes, shared_release
 from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.transport import (
@@ -84,7 +84,6 @@ from .buffer import ByteBuf, bytes_equal
 from .parser import (
     ChunkedDecoder,
     RequestHead,
-    byte,
     eq_ignore_case,
     is_token,
     parse_decimal,
@@ -146,6 +145,11 @@ struct _Ctl(Movable):
     var ex: Int
     """Its worker's executor (handles suspend on it)."""
     var next: Int
+    var file: Int
+    """File block owned by this request, or 0. Includes a reference
+    through the response hook, even when the transfer is cancelled."""
+    var file_policy: StringSpan[ImmUntrackedOrigin]
+    """View of the serving Static's Cache-Control setting."""
     var deadline: Int
     """A cleanup call's phase deadline (monotonic ns), or 0: its contexts'
     waits end there, cancelled."""
@@ -155,6 +159,8 @@ struct _Ctl(Movable):
         self.conn = 0
         self.ex = ex
         self.next = 0
+        self.file = 0
+        self.file_policy = _empty()
         self.deadline = 0
 
 comptime _CLEANUP_CALL = -1
@@ -265,6 +271,10 @@ def _req_end(ca: Int):
     # clear them, and `on_response` would be given the last request's.
     c[].params.clear()
     var pool = Pointer[_CtlPool, MutUntrackedOrigin](unsafe_from_address=cx[].ctl_pool)
+    if _ctl(k)[].file != 0:
+        shared_release(_ctl(k)[].file)
+        _ctl(k)[].file = 0
+        _ctl(k)[].file_policy = _empty()
     _ctl(k)[].gen += 1
     _ctl(k)[].conn = 0
     _ctl(k)[].next = pool[].free
@@ -328,6 +338,24 @@ struct Request(TrivialRegisterPassable):
     def _c(self) -> Int:
         return _live(self._h, self._g)
 
+    def _hold_file(self, block: Int, policy: StringSpan) -> Bool:
+        """Take the reference from Static's lookup for as long as the
+        handler can use it. Release it even if dispatch stops here."""
+        if self._c() == 0 or _ctl(self._h)[].file != 0:
+            shared_release(block)
+            return False
+        _ctl(self._h)[].file = block
+        # The worker owns the Static instance through the response hook.
+        _ctl(self._h)[].file_policy = _view(Int(policy.unsafe_ptr()), policy.byte_length())
+        return True
+
+    def _file(self) -> Int:
+        """The block selected for this request, or 0 after it ends."""
+        return _ctl(self._h)[].file if self._c() != 0 else 0
+
+    def _file_policy(self) -> StringSpan[ImmUntrackedOrigin]:
+        return _ctl(self._h)[].file_policy if self._c() != 0 else _empty()
+
     def _executor(self) -> Int:
         """The address of its worker's executor, from its connection: what the runtime's
         `current_executor` finds through a thread-specific lookup. 0 once it's over."""
@@ -358,7 +386,7 @@ struct Request(TrivialRegisterPassable):
             var n = c[].head.target_len
             var bp = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=c[].inbuf.ptr() + c[].head.target_off)
             var i = 0
-            while i < n and bp[unsafe_offset=i] != byte["?"]():
+            while i < n and bp[unsafe_offset=i] != UInt8(ord("?")):
                 i += 1
             c[].head.query_mark = i
         return c[].head.query_mark
@@ -374,11 +402,11 @@ struct Request(TrivialRegisterPassable):
         var c = _conn(a)
         var p = c[].inbuf.ptr() + c[].head.target_off
         var n = c[].head.target_len
-        if n > 0 and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+        if n > 0 and Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != UInt8(ord("/")):
             var m = self.method()
             var s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
             if s > 0:
-                var scheme = 7 if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=4] == byte[":"]() else 8
+                var scheme = 7 if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[unsafe_offset=4] == UInt8(ord(":")) else 8
                 return _view(p + scheme, s - scheme)  # after "http://" or "https://"
         return self.header("host")
 
@@ -395,7 +423,7 @@ struct Request(TrivialRegisterPassable):
         if n == 0:
             return _view(p, 0)
         var s = 0
-        if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != byte["/"]():
+        if Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=p)[] != UInt8(ord("/")):
             var m = self.method()
             s = path_start(p, n, Int(m.unsafe_ptr()), m.byte_length())
             if s < 0:
@@ -417,6 +445,7 @@ struct Request(TrivialRegisterPassable):
             return _view(p, 0)
         return _view(p + i + 1, n - i - 1)
 
+    @always_inline
     def query_param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """The query parameter `name`'s last value as it came, percent-escapes and
         all, else empty (`api`'s `Query[T]` decodes and checks them)."""
@@ -657,6 +686,7 @@ struct Request(TrivialRegisterPassable):
         var b = self.chunk_bytes()
         return _text(Int(b.unsafe_ptr()), len(b))
 
+    @always_inline
     def param(self, name: StringSpan) -> StringSpan[ImmUntrackedOrigin]:
         """A path parameter the application recorded (`add_param`; the
         router's `:name` segments), else empty."""
@@ -706,6 +736,7 @@ struct Request(TrivialRegisterPassable):
             while len(c[].params) > mark:
                 _ = c[].params.pop()
 
+    @always_inline
     def add_param(self, name: StringSpan, value: StringSpan):
         """Record a path parameter for `param` (at most 32). `name` must stay
         valid as long as the application does (its own strings); `value` is

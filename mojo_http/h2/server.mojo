@@ -64,7 +64,7 @@ from std.sys import size_of
 
 from mojo_http.http.ascii import ascii_prefix
 from mojo_http.http.buffer import ByteBuf, bytes_equal, copy_bytes
-from mojo_http.http.parser import byte, eq_ignore_case, host_valid, is_head_method, is_token, sendable_value, target_valid, utf8_valid
+from mojo_http.http.parser import eq_ignore_case, host_valid, is_head_method, is_token, sendable_value, target_valid, utf8_valid
 from mojo_http.http.response import ResponseFields, reason_phrase
 from mojo_http.http.server import (
     app_head,
@@ -147,6 +147,8 @@ from .frame import (
     SETTINGS_MAX_HEADER_LIST_SIZE,
     STREAM_CLOSED,
     WINDOW_UPDATE,
+    _put_header,
+    _put_length,
     append_frame_header,
     append_setting,
     append_u32,
@@ -158,6 +160,14 @@ from .frame import (
 )
 from .frame import COMPRESSION_ERROR as H2_COMPRESSION_ERROR
 from .hpack import (
+    PSEUDO_METHOD,
+    PSEUDO_PATH,
+    PSEUDO_SCHEME,
+    PSEUDO_AUTHORITY,
+    INDEXED_METHOD,
+    INDEXED_SCHEME,
+    INDEXED_PATH,
+    PSEUDO_PROTOCOL,
     COMPRESSION_ERROR,
     HPACK_OK,
     LIST_ABUSIVE,
@@ -325,8 +335,6 @@ struct H2(Movable):
     var hb_flags: Int
     var hb_frames: Int
     var hb_bad_dep: Bool
-    var hbuf: ByteBuf
-    """Response header block being encoded."""
     var enc: HpackEncoder
     """Response fields already sent on this connection (RFC 7541 2.3.2)."""
     var alt_svc_sent: Bool
@@ -438,7 +446,6 @@ struct H2(Movable):
         self.hb_flags = 0
         self.hb_frames = 0
         self.hb_bad_dep = False
-        self.hbuf = ByteBuf(0)
         self.enc = HpackEncoder()
         self.alt_svc_sent = False
         self.num = ByteBuf(0)
@@ -1060,6 +1067,21 @@ def _build_head(h: H2Ptr, i: Int) -> Bool:
     return ok
 
 
+def _literal_pseudo(p: Int, n: Int) -> Int:
+    """The same identifiers as the decoders use for static names, or 0."""
+    if _eq(p, n, ":method"):
+        return PSEUDO_METHOD
+    if _eq(p, n, ":path"):
+        return PSEUDO_PATH
+    if _eq(p, n, ":scheme"):
+        return PSEUDO_SCHEME
+    if _eq(p, n, ":authority"):
+        return PSEUDO_AUTHORITY
+    if _eq(p, n, ":protocol"):
+        return PSEUDO_PROTOCOL
+    return 0
+
+
 def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http3: Bool = False) -> Bool:
     """A request's decoded fields (bytes in the context's inbuf, four Ints
     each) as the context's RequestHead, by HTTP/2's rules, which HTTP/3
@@ -1100,30 +1122,34 @@ def build_request_head(sc: ConnPtr, fields: List[Int], mut expect_out: Int, http
         var nl = f[unsafe_offset=4 * k + 1]
         var vo = f[unsafe_offset=4 * k + 2]
         var vl = f[unsafe_offset=4 * k + 3]
-        if nl > 0 and _b(base + no) == 0x3A:
+        if no < 0 or (nl > 0 and _b(base + no) == 0x3A):
+            # Static names and literal names share ordering, duplicate
+            # and value checks. An indexed method or scheme has a
+            # known token or ASCII scheme from the RFC table.
+            var kind = no if no < 0 else _literal_pseudo(base + no, nl)
             if first_regular != nf:
                 return False  # pseudo-header after a regular field
             # is_token, target_valid and host_valid already require
             # ASCII. Only scheme and protocol need a separate UTF-8 pass.
-            if _eq(base + no, nl, ":method"):
+            if kind == PSEUDO_METHOD or kind == INDEXED_METHOD:
                 # A token, as an HTTP/1.1 request line holds (RFC 9110 9.1):
                 # whatever forwards this request writes it into one.
-                if method >= 0 or not is_token(base + vo, vl):
+                if method >= 0 or (kind != INDEXED_METHOD and not is_token(base + vo, vl)):
                     return False
                 method = k
-            elif _eq(base + no, nl, ":path"):
+            elif kind == PSEUDO_PATH or kind == INDEXED_PATH:
                 if path >= 0 or vl == 0:
                     return False
                 path = k
-            elif _eq(base + no, nl, ":scheme"):
-                if scheme >= 0 or not utf8_valid(base + vo, vl):
+            elif kind == PSEUDO_SCHEME or kind == INDEXED_SCHEME:
+                if scheme >= 0 or (kind != INDEXED_SCHEME and not utf8_valid(base + vo, vl)):
                     return False
                 scheme = k
-            elif _eq(base + no, nl, ":authority"):
+            elif kind == PSEUDO_AUTHORITY:
                 if authority >= 0 or not host_valid(base + vo, vl):
                     return False
                 authority = k
-            elif _eq(base + no, nl, ":protocol"):
+            elif kind == PSEUDO_PROTOCOL:
                 if protocol >= 0 or vl == 0 or not utf8_valid(base + vo, vl):
                     return False
                 protocol = k
@@ -1320,7 +1346,7 @@ def _decode_head(h: H2Ptr, i: Int, end_stream: Bool, bad_dep: Bool, blk: Int, n:
     var s = _slot(h, i)
     var sc = _conn(s[].ctx)
     h[].fields.clear()
-    var code = h[].dec.decode(_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
+    var code = h[].dec.decode[True](_t(h)[], blk, n, sc[].inbuf, h[].fields, h[].max_head)
     if end_stream:
         s[].state = _RESPONDING
         s[].deadline = -1
@@ -1494,7 +1520,7 @@ def _simple(h: H2Ptr, i: Int, code: Int):
     sc[].resp_headers.append_str("Content-Type: text/plain\r\n")
     sc[].resp_body.clear()
     sc[].resp_body.append_int(code)
-    sc[].resp_body.append_byte(byte[" "]())
+    sc[].resp_body.append_byte(UInt8(ord(" ")))
     sc[].resp_body.append_str(reason_phrase(code))
     sc[].resp_body.append_str("\n")
     _respond(h, i)
@@ -1540,8 +1566,8 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
         app_head(sc)
     sc[].head_made = True
     var t = _t(h)
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    hb[].clear()
+    var hb = _out(h)
+    var start = _begin_block(hb[], sid, end)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     var cx = _ctx(sc[].ctx)
     cx[].date.update(exec_at(h[].ex)[].now())
@@ -1567,7 +1593,7 @@ def _send_headers(h: H2Ptr, sid: Int, sc: ConnPtr, code: Int, length: Int, end: 
             # "Alt-Svc: <value>\r\n": the value, as a field.
             enc[].field(hb[], t[], Int("alt-svc".ptr()), 7, cx[].alt_svc.read_ptr() + 9, cx[].alt_svc.readable() - 11)
     _encode_fields(h, sc[].resp_headers.read_ptr(), nf)
-    _emit_block(h, sid, end)
+    _finish_block(hb[], start, sid, h[].peer_max_frame)
 
 
 def _has_trailers(s: SlotPtr, sc: ConnPtr) -> Bool:
@@ -1577,19 +1603,19 @@ def _has_trailers(s: SlotPtr, sc: ConnPtr) -> Bool:
 def _send_trailers(h: H2Ptr, sid: Int, sc: ConnPtr):
     """The response's trailers (`Response.trailer`): a HEADERS block that
     ends the stream."""
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    hb[].clear()
+    var hb = _out(h)
+    var start = _begin_block(hb[], sid, True)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     enc[].begin_block(hb[])
     _encode_fields(h, sc[].resp_trailers.read_ptr(), sc[].resp_trailers.readable())
-    _emit_block(h, sid, True)
+    _finish_block(hb[], start, sid, h[].peer_max_frame)
 
 
 def _encode_fields(h: H2Ptr, start: Int, n: Int):
     """Fields as Response.header (or `trailer`) wrote them, "name: value\r\n"
     (already free of CR, LF and NUL), into the block being built."""
     var t = _t(h)
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hb = _out(h)
     var enc = Pointer(to=h[].enc).unsafe_origin_cast[MutUntrackedOrigin]()
     var fields = ResponseFields(start, n)
     while fields.next():
@@ -1597,23 +1623,45 @@ def _encode_fields(h: H2Ptr, start: Int, n: Int):
             enc[].field(hb[], t[], fields.name, fields.name_len, fields.value, fields.value_len)
 
 
-def _emit_block(h: H2Ptr, sid: Int, end: Bool):
-    """The block built: HEADERS, then CONTINUATION frames if it's larger
-    than a frame."""
-    var hb = Pointer(to=h[].hbuf).unsafe_origin_cast[MutUntrackedOrigin]()
-    var out = _out(h)
-    var total = hb[].readable()
-    var src = hb[].read_ptr()
-    var n = min(total, h[].peer_max_frame)
-    var flags = (FLAG_END_STREAM if end else 0) | (FLAG_END_HEADERS if n == total else 0)
-    append_frame_header(out[], n, HEADERS, flags, sid)
-    out[].append(src, n)
-    var off = n
-    while off < total:
-        var k = min(total - off, h[].peer_max_frame)
-        append_frame_header(out[], k, CONTINUATION, FLAG_END_HEADERS if off + k == total else 0, sid)
-        out[].append(src + off, k)
-        off += k
+@always_inline
+def _begin_block(mut out: ByteBuf, sid: Int, end: Bool) -> Int:
+    """Encode straight into the output queue. Remember an offset from
+    the unread bytes so compaction and growth leave it valid."""
+    var at = out.readable()
+    var flags = FLAG_END_HEADERS | (FLAG_END_STREAM if end else 0)
+    append_frame_header(out, 0, HEADERS, flags, sid)
+    return at
+
+
+@always_inline
+def _finish_block(mut out: ByteBuf, at: Int, sid: Int, limit: Int):
+    var total = out.readable() - at - FRAME_HEADER
+    var first = out.unsafe_tail().unsafe_offset(-total - FRAME_HEADER)
+    if total <= limit:
+        _put_length(first, total)
+    else:
+        _put_length(first, limit)
+        first[unsafe_offset=4] &= UInt8(FLAG_END_STREAM)
+        _split_block(out, total, sid, limit)
+
+
+@no_inline
+def _split_block(mut out: ByteBuf, total: Int, sid: Int, limit: Int):
+    """Make room for CONTINUATION headers. Move each subsequent
+    fragment once, last first so its source is still intact."""
+    var last = (total - 1) // limit
+    out.reserve(last * FRAME_HEADER)
+    # One allocation with overlapping byte ranges, as in ByteBuf.compact.
+    var data = out.write_ptr() - total
+    for i in range(last, 0, -1):
+        var off = i * limit
+        var n = min(total - off, limit)
+        var dst = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=data + off + i * FRAME_HEADER)
+        var src = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=data + off)
+        unsafe_memmove(dest=dst, src=src, count=n)
+        var flags = FLAG_END_HEADERS if i == last else 0
+        _put_header(dst.unsafe_offset(-FRAME_HEADER), n, CONTINUATION, flags, sid)
+    out.commit(last * FRAME_HEADER)
 
 
 # --------------------------------------------------------------------------
@@ -2079,8 +2127,8 @@ comptime _MAX_PIECES = 32
 
 @always_inline
 def _piece(h: H2Ptr, addr: Int, n: Int):
-    h[].pieces.append(addr)
-    h[].pieces.append(n)
+    var pair: Array[Int, 2] = [addr, n]
+    h[].pieces.extend(Span(pair))
 
 
 @always_inline
@@ -2123,13 +2171,11 @@ def _record_taken(h: H2Ptr, used: Int, k: Int, eo: Int, total: Int):
     var c = _c(h)
     c[].out.consume(used)
     h[].out_gone += used
-    var j = h[].ext_head
-    while j < k:
-        h[].ext_bytes -= h[].ext[j].n - (h[].ext_off if j == h[].ext_head else 0)
+    # Everything in the record outside `out` came from file blocks,
+    # including partial chunks on either end.
+    h[].ext_bytes -= total - used
+    for j in range(h[].ext_head, k):
         shared_release(h[].ext[j].block)
-        j += 1
-    if k < len(h[].ext):
-        h[].ext_bytes -= eo - (h[].ext_off if k == h[].ext_head else 0)
     h[].ext_head = k
     h[].ext_off = eo
     h[].sent += total
@@ -2143,14 +2189,15 @@ def _flush_pieces(h: H2Ptr) -> Int:
     bytes are encrypted straight from it. 1 once `ext` is empty (what's
     left in `out` then goes as usual), WANT_READ/WANT_WRITE, or an error."""
     var c = _c(h)
-    var room = conn_tx(c)[].record_room(c[].tx_state)
+    var tx = conn_tx(c)
+    var room = tx[].record_room(c[].tx_state)
     while h[].ext_head < len(h[].ext):
         h[].pieces.clear()
         var used = 0
         var k = h[].ext_head
         var eo = h[].ext_off
         var total = _gather_record(h, room, used, k, eo)
-        var r = conn_tx(c)[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
+        var r = tx[].send_pieces(c[].src, c[].gen, c[].tx_state, Int(h[].pieces.unsafe_ptr()), len(h[].pieces) // 2, total)
         if r < 0:
             _written(h)
             return r

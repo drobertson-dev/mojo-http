@@ -2098,13 +2098,11 @@ struct QuicConn(Movable):
 
     def _stream_can_send(self, i: Int) -> Bool:
         var s = Pointer(to=self.streams[i])
-        if s[].stopped or s[].reset_code >= 0 or not s[].send.has_data():
+        if s[].stopped or s[].reset_code >= 0:
             return False
-        if not s[].send.lost.is_empty():
-            return True
-        if s[].send.next_new < s[].send.end:
-            return s[].send.next_new < s[].send_limit and self.sent_data < self.max_data_peer
-        return True  # a FIN alone
+        var off = 0
+        var lost = False
+        return s[].send._frame_range(s[].send_limit, self.max_data_peer - self.sent_data, off, lost) >= 0
 
     def datagram_size(self) -> Int:
         """The size of a full datagram to this client."""
@@ -2452,29 +2450,24 @@ struct QuicConn(Movable):
         var prefix = self.payload.readable()
         var at = prefix
         for i in range(first_stream, len(self.streams)):
+            var s = Pointer(to=self.streams[i])
+            if s[].stopped or s[].reset_code >= 0:
+                continue
             while True:
                 # A full packet has no room for any further stream.
                 if budget - at <= 32:
                     return at - prefix
-                if not self._stream_can_send(i):
+                var off = 0
+                var lost = False
+                var n = s[].send._frame_range(s[].send_limit, self.max_data_peer - self.sent_data, off, lost)
+                if n < 0:
                     break
-                var s = Pointer(to=self.streams[i])
                 # The frame's header, at most: its type, the stream ID, an
                 # offset no larger than the stream's end, a length of two
                 # bytes (a packet holds less than 16 KiB).
                 comptime assert PMTU_MAX < 16384, "a STREAM length fits in two bytes"
                 var room = budget - at - 3 - varint_size(s[].id) - varint_size(s[].send.end)
-                var off = 0
-                var n = 0
-                if not s[].send.next_range(room, off, n):
-                    break
-                var is_new = off + n > s[].send.next_new
-                if is_new:
-                    var allowed = min(s[].send_limit, off + (self.max_data_peer - self.sent_data))
-                    if off + n > allowed:
-                        n = max(allowed - off, 0)
-                        if n == 0 and not (s[].send.fin and off == s[].send.end):
-                            break
+                n = min(n, room)
                 var fin = s[].send.fin_with(off, n)
                 # off <= end, and n <= room. Even a retransmission
                 # cannot need more bytes than the header allowed above.
@@ -2488,10 +2481,12 @@ struct QuicConn(Movable):
                 if n > 0:
                     s[].send.copy_range(body + at, off, n)
                     at += n
-                if is_new:
-                    self.sent_data += off + n - max(off, s[].send.next_new)
-                s[].send.sent(off, n)
+                s[].send._sent_frame(off, n, fin, lost)
+                if not lost:
+                    self.sent_data += n
                 var record: Array[Int, 4] = [_ITEM_STREAM_FIN if fin else _ITEM_STREAM, s[].id, off, n]
                 items.extend(Span(record))
                 eliciting = True
+                if not lost and off + n == s[].send.end:
+                    break
         return at - prefix

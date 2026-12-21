@@ -6,7 +6,7 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 
-from mojo_http.http.buffer import ByteBuf
+from mojo_http.http.buffer import ByteBuf, bytes_equal
 from mojo_http.h2.hpack import (
     COMPRESSION_ERROR,
     HPACK_OK,
@@ -15,6 +15,8 @@ from mojo_http.h2.hpack import (
     HpackTables,
     LIST_ABUSIVE,
     LIST_TOO_LARGE,
+    append_prefixed_int,
+    append_string_literal,
     encode_field,
     encode_status,
 )
@@ -187,6 +189,44 @@ def test_huffman_rfc_strings() raises:
     _ = s^
     _ = coded^
     _ = back^
+
+
+def test_string_literal_lengths_and_fallback() raises:
+    # A short literal can try the coded form over its final destination.
+    # Compare to the two-pass result even when part of the coded form
+    # fits, then the remainder makes it no shorter than the original.
+    var t = HpackTables()
+    for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 30, 31, 32, 63, 126, 127, 128, 255, 256]:
+        for mixed in [False, True]:
+            var bytes = List[UInt8](length=n, fill=65)
+            for i in range(n):
+                bytes[i] = UInt8(255 if mixed and i >= n // 2 else 65 + i % 26)
+            var p = Int(bytes.unsafe_ptr()) if n > 0 else 0
+            for lower in [False, True]:
+                var coded = ByteBuf(0)
+                t.huffman_encode(p, n, lower, coded)
+                assert_equal(coded.readable(), t.huffman_length(p, n, lower))
+                for prefix in [3, 5, 7]:
+                    var flags = 0x20 if prefix == 3 else (0x40 if prefix == 5 else 0)
+                    for plain in [False, True]:
+                        var want = ByteBuf(0)
+                        if not plain and coded.readable() < n:
+                            append_prefixed_int(want, coded.readable(), prefix, flags | (1 << prefix))
+                            want.append(coded.read_ptr(), coded.readable())
+                        else:
+                            append_prefixed_int(want, n, prefix, flags)
+                            for c in bytes:
+                                want.append_byte(c + 32 if lower and 65 <= c <= 90 else c)
+                        var got = ByteBuf(n + 4)
+                        got.append_str("old.")
+                        got.consume(3)
+                        append_string_literal(got, t, p, n, prefix, flags, lower, plain)
+                        assert_equal(got.readable(), 1 + want.readable())
+                        assert_true(bytes_equal(got.read_ptr() + 1, want.read_ptr(), want.readable()))
+                        _ = got^
+                        _ = want^
+                _ = coded^
+            _ = bytes^
 
 
 def test_bad_huffman_padding() raises:

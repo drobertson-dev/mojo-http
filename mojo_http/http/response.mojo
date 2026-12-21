@@ -5,7 +5,6 @@ from std.ffi import external_call
 from std.memory import pack_bits
 
 from .buffer import ByteBuf
-from .parser import byte
 
 
 @always_inline
@@ -145,8 +144,8 @@ def unix_time_seconds() -> Int:
 
 
 def _two(mut out: ByteBuf, v: Int):
-    out.append_byte(byte["0"]() + UInt8(v // 10))
-    out.append_byte(byte["0"]() + UInt8(v % 10))
+    out.append_byte(UInt8(ord("0")) + UInt8(v // 10))
+    out.append_byte(UInt8(ord("0")) + UInt8(v % 10))
 
 
 def append_http_date(mut out: ByteBuf, unix_seconds: Int):
@@ -173,15 +172,15 @@ def append_http_date(mut out: ByteBuf, unix_seconds: Int):
     out.append(Int(WEEKDAYS.ptr()) + wd * 3, 3)
     out.append_str(", ")
     _two(out, d)
-    out.append_byte(byte[" "]())
+    out.append_byte(UInt8(ord(" ")))
     out.append(Int(MONTHS.ptr()) + (m - 1) * 3, 3)
-    out.append_byte(byte[" "]())
+    out.append_byte(UInt8(ord(" ")))
     out.append_int(y)
-    out.append_byte(byte[" "]())
+    out.append_byte(UInt8(ord(" ")))
     _two(out, secs // 3600)
-    out.append_byte(byte[":"]())
+    out.append_byte(UInt8(ord(":")))
     _two(out, (secs // 60) % 60)
-    out.append_byte(byte[":"]())
+    out.append_byte(UInt8(ord(":")))
     _two(out, secs % 60)
     out.append_str(" GMT")
 

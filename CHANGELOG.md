@@ -39,6 +39,10 @@
   handlers in order and limits queued output. A stream can send a
   cached static file directly and keeps its bytes alive through the
   last frame, even when it has to wait for flow control credit.
+- **HTTP/2 writes response headers into the output queue.** This
+  removes the separate buffer for assembling and copying header blocks.
+  See the [four-CPU measurements](bench/README.md#http2-on-four-logical-cpus)
+  for static files and JSON across the changes in this release.
 - **The JSON writer reserves space for nested fields together.** It
   assembles member names at compile time and writes strings, integers
   and separators into the response buffer. See the

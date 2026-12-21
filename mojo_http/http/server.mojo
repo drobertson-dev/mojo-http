@@ -141,7 +141,6 @@ from .buffer import ByteBuf
 from .parser import (
     ChunkedDecoder,
     RequestHead,
-    byte,
     eq_ignore_case,
     is_head_method,
     is_token,
@@ -1731,7 +1730,7 @@ def _begin_response(c: ConnPtr, code: Int, room: Int = 4096):
     else:
         c[].out.append_str("HTTP/1.1 ")
         c[].out.append_int(code)
-        c[].out.append_byte(byte[" "]())
+        c[].out.append_byte(UInt8(ord(" ")))
         c[].out.append_str(reason_phrase(code))
         c[].out.append_str("\r\n")
         c[].out.append(ctx[].date.line.read_ptr(), ctx[].date.line.readable())
@@ -1918,7 +1917,7 @@ def _error_response(c: ConnPtr, code: Int):
     c[].resp_headers.append_str("Content-Type: text/plain\r\n")
     c[].resp_body.clear()
     c[].resp_body.append_int(code)
-    c[].resp_body.append_byte(byte[" "]())
+    c[].resp_body.append_byte(UInt8(ord(" ")))
     c[].resp_body.append_str(reason_phrase(code))
     c[].resp_body.append_str("\n")
     _assemble(c)

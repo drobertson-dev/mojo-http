@@ -3,7 +3,9 @@
 Decoding turns a header block into field bytes appended to a `ByteBuf`, with
 4 ints per field (name offset, name length, value offset, value length, from
 the buffer's base: the layout of `RequestHead.headers`), and no allocation
-per field. The dynamic table keeps its entries' bytes in one buffer, oldest
+per field. For the server's request heads only, a negative name offset
+identifies a pseudo-header whose name was in the static table.
+The dynamic table keeps its entries' bytes in one buffer, oldest
 first, compacted when the end is reached; eviction drops from the front.
 Huffman strings decode a byte at a time with a state table built
 from the RFC's code (tables.mojo), once per process.
@@ -13,6 +15,7 @@ peer's SETTINGS_HEADER_TABLE_SIZE. Strings are Huffman-coded when shorter.
 """
 
 
+from std.bit import byte_swap
 from std.ffi import _Global
 from std.memory import bitcast
 from std.os import abort
@@ -240,32 +243,66 @@ struct HpackTables(Movable):
         return (e & _ACCEPT) != 0
 
     def huffman_length(self, src: Int, n: Int, lower: Bool) -> Int:
+        if n == 0:
+            return 0
         var bits = 0
         var p = self._huff[].huff_bits.unsafe_ptr()
+        var data = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
         for i in range(n):
-            var c = _b(src + i)
+            var c = Int(data[unsafe_offset=i])
             bits += p[unsafe_offset=_lower(c) if lower else c]
         return (bits + 7) // 8
 
     def huffman_encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf):
-        out.reserve(self.huffman_length(src, n, lower))
+        self._encode(src, n, lower, out, self.huffman_length(src, n, lower))
+
+    def _encode(self, src: Int, n: Int, lower: Bool, mut out: ByteBuf, size: Int):
+        """Write the `size` bytes counted by huffman_length. Fewer than
+        32 bits remain before each code, which adds at most 30 more."""
+        if n == 0:
+            return
+        out.reserve(size)
+        var written = self._write_huffman[False](src, n, lower, out.unsafe_tail())
+        out.commit(written)
+
+    @always_inline
+    def _write_huffman[only_shorter: Bool](self, src: Int, n: Int, lower: Bool, dst: MutPointer[UInt8, ...]) -> Int:
+        """There is space at dst for the encoded length. With only_shorter,
+        space for n bytes suffices. Stop if the complete encoding cannot
+        beat n and leave the partial result uncommitted."""
+        var data = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=src)
         var codes = self._huff[].huff_code.unsafe_ptr()
         var lens = self._huff[].huff_bits.unsafe_ptr()
         var acc = UInt64(0)
         var bits = 0
+        var k = 0
         for i in range(n):
-            var c = _b(src + i)
+            var c = Int(data[unsafe_offset=i])
             if lower:
                 c = _lower(c)
-            acc = (acc << UInt64(lens[unsafe_offset=c])) | UInt64(codes[unsafe_offset=c])
-            bits += lens[unsafe_offset=c]
-            while bits >= 8:
-                bits -= 8
-                out.append_byte(UInt8((acc >> UInt64(bits)) & 255))
-            acc &= (UInt64(1) << UInt64(bits)) - 1
+            var length = lens[unsafe_offset=c]
+            acc = (acc << UInt64(length)) | UInt64(codes[unsafe_offset=c])
+            bits += length
+            if bits >= 32:
+                bits -= 32
+                comptime if only_shorter:
+                    if n - k <= 4:
+                        return n
+                var word = UInt32((acc >> UInt64(bits)) & 0xFFFFFFFF)
+                dst.unsafe_store(k, bitcast[DType.uint8, 4](byte_swap(word)))
+                k += 4
+        comptime if only_shorter:
+            if ((bits + 7) >> 3) >= n - k:
+                return n
+        while bits >= 8:
+            bits -= 8
+            dst[unsafe_offset=k] = UInt8((acc >> UInt64(bits)) & 255)
+            k += 1
         if bits > 0:
             # Pad with the most significant bits of EOS (all ones).
-            out.append_byte(UInt8(((acc << UInt64(8 - bits)) | ((UInt64(1) << UInt64(8 - bits)) - 1)) & 255))
+            dst[unsafe_offset=k] = UInt8(((acc << UInt64(8 - bits)) | ((UInt64(1) << UInt64(8 - bits)) - 1)) & 255)
+            k += 1
+        return k
 
     def static_name_index(self, name: Int, n: Int) -> Int:
         """The first static entry with this name (compared in lowercase), or 0."""
@@ -287,6 +324,33 @@ struct HpackTables(Movable):
 @always_inline
 def _hex(c: Int) -> Int:
     return c - 48 if c <= 57 else c - 87
+
+
+# HPACK and QPACK can identify request pseudo-headers directly from
+# their static tables. Use the name offset for this while building the
+# request head. Values still belong to the request and both lengths
+# still count towards its size. INDEXED means the value was static too.
+# These markers never appear in RequestHead.headers or in trailers.
+comptime PSEUDO_METHOD = -1
+comptime PSEUDO_PATH = -2
+comptime PSEUDO_SCHEME = -3
+comptime PSEUDO_AUTHORITY = -4
+comptime INDEXED_METHOD = -5
+comptime INDEXED_SCHEME = -6
+comptime INDEXED_PATH = -7
+comptime PSEUDO_PROTOCOL = -8  # classified from a literal name
+
+
+@always_inline
+def _pseudo[indexed: Bool](index: Int) -> Int:
+    """HPACK static indices 1 through 7. A literal uses just the name."""
+    if index == 1:
+        return PSEUDO_AUTHORITY
+    if index < 4:
+        return INDEXED_METHOD if indexed else PSEUDO_METHOD
+    if index < 6:
+        return INDEXED_PATH if indexed else PSEUDO_PATH
+    return INDEXED_SCHEME if indexed else PSEUDO_SCHEME
 
 
 struct HpackDecoder(Movable):
@@ -401,12 +465,15 @@ struct HpackDecoder(Movable):
         pos += length
         return True
 
-    def decode(
+    def decode[request: Bool = False](
         mut self, t: HpackTables, p: Int, n: Int, mut out: ByteBuf, mut fields: List[Int], max_list: Int
     ) -> Int:
         """Decode the header block at `p` (n bytes): field bytes onto `out`,
         4 ints per field onto `fields` (offsets from `out`'s base, so `out`
         must have no consumed bytes: growing it would compact them away).
+        With `request`, a pseudo-header can have a negative name offset
+        for `build_request_head`. An incremental literal always needs
+        the name bytes for the dynamic table.
         HPACK_OK, LIST_TOO_LARGE (consistent; over `max_list`, measured as
         RFC 9113 does: name + value + 32 per field), LIST_ABUSIVE or
         COMPRESSION_ERROR."""
@@ -441,6 +508,10 @@ struct HpackDecoder(Movable):
                     # Dynamic entries store the name immediately before
                     # the value, so the two can go in as one span.
                     out.append(name, name_len + value_len)
+                elif request and index <= 7:
+                    name_off = _pseudo[True](index)
+                    value_off = out.end
+                    out.append(value, value_len)
                 else:
                     out.reserve(name_len + value_len)
                     out.append(name, name_len)
@@ -455,10 +526,14 @@ struct HpackDecoder(Movable):
                     var value = 0
                     if not self._lookup(t, index, name, name_len, value, value_len):
                         return COMPRESSION_ERROR
-                    out.append(name, name_len)
-                elif not self._string(t, p, n, pos, out):
-                    return COMPRESSION_ERROR
-                name_len = out.end - name_off
+                    if request and index <= 7 and not incremental:
+                        name_off = _pseudo[False](index)
+                    else:
+                        out.append(name, name_len)
+                else:
+                    if not self._string(t, p, n, pos, out):
+                        return COMPRESSION_ERROR
+                    name_len = out.end - name_off
                 value_off = out.end
                 if not self._string(t, p, n, pos, out):
                     return COMPRESSION_ERROR
@@ -501,24 +576,40 @@ def _append_long(mut out: ByteBuf, first: Int, var rest: Int):
     out.append_byte(UInt8(rest))
 
 
+@always_inline
 def append_string_literal(
-    mut out: ByteBuf, huff: HpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, plain: Bool = False
+    mut out: ByteBuf, huff: HpackTables, src: Int, n: Int, prefix: Int, flags: Int, lower: Bool, var plain: Bool = False
 ):
     """`n` bytes at `src` as a string literal (RFC 7541 5.2; RFC 9204 4.1.2):
     its length with a `prefix`-bit prefix, the Huffman flag just above it,
     `flags` above that; Huffman coded when that is shorter and not `plain`,
     and lowercased if `lower`."""
-    var coded = n if plain else huff.huffman_length(src, n, lower)
+    # Each symbol takes at least five bits. Fewer than three bytes
+    # cannot shrink. When both lengths fit in the prefix, leave one
+    # byte for it and try the encoded form without counting first.
+    if not plain and n >= 3 and n < (1 << prefix) - 1:
+        out.reserve(n + 1)
+        var p = out.unsafe_tail()
+        var size = huff._write_huffman[True](src, n, lower, p.unsafe_offset(1))
+        if size < n:
+            p[] = UInt8(flags | (1 << prefix) | size)
+            out.commit(size + 1)
+            return
+        plain = True
+    var coded = n if plain or n < 3 else huff.huffman_length(src, n, lower)
     if coded < n:
         append_prefixed_int(out, coded, prefix, flags | (1 << prefix))
-        huff.huffman_encode(src, n, lower, out)
+        huff._encode(src, n, lower, out, coded)
         return
     append_prefixed_int(out, n, prefix, flags)
     if not lower:
         out.append(src, n)
         return
+    out.reserve(n)
+    var p = out.unsafe_tail()
     for i in range(n):
-        out.append_byte(UInt8(_lower(_b(src + i))))
+        p[unsafe_offset=i] = UInt8(_lower(_b(src + i)))
+    out.commit(n)
 
 
 def encode_status(mut out: ByteBuf, t: HpackTables, status: Int):

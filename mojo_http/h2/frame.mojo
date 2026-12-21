@@ -90,14 +90,23 @@ def frame_stream(p: Int) -> Int:
 
 def append_frame_header(mut out: ByteBuf, length: Int, kind: Int, flags: Int, stream: Int):
     out.reserve(FRAME_HEADER + (length if 0 <= length <= 0xFFFFFF else 0))
-    var h = out.unsafe_tail()
+    _put_header(out.unsafe_tail(), length, kind, flags, stream)
+    out.commit(FRAME_HEADER)
+
+
+@always_inline
+def _put_length(h: MutPointer[UInt8, ...], length: Int):
     h[unsafe_offset=0] = UInt8((length >> 16) & 255)
     h[unsafe_offset=1] = UInt8((length >> 8) & 255)
     h[unsafe_offset=2] = UInt8(length & 255)
+
+
+@always_inline
+def _put_header(h: MutPointer[UInt8, ...], length: Int, kind: Int, flags: Int, stream: Int):
+    _put_length(h, length)
     h[unsafe_offset=3] = UInt8(kind)
     h[unsafe_offset=4] = UInt8(flags)
     _put_u32(h.unsafe_offset(5), stream & 0x7FFFFFFF)
-    out.commit(FRAME_HEADER)
 
 
 @always_inline
