@@ -14,7 +14,7 @@ from mojo_http.http import HttpServer, Request, Response, ServerConfig, Stream
 from mojo_http.http.buffer import ByteBuf
 from mojo_http.http.parser import find_head_end
 from mojo_http.http.server import Conn
-from mojo_http.net import TcpStream, connect
+from mojo_http.net import connect
 from mojo_http.runtime import Channel, Runtime, now_ns, sleep_ms, spawn
 
 
@@ -1227,7 +1227,7 @@ def test_the_connections_record_is_laid_out_as_measured() raises:
     # end (bench/README.md, 2026-11-19). So a new field goes at the end.
     # If one has to go earlier, measure (baseline-h2c and async at
     # thousands of connections), and then change these numbers.
-    assert_equal(conn_layout(), "472 608 632 640 728 880", "Conn's layout changed: see the comment above this line")
+    assert_equal(conn_layout(), "472 608 632 640 728 888", "Conn's layout changed: see the comment above this line")
 
 
 def main() raises:

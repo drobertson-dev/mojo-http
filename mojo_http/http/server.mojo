@@ -48,35 +48,14 @@ Architecture:
 
 from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
-from std.os import getenv
 from std.sys import CompilationTarget, size_of
 
 from mojo_http.h2.frame import PREFACE, PREFACE_LEN
-from mojo_http.h2.server import (
-    h2_body_step,
-    h2_drain,
-    h2_file_send,
-    h2_pool_free,
-    h2_shared_send,
-    h2_step,
-    h2_stream_send,
-    h2_tables_free,
-)
-from mojo_http.h3.server import (
-    h3_body_step,
-    h3_drain,
-    h3_endpoint,
-    h3_endpoint_free,
-    h3_file_send,
-    h3_server_of,
-    h3_shared_send,
-    h3_stream_send,
-    h3_tables_free,
-)
-from mojo_http.quic.server import serve_quic
+from mojo_http.h2.server import h2_body_step, h2_file_send, h2_shared_send, h2_step, h2_stream_send
+from mojo_http.h3.server import h3_body_step, h3_file_send, h3_shared_send, h3_stream_send
 from .shared import shared_bytes
-from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
-from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, adopt_connection, unbind_unix, unix_path
+from .compress import compress_buffered, compress_file_piece, compress_piece, stream_end
+from mojo_http.net.tcp import adopt_connection
 from mojo_http.net.transport import (
     LINGER_BYTES,
     LINGER_NS,
@@ -86,18 +65,14 @@ from mojo_http.net.transport import (
     WANT_WRITE,
     TcpTransport,
     TransportOps,
-    transport_ops,
 )
-from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
+from mojo_http.platform.clock import deadline_after, ms_to_ns
 from mojo_http.platform.fs import pread
 from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_setsockopt_int
-from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, sys_peek
-from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
+from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, sys_peek
+from mojo_http.runtime import spawn
 from mojo_http.runtime._coro import suspend_into
-from mojo_http.quic.token import TOKEN_KEY_LEN
-from mojo_http.tls.crypto import random_bytes
-from mojo_http.tls.identity import CLIENT_AUTH_NONE, ClientAuth, ClientCertificate, no_client_certificate
-from mojo_http.tls.session import H2_ALPN, H3_ALPN, HTTP11_ALPN, TlsConfig, TlsTransport, tls_client_certificate, tls_reload
+from mojo_http.tls.identity import ClientCertificate, no_client_certificate
 from mojo_http.runtime.executor import (
     RawTask,
     current_executor,
@@ -111,7 +86,6 @@ from mojo_http.runtime.executor import (
     task_hint,
 )
 from mojo_http.runtime.io import (
-    ERR_CANCELLED,
     ERR_CLOSED,
     ERR_TIMED_OUT,
     GUARD_KEEP,
@@ -122,25 +96,14 @@ from mojo_http.runtime.io import (
     guard_with_check,
     src_at,
 )
-from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_begin_wait_room, io_budget_yield, io_slot, io_wake_check
-from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
-from .app import (
-    App,
-    AsyncHandler,
-    Endpoint,
-    FnApp,
-    HeadHook,
-    ResponseHook,
-    ResponseInfo,
-    Resolver,
-    _no_head_hook,
-    _on_response,
-    _resolve,
-)
+from mojo_http.runtime.io_wait import io_begin_wait, io_begin_wait_room, io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
+from .app import AsyncHandler, Endpoint, HeadHook, ResponseHook, Resolver, _no_head_hook
 from .balance import (
     BALANCE_ABOVE,
     BALANCE_GAP,
     BALANCE_HIGH,
+    balance_give_place,
     balance_post,
     balance_survey,
     moved_at,
@@ -154,21 +117,13 @@ from .parser import (
     RequestHead,
     eq_ignore_case,
     is_head_method,
-    is_token,
-    sendable_value,
-    load8,
-    printable8,
     find_head_end,
     load4,
-    parse_complete_head,
     parse_head_at,
-    path_start,
-    utf8_valid,
 )
 from .response import DateCache, reason_phrase
 from .settings import load_settings
-from .websocket import WS_LINGER, WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free, ws_held
-from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
+from .websocket import WS_LINGER, WebSocket, is_upgrade, ws_closing_step, ws_finish, ws_held
 from .handles import (
     Context,
     ERR_BUSY,
@@ -574,8 +529,9 @@ struct ServerCtx(Movable):
     """This worker's `_Stats` (owned by `_ServeArgs`)."""
     var conn_cap: Int
     """This worker's share of max_connections, while `capped`. A connection handed to
-    another worker takes its place with it (`Moved.slot`), so the shares move as the
-    connections do and add up to the limit as before."""
+    another worker takes its place with it, and when it closes the place goes back to
+    the worker that accepted it (`Conn.home`): the shares add up to the limit always,
+    and are what they were once the connections that moved are gone."""
     var capped: Bool
     """`max_connections` is set."""
     var balance: Int
@@ -929,6 +885,8 @@ struct Conn(Movable):
     var moved: Int
     """The connection's `Moved` record once it has left for another worker (S_MOVED),
     which its task hands on as it ends (`_conn_free`); else 0."""
+    var home: Int
+    """The worker that accepted it, whose place under `max_connections` it holds."""
 
     def __init__(out self, src: Int, gen: Int, ctx: Int, tx_state: Int):
         self.src = src
@@ -1018,6 +976,7 @@ struct Conn(Movable):
         self.ws = 0
         self.window = 0
         self.moved = 0
+        self.home = 0
 
     def __deinit__(deinit self):
         if self.body_buf != 0:
@@ -2378,19 +2337,30 @@ def conn_adopt(ctx: Int, moved: Int):
     var cx = _ctx(ctx)
     var m = moved_at(moved)
     if cx[].draining and m[].input.readable() == 0:
+        _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
         moved_drop(moved)
         return
+    var ex = exec_at(cx[].executor)
     var stream = adopt_connection(m[].fd, cx[].executor)
     if not stream.is_valid():
-        moved_free(moved)  # (its socket is closed)
+        # Its socket is closed, and the place it held is free.
+        _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
+        if m[].home != cx[].worker:
+            balance_give_place(cx[].balance, m[].home)
+        else:
+            cx[].conn_cap += 1
+            slot_free(ctx)
+        moved_free(moved)
         return
+    # What came with it was received by another worker: input this one's last reap of
+    # its ring does not cover (`Request._input_batch`).
+    ex[].io.reaps += 1
     var s = src_at(stream.src)
     s[].peer = m[].peer
     s[].peer6 = m[].peer6
     cx[].connections += 1
     cx[].holders += 1
-    if m[].slot:
-        cx[].conn_cap += 1
+    cx[].conn_cap += 1
     spawn(_serve_conn(stream.src, stream.gen, ctx, moved)).detach()
 
 
@@ -2403,6 +2373,7 @@ def _conn_arrive(c: ConnPtr, moved: Int):
     c[].h2_probe = False
     c[].requests = m[].requests
     c[].alt_svc_sent = m[].alt_svc_sent
+    c[].home = m[].home
     var n = m[].input.readable()
     if n > 0:
         conn_borrow_input(c, n)
@@ -2833,6 +2804,7 @@ def _conn_new(src: Int, gen: Int, ctx: Int, moved: Int) -> Int:
     cx[].conns.append(addr)
     c[].task = RawTask(ex[].current, rec_at(ex[].current)[].gen)
     task_hint(c[].task, addr)
+    c[].home = cx[].worker
     c[].h2_probe = cx[].config.h2
     c[].deadline = deadline_after(ex[].now(), cx[].idle_ns)
     if tx_state < 0:
@@ -2840,6 +2812,26 @@ def _conn_new(src: Int, gen: Int, ctx: Int, moved: Int) -> Int:
     if moved != 0:
         _conn_arrive(c, moved)
     return addr
+
+
+@always_inline
+def slot_free(ctx: Int):
+    """Under `max_connections`: a connection has closed or left, or a place has come
+    back. The accept loop goes on if it was waiting for one and there is one."""
+    var cx = _ctx(ctx)
+    if cx[].slot_wait.rec != 0 and cx[].connections < cx[].conn_cap:
+        _ = exec_at(cx[].executor)[].wake(cx[].slot_wait, WAKE_NOTIFY)
+        cx[].slot_wait = WaitToken(0, 0, 0)
+
+
+@always_inline
+def drain_look(ctx: Int):
+    """A connection or a piece of supervised work is over: if it was the last, a
+    graceful shutdown waiting for them goes on."""
+    var cx = _ctx(ctx)
+    if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
+        _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
+        cx[].watch = WaitToken(0, 0, 0)
 
 
 @no_inline
@@ -2852,14 +2844,15 @@ def _conn_free(addr: Int):
     _req_end(addr)
     if moved == 0:
         _bump(_StatsPtr(unsafe_from_address=cx[].stats)[].closed, 1)
-    elif cx[].capped:
+        if cx[].capped and c[].home != cx[].worker:
+            cx[].conn_cap -= 1
+            balance_give_place(cx[].balance, c[].home)
+    else:
         # Handed to another worker (neither closed nor, there, accepted): under
         # `max_connections` its place goes with it.
+        moved_at(moved)[].home = c[].home
         cx[].conn_cap -= 1
-        moved_at(moved)[].slot = True
-    if cx[].slot_wait.rec != 0 and cx[].connections < cx[].conn_cap:
-        _ = exec_at(cx[].executor)[].wake(cx[].slot_wait, WAKE_NOTIFY)
-        cx[].slot_wait = WaitToken(0, 0, 0)
+    slot_free(ctx)
     var last = cx[].conns.pop()
     if last != addr:
         cx[].conns[c[].reg] = last
@@ -2869,9 +2862,7 @@ def _conn_free(addr: Int):
     dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[Conn].single()))
     if moved != 0:
         _send_on(ctx, moved)
-    if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
-        _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
-        cx[].watch = WaitToken(0, 0, 0)
+    drain_look(ctx)
     _ctx_release(ctx)
 
 
@@ -3016,12 +3007,9 @@ def app_work_end(ctx: Int):
     """The work is done (from its task): the shutdown stops waiting for it,
     and the context's hold goes."""
     var cx = _ctx(ctx)
-    var ex = exec_at(cx[].executor)
     app_work_untrack(ctx)
     cx[].pending -= 1
-    if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
-        _ = ex[].wake(cx[].watch, WAKE_NOTIFY)
-        cx[].watch = WaitToken(0, 0, 0)
+    drain_look(ctx)
     _ctx_release(ctx)
 
 

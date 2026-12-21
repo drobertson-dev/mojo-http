@@ -2,55 +2,28 @@
 
 from std.ffi import c_int
 from std.atomic import Atomic, Ordering
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memmove
+from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import getenv
 from std.sys import CompilationTarget, size_of
-from mojo_http.h2.frame import PREFACE, PREFACE_LEN
-from mojo_http.h2.server import (
-    h2_body_step,
-    h2_drain,
-    h2_file_send,
-    h2_held,
-    h2_pool_free,
-    h2_shared_send,
-    h2_step,
-    h2_stream_send,
-    h2_tables_free,
-)
+from mojo_http.h2.server import h2_drain, h2_held, h2_pool_free, h2_tables_free
 from mojo_http.h3.server import (
-    h3_body_step,
     h3_drain,
     h3_endpoint,
     h3_endpoint_free,
-    h3_file_send,
     h3_active,
     h3_server_of,
-    h3_shared_send,
     h3_shed,
-    h3_stream_send,
     h3_tables_free,
 )
 from mojo_http.quic.server import serve_quic
-from .shared import shared_bytes
-from .compress import compress_buffered, compress_file_piece, compress_piece, compressor_free, stream_end
+from .compress import compressor_free
 from mojo_http.net.tcp import LISTEN_FD_ENV, SharedListener, unbind_unix, unix_path
 from mojo_http.net.udp import route_by_connection_id, udp_bound_fd
-from mojo_http.net.transport import (
-    LINGER_BYTES,
-    LINGER_NS,
-    PROTO_H2,
-    PROTO_HTTP11,
-    WANT_READ,
-    WANT_WRITE,
-    TcpTransport,
-    TransportOps,
-    transport_ops,
-)
+from mojo_http.net.transport import TcpTransport, TransportOps, transport_ops
 from mojo_http.platform.clock import NEVER_NS, deadline_after, monotonic_ns, ms_to_ns
-from mojo_http.platform.fs import pread
 from mojo_http.platform.memory import MemoryGauge
 from mojo_http.platform.socket import IPPROTO_TCP, TCP_QUICKACK, sys_queued, sys_setsockopt_int
-from mojo_http.platform.socket import PEEK_DATA, PEEK_NONE, Ipv6, format_ipv4, format_ipv6, reserve_descriptors, sys_close, sys_peek
+from mojo_http.platform.socket import reserve_descriptors, sys_close
 from mojo_http.runtime import WorkerGroup, sleep_ms, spawn, wait_drain
 from mojo_http.runtime._coro import suspend_into
 from mojo_http.quic.token import TOKEN_KEY_LEN, TokenLog
@@ -65,24 +38,13 @@ from mojo_http.runtime.executor import (
     measure_load_end,
     raw_cancel,
     raw_cancel_first,
-    raw_done,
-    raw_join_step,
-    raw_release,
-    raw_set_joiner,
 )
-from mojo_http.runtime.io import (
-    ERR_CANCELLED,
-    ERR_CLOSED,
-    ERR_TIMED_OUT,
-    IO_PENDING,
-    src_at,
-)
-from mojo_http.runtime.io_wait import io_begin_sleep, io_begin_wait, io_budget_yield, io_slot, io_wake_check
+from mojo_http.runtime.io import ERR_CANCELLED, ERR_TIMED_OUT, IO_PENDING, src_at
+from mojo_http.runtime.io_wait import io_slot, io_wake_check
 from mojo_http.runtime.notice import rearm_notice, wait_notice
-from mojo_http.runtime.task import WAKE_NOTIFY, Status, WaitToken, rec_at
+from mojo_http.runtime.task import WAKE_NOTIFY, WaitToken, rec_at
 from .app import (
     App,
-    Endpoint,
     FnApp,
     HeadHook,
     ResponseHook,
@@ -96,46 +58,12 @@ from .app import (
     _wants_head,
 )
 from .balance import BALANCE_WINDOW_NS, balance_close, balance_free, balance_new, balance_open, balance_take, moved_drop
-from .buffer import ByteBuf
 from .budget import SHED_FLOOR, WATCH_MS, WATCH_PACE_MS, BudgetWatch
-from .parser import (
-    ChunkedDecoder,
-    RequestHead,
-    eq_ignore_case,
-    is_token,
-    sendable_value,
-    load8,
-    printable8,
-    find_head_end,
-    parse_complete_head,
-    path_start,
-    utf8_valid,
-)
-from .response import DateCache, reason_phrase
-from .websocket import WebSocket, is_upgrade, ws_closing_step, ws_drain, ws_finish, ws_free
+from .websocket import WebSocket, ws_drain
 from mojo_http.platform.signal import unblock_stop_signals, wait_stop_signal
 from mojo_http.platform.thread import own_cpus
 from mojo_http.runtime.share import core_share_free, core_share_join, core_share_leave, core_share_new, core_share_state
-from .handles import (
-    Context,
-    ERR_BUSY,
-    ERR_FILE,
-    ERR_MALFORMED,
-    ERR_TOO_LARGE,
-    Request,
-    Response,
-    Stream,
-    _CLEANUP_CALL,
-    _Ctl,
-    _CtlPool,
-    _buf,
-    _ctl,
-    _live,
-    _req,
-    _req_begin,
-    _req_end,
-    _res,
-)
+from .handles import Request, _CtlPool
 
 from .server import (
     ConnPtr,
@@ -154,6 +82,8 @@ from .server import (
     balance_look,
     conn_adopt,
     conn_buffers,
+    drain_look,
+    slot_free,
 )
 
 
@@ -928,16 +858,22 @@ def _adopter_begin(ctx: Int) -> Int:
 def _adopter_take(ctx: Int, notice: Int):
     var cx = _ctx(ctx)
     rearm_notice(notice)  # (before the place is read: a connection put there from now on posts again)
-    var taken = balance_take(cx[].balance, cx[].worker)
+    var places = 0
+    var taken = balance_take(cx[].balance, cx[].worker, places)
     for moved in taken:
         conn_adopt(ctx, moved)
+    if places > 0:
+        cx[].conn_cap += places
+        slot_free(ctx)
 
 @no_inline
 def _adopter_end(ctx: Int):
     """The worker is stopping. Its place closes, so a connection offered from now on
     stays with whoever has it. What the place still held is taken if the stop is a
     graceful one (a request that has begun is answered, as this worker's own are),
-    and closed if everything here is being cancelled."""
+    and closed if everything here is being cancelled, or already has been. The
+    supervisor waits for this (`pending`), so what is taken here is still held to the
+    shutdown's deadline."""
     var cx = _ctx(ctx)
     var ex = exec_at(cx[].executor)
     measure_load_end(ex)
@@ -948,10 +884,12 @@ def _adopter_end(ctx: Int):
     cx[].adopt_task = RawTask(0, 0)
     var left = balance_close(cx[].balance, cx[].worker)
     for moved in left:
-        if cx[].draining:
+        if cx[].draining and not cx[].background_cancelled:
             conn_adopt(ctx, moved)
         else:
             moved_drop(moved)
+    cx[].pending -= 1
+    drain_look(ctx)
     _ctx_release(ctx)
 
 __async def _adopter(ctx: Int) -> Int:
@@ -983,6 +921,7 @@ __async def _http_worker(worker: Int, args: Int) -> Int:
     _budget_begin(ctx)
     if _ctx(ctx)[].balance != 0:
         _ctx(ctx)[].holders += 1
+        _ctx(ctx)[].pending += 1
         spawn(_adopter(ctx)).detach()
     while True:
         if __await _ConnSlot(ctx) != 0:
@@ -1112,9 +1051,7 @@ def _h3_task_end(env: Int, ctx: Int):
         # stops waiting for it.
         cx[].h3_draining = False
         cx[].pending -= 1
-        if cx[].watch.rec != 0 and cx[].connections == 0 and cx[].pending == 0:
-            _ = exec_at(cx[].executor)[].wake(cx[].watch, WAKE_NOTIFY)
-            cx[].watch = WaitToken(0, 0, 0)
+        drain_look(ctx)
     _ctx_release(ctx)
 
 __async def _h3_task(env: Int, ctx: Int) -> Int:

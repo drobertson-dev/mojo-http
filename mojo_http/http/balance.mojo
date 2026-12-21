@@ -103,8 +103,9 @@ struct Moved(Movable):
     """How long ago that request's first byte came, in nanoseconds: its head's
     deadline goes on from there."""
     var alt_svc_sent: Bool
-    var slot: Bool
-    """One of the sending worker's places under `max_connections` comes with it."""
+    var home: Int
+    """The worker whose place under `max_connections` it holds: the one that accepted
+    it, wherever it has been since."""
 
     def __init__(out self, fd: Int, peer: Int, peer6: Ipv6, room: Int):
         self.fd = fd
@@ -114,7 +115,7 @@ struct Moved(Movable):
         self.requests = 0
         self.waited = 0
         self.alt_svc_sent = False
-        self.slot = False
+        self.home = 0
 
 
 comptime MovedPtr = Pointer[Moved, MutUntrackedOrigin]
@@ -149,13 +150,16 @@ def moved_drop(addr: Int):
 
 struct _Inbox(Movable):
     var lock: Atomic[Int]
-    """Guards `items` and the change of `open` (a spinlock, as the executor's inbox
+    """Guards `items`, `places` and the change of `open` (a spinlock, as the executor's inbox
     has: a few stores are done under it)."""
     var open: Atomic[Int]
     """1 while the worker takes what is put here."""
     var executor: Int
     """The worker's executor, for its load; 0 until the worker has opened its place."""
     var items: List[Int]
+    var places: Int
+    """Places under `max_connections` that connections this worker accepted, and handed
+    on, held until they closed (`balance_give_place`)."""
     var notice: Notice
     """Posted when something is put here; the worker's task rearms it."""
 
@@ -164,6 +168,7 @@ struct _Inbox(Movable):
         self.open = Atomic[Int](0)
         self.executor = 0
         self.items = List[Int]()
+        self.places = 0
         self.notice = Notice()
 
 
@@ -224,12 +229,15 @@ def balance_open(b: Int, worker: Int, executor: Int) -> Int:
     return Int(Pointer(to=box[].notice))
 
 
-def balance_take(b: Int, worker: Int) -> List[Int]:
-    """What has been put in `worker`'s place: its own now."""
+def balance_take(b: Int, worker: Int, mut places: Int) -> List[Int]:
+    """What has been put in `worker`'s place, its own now; and in `places` how many of
+    its places under `max_connections` have come back."""
     var box = _box(b, worker)
     var taken = List[Int]()
     _lock(box[].lock)
     swap(taken, box[].items)
+    places = box[].places
+    box[].places = 0
     _unlock(box[].lock)
     return taken^
 
@@ -258,6 +266,20 @@ def balance_post(b: Int, worker: Int, moved: Int) -> Bool:
     _unlock(box[].lock)
     post_notice(Int(Pointer(to=box[].notice)))
     return True
+
+
+def balance_give_place(b: Int, worker: Int):
+    """A connection `worker` accepted has closed on another: its place under
+    `max_connections` is `worker`'s again. (One that has closed its own place here is
+    stopping, and accepts no more.)"""
+    var box = _box(b, worker)
+    _lock(box[].lock)
+    if box[].open.load[ordering=Ordering.relaxed]() == 0:
+        _unlock(box[].lock)
+        return
+    box[].places += 1
+    _unlock(box[].lock)
+    post_notice(Int(Pointer(to=box[].notice)))
 
 
 def balance_survey(b: Int, worker: Int, busy: Int, gap: Int, now_ns: Int, mut targets: List[Int]) -> Int:

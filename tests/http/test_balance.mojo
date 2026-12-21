@@ -333,44 +333,69 @@ def open_now(server: Int) -> Int:
 
 
 __async def fill(port: Int, server: Int, places: Int) -> Int:
-    """Offer the server far more connections than it has places for, and return how
-    many it has open once it has had time to take every one it will."""
+    """Offer the server far more connections than it has places for. Returns how many
+    it has open once it has had time to take every one it will, times a thousand, plus
+    how many of them the worker with the most has."""
     var streams = List[TcpStream]()
     for _ in range(places * 5):
         var c = __await connect("127.0.0.1", port, attempts=20)
         if c.ok():
             streams.append(c.stream)
+            _ = __await c.stream.write_all(Int(WHO.ptr()), WHO.byte_length())
     var until = now_ns() + 5_000_000_000
     while now_ns() < until and open_now(server) < places:
         _ = __await sleep_ms(10)
     _ = __await sleep_ms(300)  # (one place too many would be taken by now)
     var open = open_now(server)
+    var workers = List[Int]()
+    for stream in streams:
+        # (The ones it has no place for wait in the kernel, unanswered.)
+        var buf = alloc_buf()
+        var w = __await answers(stream, buf, 1, now_ns() + 10_000_000)
+        free_buf(buf)
+        if w >= 0:
+            workers.append(w)
+    var most = 0
+    for i in range(len(workers)):
+        var n = 0
+        for j in range(len(workers)):
+            if workers[j] == workers[i]:
+                n += 1
+        most = max(most, n)
     for stream in streams:
         stream.close()
-    return open
+    return open * 1000 + most
 
 
-def test_places_under_a_limit_move_with_the_connections() raises:
+def check_places(io_uring: Bool) raises:
     # Each of the four workers has twelve places of the 48 (`max_connections`), and
     # there are twelve connections: wherever the kernel sends them they are taken.
     # A connection that moves takes its place with it, so the worker it leaves can
-    # accept no more than before and the one it comes to no fewer. Afterwards the
-    # places are all still there, and no more: offered 240 connections, the server
-    # has 48 open.
+    # accept no more than before and the one it comes to no fewer. When it closes the
+    # place goes back to the worker that accepted it. So afterwards the places are all
+    # there, no more of them, and where they were: offered 240 connections, the server
+    # has 48 open, twelve on each worker.
     var config = ServerConfig.default()
     config.max_connections = WORKERS * FEW
+    config.io_uring = io_uring
     var server = start_server(config)
     var stopping = new_flag()
     var rt = Runtime()
     var r = rt.block_on(uneven(server.port(), 2000, 0, 0, stopping, FEW))
     var moved = server.stats().moved
-    var open = rt.block_on(fill(server.port(), Int(Pointer(to=server)), WORKERS * FEW))
+    var full = rt.block_on(fill(server.port(), Int(Pointer(to=server)), WORKERS * FEW))
     server.stop()
     _ = server.join()
     free_flag(stopping)
     assert_equal(r & WRONG, 0, "a request went unanswered, or was answered wrongly")
     assert_true(moved > 0, "the busy worker handed no connection on")
-    assert_equal(open, WORKERS * FEW)
+    assert_equal(full // 1000, WORKERS * FEW, "connections open")
+    assert_equal(full % 1000, FEW, "connections on the worker with the most")
+
+
+def test_places_under_a_limit_come_back_when_moved_connections_close() raises:
+    check_places(True)
+    check_places(False)
 
 
 def test_off_every_connection_stays_where_it_was_accepted() raises:
