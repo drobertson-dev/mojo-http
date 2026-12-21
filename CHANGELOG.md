@@ -68,13 +68,12 @@
   acknowledge as a queue, where each acknowledgement moved every later
   entry. QUIC copies the ranges due for transmission straight into
   the datagram, including ranges backed by shared file data.
-- **`JsonDocument` reads and writes a document for less.** A string with no escape in it is written back from the document's
-  copy of its text instead of being decoded and encoded again; escaped
-  strings decode into one arena; every array's elements and every object's
-  members share one list each; the parse is one loop, not a call for each
-  value. What it accepts, refuses and writes is unchanged. With the two
-  changes below, on the JSON profile (`POST /json`), the server's CPU a
-  request fell by 28% and requests a second rose by 30%.
+- **`JsonDocument` owns the decoded strings and keys.** Parsing copies
+  text into one buffer as it decodes it. One list holds the children of
+  all arrays and objects. A short scan estimates initial space for the
+  list and the array index. The parser releases its stack as soon as it
+  finishes. Moving an array keeps its number and those of nested arrays.
+  The writer escapes strings and writes numbers from the parsed values.
 - **Floats are written straight into the response.** The digits are the standard
   library's, which the toolchain's float-rounding patch already makes
   right; they are laid out as Python's `repr` does, straight into the

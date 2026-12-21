@@ -418,5 +418,26 @@ def test_fast_floats_are_the_parsers_doubles() raises:
             assert_equal(got.value().to_bits(), want.value().to_bits(), String("trial ", trial, ": ", t))
 
 
+def test_decimal_tokens_in_documents() raises:
+    # The document reader can finish a short fraction before _json_float.
+    # Compare whole documents to cover that path and the next delimiter.
+    var rng = Rng(7341)
+    for trial in range(20000):
+        var t = a_decimal(rng)
+        if trial & 1:
+            t = String("[", t, ",-0.0]")
+        var want = String()
+        var got = String()
+        try:
+            want = to_json(OldDocument(t))
+        except e:
+            want = String("error ", e)
+        try:
+            got = to_json(JsonDocument(t))
+        except e:
+            got = String("error ", e)
+        assert_equal(got, want, t)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
