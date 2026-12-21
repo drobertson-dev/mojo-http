@@ -419,6 +419,49 @@ async def key_updates(port):
         check(changes >= 5, f"key updates: the key phase changed {changes} times")
 
 
+async def worker_drain(port):
+    """Finish uploads on several connections after the idle workers exit."""
+    async with contextlib.AsyncExitStack() as stack:
+        uploads = []
+        for index in range(4):
+            config = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
+            config.verify_mode = ssl.CERT_NONE
+            c = await stack.enter_async_context(
+                connect("127.0.0.1", port, configuration=config, create_protocol=Client)
+            )
+            sid = c._quic.get_next_available_stream_id()
+            body = bytes([65 + index]) * (10000 + index)
+            c.http.send_headers(sid, [(b":method", b"POST"), (b":scheme", b"https"),
+                                     (b":authority", b"localhost"), (b":path", b"/echo"),
+                                     (b"content-length", str(len(body)).encode())])
+            c.http.send_data(sid, body[:127], end_stream=False)
+            reply = asyncio.get_running_loop().create_future()
+            c.waiters[sid] = reply
+            uploads.append((c, sid, body, reply))
+            c.transmit()
+            # Make a round trip on this connection with the POST unfinished.
+            greeting = await c.request(b"GET", b"/hello")
+            check(greeting.get("body") == b"hello over http/3\n" and not reply.done(),
+                  f"drain: upload {index} open")
+        r = await uploads[0][0].request(b"GET", b"/drain")
+        check(r.get("body") == b"draining", "drain: shutdown requested")
+        for _ in range(100):
+            if all(0x07 in control_frames(c.control) for c, _, _, _ in uploads):
+                break
+            await asyncio.sleep(0.01)
+        check(all(0x07 in control_frames(c.control) for c, _, _, _ in uploads),
+              "drain: GOAWAY on every connection")
+        await asyncio.sleep(0.2)  # leave the idle workers time to exit
+        for c, sid, body, _ in uploads:
+            c.http.send_data(sid, body[127:], end_stream=True)
+            c.transmit()
+        answers = await asyncio.wait_for(asyncio.gather(*(u[3] for u in uploads)), 5)
+        for index, (upload, answer) in enumerate(zip(uploads, answers)):
+            check(answer.get("headers", {}).get(":status") == "200" and answer.get("body") == upload[2],
+                  f"drain: upload {index} finished on its original connection")
+    print("== all passed")
+
+
 async def drain(port):
     """A graceful shutdown (SIGTERM, which /drain sends the server) while a
     request is in flight and a WebSocket open: that request is answered,
@@ -1051,6 +1094,8 @@ async def nodate_lane(port):
 if __name__ == "__main__":
     if sys.argv[2:] == ["retry"]:
         asyncio.run(asyncio.wait_for(retry_lane(int(sys.argv[1])), 60))
+    elif sys.argv[2:] == ["workers"]:
+        asyncio.run(asyncio.wait_for(worker_drain(int(sys.argv[1])), 30))
     elif sys.argv[2:] == ["static"]:
         asyncio.run(asyncio.wait_for(static_lane(int(sys.argv[1])), 60))
     elif sys.argv[2:] == ["nodate"]:

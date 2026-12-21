@@ -195,11 +195,19 @@ struct UdpSocket(TrivialRegisterPassable):
     @no_inline
     def adopt(ex: ExecPtr, fd: Int) raises -> UdpSocket:
         """A socket `udp_bound_fd` made, registered on `ex`."""
-        var src = ex[].io.open(fd, Int(ex), want_write=False)
+        return UdpSocket._register(ex, fd, borrowed=False)
+
+    @staticmethod
+    def _register(ex: ExecPtr, fd: Int, borrowed: Bool) raises -> UdpSocket:
+        """Register `fd` on `ex`. An owner lending a socket must keep it
+        open through deregistration and close it even if registration fails."""
+        var src = ex[].io.open(fd, Int(ex), want_write=False, borrowed=borrowed)
         if src == 0:
-            _ = sys_close(c_int(fd))
+            if not borrowed:
+                _ = sys_close(c_int(fd))
             raise Error("poller registration failed")
         return UdpSocket(src, src_at(src)[].gen)
+
     def local_port(self) -> Int:
         return sys_getsockname(Int32(src_at(self.src)[].fd)).port()
 
@@ -358,7 +366,8 @@ struct UdpSocket(TrivialRegisterPassable):
         return UdpWait(self.src, self.gen, deadline_ns)
 
     def close(self):
-        """Close the socket. A task waiting on it wakes with ERR_CLOSED."""
+        """Close the socket, or just deregister it if borrowed. A task
+        waiting on it wakes with ERR_CLOSED."""
         var s = src_at(self.src)
         if s[].gen != self.gen or not s[].open:
             return

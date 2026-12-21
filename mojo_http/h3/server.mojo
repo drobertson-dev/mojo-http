@@ -1777,11 +1777,11 @@ def h3_ws_input(ca: Int, deadline: Int) -> Int:
 def h3_endpoint(
     ctx: Int, tls: Int, fd: Int, retry: Bool, token_key: Int, worker: Int, routed: Bool, token_log: Int = 0
 ) -> Int:
-    """A worker's HTTP/3 endpoint on its own bound UDP socket `fd`: its
+    """A worker's HTTP/3 endpoint on the server's UDP socket `fd`: its
     H3Env's address (with the QuicServer), or 0 if it can't be registered. The rest
     are the QuicServer's."""
     try:
-        var sock = UdpSocket.adopt(current_executor(), fd)
+        var sock = UdpSocket._register(current_executor(), fd, borrowed=True)
         var em = alloc(Layout[H3Env].single())
         em.unsafe_ptr().unsafe_write(H3Env(ctx))
         var env = Int(em^.unsafe_leak())
@@ -1799,7 +1799,7 @@ def h3_server_of(env: Int) -> Int:
 
 def h3_endpoint_free(env: Int):
     """After its loop has stopped: the QuicServer (its connections end), the
-    socket, the endpoint."""
+    socket registration and the endpoint. The server owns the socket."""
     var e = EnvPtr(unsafe_from_address=env)
     var srv = Pointer[QuicServer, MutUntrackedOrigin](unsafe_from_address=e[].server)
     var sock = srv[].sock
