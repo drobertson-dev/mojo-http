@@ -226,9 +226,10 @@ The following sequence covers TCP. For HTTP/3, see the
      all the time while others are not hands some of its connections on to
      them (`ServerConfig.balance_workers`, on by default; `http/balance.mojo`).
      Each worker's executor publishes the share of its last quarter of a
-     second it was at work: the time outside its waits or the processor time its thread used,
-     whichever is more, since the kernel sends and receives for it during a
-     wait. A worker above 85% looks at the others', and if some are a
+     second it was at work: all of it if the worker never ran out of tasks,
+     else the processor time its thread used, since the kernel sends and
+     receives for it during a wait. A worker above 85% and well above the
+     mean looks at the others', and if some are a
      quarter of the scale below it, it counts the connections that begin a
      request in the next window and hands on the share of them that puts it
      above the mean. Only a plain HTTP/1.1 connection goes, as a request of

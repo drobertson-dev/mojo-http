@@ -243,12 +243,12 @@ struct Executor(Movable):
     var load_due: Int
     var load_from: Int
     """When the window in progress ends, and when it began."""
-    var slept: Int
-    """How much of it went by in the loop's waits for I/O or a timer."""
+    var load_waits: Int
+    """How many times in it the loop ran out of tasks and went to wait."""
     var cpu_from: Int
     """The processor time the thread had used when it began (`thread_cpu_ns`)."""
-    var sleep_from: Int
-    """When the wait in progress began; 0 while awake."""
+    var load_asleep: Bool
+    """The loop is in such a wait, or has not yet said that it is back."""
     var load_fn: def(Int, Int) thin -> None
     var load_arg: Int
     """Called at each window's end, between two batches of tasks, with `load_arg` and
@@ -276,9 +276,9 @@ struct Executor(Movable):
         self.load_every = 0
         self.load_due = 0
         self.load_from = 0
-        self.slept = 0
+        self.load_waits = 0
         self.cpu_from = 0
-        self.sleep_from = 0
+        self.load_asleep = False
         self.load_fn = _no_load
         self.load_arg = 0
         self._now = 0 if manual_clock else self.clock.now()
@@ -681,8 +681,9 @@ def run_executor(ex: ExecPtr) -> Bool:
             ex[].drain_waiters.clear()
         ex[].refresh_clock()
         if ex[].load_every != 0:
-            if ex[].sleep_from != 0:
-                _load_woke(ex)
+            if ex[].load_asleep:
+                ex[].load_asleep = False
+                ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() & ~_LOAD_ASLEEP)
             if ex[]._now >= ex[].load_due:
                 _load_window(ex)
         if ex[].share != 0:
@@ -737,7 +738,9 @@ def run_executor(ex: ExecPtr) -> Bool:
                 if timeout < 0:
                     timeout = 0
         if ex[].load_every != 0 and timeout != 0:
-            _load_sleeps(ex)
+            ex[].load_asleep = True
+            ex[].load_waits += 1
+            ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() | _LOAD_ASLEEP)
         if not _poll_io(ex, timeout, woken, due):
             ex[].stalled = True
             break
@@ -761,19 +764,18 @@ def measure_load(ex: ExecPtr, every_ns: Int, hook: def(Int, Int) thin -> None, a
     and call `hook(arg, busy)` at the end of each, `busy` the window's parts in a
     thousand spent at work. Called on the executor's own thread.
 
-    At work is the larger of two shares of the window. One is the time outside the
-    loop's waits (a wait timed from just before it to the turn that follows): a
-    worker that never comes to wait is behind, whether or not its thread had a
-    processor for all of that time. The other is the processor time its thread
-    used, read once a window: a wait is also where the kernel sends what the turn
-    queued and takes in what has arrived, and for a server of small requests that
-    is most of the work there is, done inside the call that the first share counts
-    as waiting. A worker that empties its queue every turn and is kept at that
-    without a pause is as busy as one that never empties it."""
+    A window in which the loop never ran out of tasks is all work: such a worker is
+    behind, whether or not its thread had a processor for all of that time. In any
+    other window the figure is the share of it the thread had a processor for, read
+    once a window. Not the time outside the loop's waits: a wait is also where the
+    kernel sends what the turn queued and takes in what has arrived, and for a
+    server of small requests that is most of the work there is. A worker that
+    empties its queue every turn and is kept at that without a pause is as busy as
+    one that never empties it, and by the time outside its waits it read as idle."""
     ex[].load_from = ex[]._now
     ex[].cpu_from = thread_cpu_ns()
-    ex[].slept = 0
-    ex[].sleep_from = 0
+    ex[].load_waits = 0
+    ex[].load_asleep = False
     ex[].load_due = ex[]._now + every_ns
     ex[].load_fn = hook
     ex[].load_arg = arg
@@ -790,33 +792,17 @@ def measure_load_end(ex: ExecPtr):
 
 
 @no_inline
-def _load_sleeps(ex: ExecPtr):
-    ex[].sleep_from = ex[].clock.now()
-    ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() | _LOAD_ASLEEP)
-
-
-@no_inline
-def _load_woke(ex: ExecPtr):
-    if ex[]._now > ex[].sleep_from:
-        ex[].slept += ex[]._now - ex[].sleep_from
-    ex[].sleep_from = 0
-    ex[].load.store[ordering=Ordering.relaxed](ex[].load.load[ordering=Ordering.relaxed]() & ~_LOAD_ASLEEP)
-
-
-@no_inline
 def _load_window(ex: ExecPtr):
     """A window is over: publish it, start the next, tell the hook."""
     var span = ex[]._now - ex[].load_from
     var cpu = thread_cpu_ns()
     var busy = 1000
-    if span > 0:
-        var awake = (span - min(ex[].slept, span)) * 1000 // span
-        var worked = min((cpu - ex[].cpu_from) * 1000 // span, 1000)
-        busy = max(awake, worked)
+    if span > 0 and ex[].load_waits > 0:
+        busy = min((cpu - ex[].cpu_from) * 1000 // span, 1000)
     ex[].cpu_from = cpu
     ex[].load.store[ordering=Ordering.relaxed](((ex[]._now // 1_000_000) << _LOAD_STAMP) | (busy << 1))
     ex[].load_from = ex[]._now
-    ex[].slept = 0
+    ex[].load_waits = 0
     ex[].load_due = ex[]._now + ex[].load_every
     ex[].load_fn(ex[].load_arg, busy)
 

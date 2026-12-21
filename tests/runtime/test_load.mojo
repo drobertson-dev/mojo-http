@@ -1,6 +1,7 @@
-# How busy an executor says it is (`measure_load`, `executor_load`): the share of
-# each window it was not asleep, published for other threads, and given to a hook
-# at each window's end. A server's workers compare these (mojo_http/http/balance.mojo).
+# How busy an executor says it is (`measure_load`, `executor_load`): all of a window
+# in which it never ran out of tasks, else the share of it its thread had a processor
+# for; published for other threads, and given to a hook at each window's end. A
+# server's workers compare these (mojo_http/http/balance.mojo).
 
 from std.memory.alloc import unsafe_alloc
 from std.testing import assert_equal, assert_true, TestSuite
@@ -96,8 +97,6 @@ def test_one_that_mostly_sleeps_is_hardly_busy() raises:
     var rt = Runtime()
     var last = rt.block_on(waiting(base))
     assert_true(cell(base, 0)[] >= 5, String(cell(base, 0)[], " windows"))
-    # (A machine with other work may keep a waking thread waiting: that time counts
-    # as busy, as it should. Never most of a window, though.)
     assert_true(cell(base, 1)[] < 300, String("least busy window: ", cell(base, 1)[]))
     assert_true(last < 1000, String("as read at the end: ", last))
     IntPtr(unsafe_from_address=base).unsafe_free()
