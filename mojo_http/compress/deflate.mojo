@@ -293,6 +293,129 @@ def deflaters_made(more: Int = 0) -> Int:
         return 0
 
 
+comptime _Ints = Pointer[Int, MutUntrackedOrigin]
+
+
+@always_inline
+def _dist_code(small: Pointer[Int, _], large: Pointer[Int, _], dist: Int) -> Int:
+    if dist <= 256:
+        return small[unsafe_offset=dist - 1]
+    return large[unsafe_offset=(dist - 1) >> 7]
+
+
+struct _Finder:
+    """What `Deflater.compress` keeps at hand while it goes through a body: where the
+    deflater's tables are, how hard to look, and how many symbols the block has so far.
+    A local copy, because the symbols and the chains are written through pointers: the
+    compiler cannot know such a write leaves the deflater's own fields alone, and read
+    them all again after each one."""
+
+    var src: Int
+    var n: Int
+    var g0: Int
+    """The body's first byte as a global position (`Deflater.base`)."""
+    var reach: Int
+    var nice: Int
+    var max_insert: Int
+    var nsyms: Int
+    var head: Pointer[Int32, MutUntrackedOrigin]
+    var prev: Pointer[Int32, MutUntrackedOrigin]
+    var syms: Pointer[UInt32, MutUntrackedOrigin]
+    var lit_freq: _Ints
+    var dist_freq: _Ints
+    var len_code: _Ints
+    var dist_small: _Ints
+    var dist_large: _Ints
+
+    def __init__(out self, mut d: Deflater, src: Int, n: Int, g0: Int):
+        self.src = src
+        self.n = n
+        self.g0 = g0
+        self.reach = d.reach
+        self.nice = d.nice
+        self.max_insert = d.max_insert
+        self.nsyms = 0
+        self.head = d.head.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.prev = d.prev.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.syms = d.syms.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.lit_freq = d.lit_freq.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.dist_freq = d.dist_freq.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.len_code = d.len_code.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.dist_small = d.dist_small.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        self.dist_large = d.dist_large.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+
+    @always_inline
+    def _literal(mut self, b: Int):
+        self.syms[unsafe_offset=self.nsyms] = UInt32(b)
+        self.nsyms += 1
+        self.lit_freq[unsafe_offset=b] += 1
+
+    @always_inline
+    def _match(mut self, len: Int, dist: Int):
+        self.syms[unsafe_offset=self.nsyms] = UInt32((dist << 16) | len)
+        self.nsyms += 1
+        self.lit_freq[unsafe_offset=257 + self.len_code[unsafe_offset=len]] += 1
+        self.dist_freq[unsafe_offset=_dist_code(self.dist_small, self.dist_large, dist)] += 1
+
+    @always_inline
+    def _insert(mut self, pos: Int) -> Int:
+        """Put position `pos` at the head of its hash chain: the previous
+        head, as a global position (below `g0` if none)."""
+        var h = _hash(self.src + pos)
+        var cand = Int(self.head[unsafe_offset=h]) - 1
+        var g = self.g0 + pos
+        self.head[unsafe_offset=h] = Int32(g + 1)
+        self.prev[unsafe_offset=g & _WMASK] = Int32(cand + 1)
+        return cand
+
+    @always_inline
+    def _take_match(mut self, pos: Int, len: Int, dist: Int, chained: Int):
+        """A match of `len` at `pos`, the positions inside it (from `chained`
+        on) entered in the chains if it's short enough to be worth it."""
+        self._match(len, dist)
+        if len <= self.max_insert:
+            for k in range(chained, len):
+                if pos + k + _MIN_MATCH <= self.n:
+                    _ = self._insert(pos + k)
+
+    @always_inline
+    def _longest(self, pos: Int, first: Int, mut dist: Int, max_chain: Int, floor: Int = 0) -> Int:
+        """The longest match for `pos` along its chain from `first`, up to
+        `max_chain` probes; `dist` gets its distance. Only one longer than
+        `floor` counts (else `floor` comes back): a candidate that differs
+        `floor` bytes in is passed over on that byte alone."""
+        var g = self.g0 + pos
+        var limit = min(_MAX_MATCH, self.n - pos)
+        if floor >= limit:
+            return floor
+        var best = floor
+        var cand = first
+        var chain = max_chain
+        if floor == 0:
+            # The first candidate needs a common prefix, with no previous
+            # match length to beat. Compare the word directly.
+            if cand < self.g0 or g - cand >= self.reach:
+                return 0
+            best = _match_len(self.src + (cand - self.g0), self.src + pos, limit)
+            dist = g - cand
+            if best >= self.nice or best == limit:
+                return best
+            cand = Int(self.prev[unsafe_offset=cand & _WMASK]) - 1
+            chain -= 1
+        while cand >= self.g0 and g - cand < self.reach and chain > 0:
+            var cp = self.src + (cand - self.g0)
+            if byte_at(cp + best) == byte_at(self.src + pos + best):
+                var l = _match_len(cp, self.src + pos, limit)
+                if l > best:
+                    best = l
+                    dist = g - cand
+                    if l >= self.nice or l >= limit:
+                        break
+            cand = Int(self.prev[unsafe_offset=cand & _WMASK]) - 1
+            chain -= 1
+        return best
+
+
 struct Deflater(Movable):
     """A deflate encoder whose tables are reused from one body to the next
     (one per worker)."""
@@ -433,84 +556,6 @@ struct Deflater(Movable):
         self.good = 8 if l <= 3 else _MAX_MATCH
         self.max_insert = [4, 6, 8][l - 1] if l <= 3 else _MAX_MATCH
 
-    @always_inline
-    def _dist_code(self, dist: Int) -> Int:
-        if dist <= 256:
-            return self.dist_small.unsafe_ptr()[unsafe_offset=dist - 1]
-        return self.dist_large.unsafe_ptr()[unsafe_offset=(dist - 1) >> 7]
-
-    @always_inline
-    def _literal(mut self, b: Int):
-        self.syms.unsafe_ptr()[unsafe_offset=self.nsyms] = UInt32(b)
-        self.nsyms += 1
-        self.lit_freq.unsafe_ptr()[unsafe_offset=b] += 1
-
-    @always_inline
-    def _match(mut self, len: Int, dist: Int):
-        self.syms.unsafe_ptr()[unsafe_offset=self.nsyms] = UInt32((dist << 16) | len)
-        self.nsyms += 1
-        self.lit_freq.unsafe_ptr()[unsafe_offset=257 + self.len_code.unsafe_ptr()[unsafe_offset=len]] += 1
-        self.dist_freq.unsafe_ptr()[unsafe_offset=self._dist_code(dist)] += 1
-
-    @always_inline
-    def _insert(mut self, src: Int, g0: Int, pos: Int) -> Int:
-        """Put position `pos` at the head of its hash chain: the previous
-        head, as a global position (below `g0` if none)."""
-        var h = _hash(src + pos)
-        var head = self.head.unsafe_ptr()
-        var cand = Int(head[unsafe_offset=h]) - 1
-        var g = g0 + pos
-        head[unsafe_offset=h] = Int32(g + 1)
-        self.prev.unsafe_ptr()[unsafe_offset=g & _WMASK] = Int32(cand + 1)
-        return cand
-
-    @always_inline
-    def _take_match(mut self, src: Int, g0: Int, pos: Int, n: Int, len: Int, dist: Int, chained: Int):
-        """A match of `len` at `pos`, the positions inside it (from `chained`
-        on) entered in the chains if it's short enough to be worth it."""
-        self._match(len, dist)
-        if len <= self.max_insert:
-            for k in range(chained, len):
-                if pos + k + _MIN_MATCH <= n:
-                    _ = self._insert(src, g0, pos + k)
-
-    @always_inline
-    def _longest(self, src: Int, g0: Int, pos: Int, n: Int, first: Int, mut dist: Int, max_chain: Int, floor: Int = 0) -> Int:
-        """The longest match for `pos` along its chain from `first`, up to
-        `max_chain` probes; `dist` gets its distance. Only one longer than
-        `floor` counts (else `floor` comes back): a candidate that differs
-        `floor` bytes in is passed over on that byte alone."""
-        var g = g0 + pos
-        var limit = min(_MAX_MATCH, n - pos)
-        if floor >= limit:
-            return floor
-        var best = floor
-        var cand = first
-        var chain = max_chain
-        if floor == 0:
-            # The first candidate needs a common prefix, with no previous
-            # match length to beat. Compare the word directly.
-            if cand < g0 or g - cand >= self.reach:
-                return 0
-            best = _match_len(src + (cand - g0), src + pos, limit)
-            dist = g - cand
-            if best >= self.nice or best == limit:
-                return best
-            cand = Int(self.prev.unsafe_ptr()[unsafe_offset=cand & _WMASK]) - 1
-            chain -= 1
-        while cand >= g0 and g - cand < self.reach and chain > 0:
-            var cp = src + (cand - g0)
-            if byte_at(cp + best) == byte_at(src + pos + best):
-                var l = _match_len(cp, src + pos, limit)
-                if l > best:
-                    best = l
-                    dist = g - cand
-                    if l >= self.nice or l >= limit:
-                        break
-            cand = Int(self.prev.unsafe_ptr()[unsafe_offset=cand & _WMASK]) - 1
-            chain -= 1
-        return best
-
     def compress(mut self, src: Int, n: Int, mut out: ByteBuf, final: Bool = True, window_bits: Int = 15):
         """Append the raw deflate stream of the `n` bytes at `src` to `out`.
         A body of _MAX_BASE / 2 bytes or more goes out in stored blocks
@@ -549,46 +594,50 @@ struct Deflater(Movable):
         var w = _Bits(out.write_ptr())
         var start = out.write_ptr()
         self._start_block()
+        var f = _Finder(self, src, n, g0)
         var block_start = 0
         var pos = 0
         while pos < n:
             if n - pos < _MIN_MATCH:
-                self._literal(byte_at(src + pos))
+                f._literal(byte_at(src + pos))
                 pos += 1
             else:
-                var first = self._insert(src, g0, pos)
+                var first = f._insert(pos)
                 # Stay on the literal path while each chain is empty.
-                while first < g0 and pos + _MIN_MATCH < n and self.nsyms < _BLOCK_SYMBOLS - 4:
-                    self._literal(byte_at(src + pos))
+                while first < g0 and pos + _MIN_MATCH < n and f.nsyms < _BLOCK_SYMBOLS - 4:
+                    f._literal(byte_at(src + pos))
                     pos += 1
-                    first = self._insert(src, g0, pos)
+                    first = f._insert(pos)
                 var dist = 0
-                var len = self._longest(src, g0, pos, n, first, dist, self.max_chain)
+                var len = f._longest(pos, first, dist, self.max_chain)
                 if len >= _MIN_MATCH and self.lazy and len < self.nice and pos + 1 + _MIN_MATCH <= n:
                     # Lazy: a longer match one byte on wins over this one.
                     # Past `good`, one is less likely: a shorter search.
-                    var first2 = self._insert(src, g0, pos + 1)
+                    var first2 = f._insert(pos + 1)
                     var dist2 = 0
                     var chain = self.max_chain if len < self.good else max(self.max_chain >> 2, 1)
-                    var len2 = self._longest(src, g0, pos + 1, n, first2, dist2, chain, len)
+                    var len2 = f._longest(pos + 1, first2, dist2, chain, len)
                     if len2 > len:
-                        self._literal(byte_at(src + pos))
+                        f._literal(byte_at(src + pos))
                         pos += 1
-                        self._take_match(src, g0, pos, n, len2, dist2, 1)
+                        f._take_match(pos, len2, dist2, 1)
                         pos += len2
                     else:
-                        self._take_match(src, g0, pos, n, len, dist, 2)  # pos + 1 is chained
+                        f._take_match(pos, len, dist, 2)  # pos + 1 is chained
                         pos += len
                 elif len >= _MIN_MATCH:
-                    self._take_match(src, g0, pos, n, len, dist, 1)
+                    f._take_match(pos, len, dist, 1)
                     pos += len
                 else:
-                    self._literal(byte_at(src + pos))
+                    f._literal(byte_at(src + pos))
                     pos += 1
-            if self.nsyms >= _BLOCK_SYMBOLS - 2:
+            if f.nsyms >= _BLOCK_SYMBOLS - 2:
+                self.nsyms = f.nsyms
                 self._flush(w, src + block_start, pos - block_start, False)
                 block_start = pos
                 self._start_block()
+                f.nsyms = 0
+        self.nsyms = f.nsyms
         self._flush(w, src + block_start, pos - block_start, final)
         if not final:
             _sync_flush(w)
@@ -640,7 +689,7 @@ struct Deflater(Movable):
                 var c = len_code[unsafe_offset=l]
                 var cl = ll[unsafe_offset=257 + c]
                 w.put(lc[unsafe_offset=257 + c] | ((l - len_base[unsafe_offset=c]) << cl), cl + len_extra[unsafe_offset=c])
-                var d = self._dist_code(dist)
+                var d = _dist_code(self.dist_small.unsafe_ptr(), self.dist_large.unsafe_ptr(), dist)
                 w.put(dc[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << 5), 5 + dist_extra[unsafe_offset=d])
                 pos += l
             else:
@@ -916,7 +965,7 @@ struct Deflater(Movable):
                 var cl = ll[unsafe_offset=257 + c]
                 var length = lc[unsafe_offset=257 + c] | ((len - len_base[unsafe_offset=c]) << cl)
                 var n = cl + len_extra[unsafe_offset=c]
-                var d = self._dist_code(dist)
+                var d = _dist_code(self.dist_small.unsafe_ptr(), self.dist_large.unsafe_ptr(), dist)
                 var dn = 5 if fixed else dl[unsafe_offset=d]
                 var delta = dc_[unsafe_offset=d] | ((dist - dist_base[unsafe_offset=d]) << dn)
                 _put_wide(acc, held, dst, length | (delta << n), n + dn + dist_extra[unsafe_offset=d])
