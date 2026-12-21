@@ -472,7 +472,8 @@ struct IoDriver(Movable):
     limit a turn that answered 256 connections had 256 output batches in flight
     at once (32 MiB of them at 128 KiB each), every one cold when written."""
     var reaps: Int
-    """Times completions have been applied (`Request.ring_reap`)."""
+    """Times completions have been applied, and connections taken with input
+    another worker received (`Request.ring_reap`)."""
     var linger_next: Int
     """When the next lingering send is due to be cancelled."""
     var main_wait: Bool
