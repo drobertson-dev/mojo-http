@@ -20,6 +20,7 @@ from mojo_http.h2.hpack import (
     encode_field,
     encode_status,
 )
+from mojo_http.h2.tables import HUFFMAN_SYMBOLS
 
 
 def unhex(s: StringSpan) -> List[UInt8]:
@@ -250,6 +251,79 @@ def test_bad_huffman_padding() raises:
     _ = long_pad^
     _ = eos^
     _ = out^
+
+
+def _decode_by_the_bit(codes: Dict[Int, Int], data: List[UInt8], mut out: List[UInt8]) -> Bool:
+    """RFC 7541, 5.2, a bit at a time: False for EOS, for more than seven bits of
+    padding, and for padding that is not the beginning of EOS (all ones)."""
+    out.clear()
+    var code = 0
+    var bits = 0
+    for b in data:
+        for k in range(7, -1, -1):
+            code = code * 2 + ((Int(b) >> k) & 1)
+            bits += 1
+            var symbol = codes.get(bits << 32 | code)
+            if symbol:
+                if symbol.value() == 256:
+                    return False
+                out.append(UInt8(symbol.value()))
+                code = 0
+                bits = 0
+    return bits <= 7 and code == (1 << bits) - 1
+
+
+def test_huffman_decodes_as_the_bits_say() raises:
+    # Random strings coded, then as they are, with a bit turned over, cut short, or
+    # with bytes put on the end (ones most often: padding too long, or EOS); and bytes
+    # that were never coded at all. Taken or refused alike, and the same text.
+    var t = HpackTables()
+    var codes = Dict[Int, Int]()
+    for s in range(HUFFMAN_SYMBOLS):
+        codes[t._huff[].huff_bits[s] << 32 | Int(t._huff[].huff_code[s])] = s
+    var x: UInt64 = 7541
+    var taken = 0
+    var refused = 0
+    for round in range(30000):
+        x = x * 6364136223846793005 + 1442695040888963407
+        var r = Int(x >> 33)
+        var plain = List[UInt8]()
+        for k in range(r % 24):
+            x = x * 6364136223846793005 + 1442695040888963407
+            # Mostly letters and digits (short codes), some of any byte (up to 30 bits).
+            plain.append(UInt8((x >> 40) & 255) if (x >> 60) == 0 else UInt8(48 + Int((x >> 40) % 75)))
+        var data = List[UInt8]()
+        if round % 5 == 4:
+            data = plain.copy()
+        else:
+            var coded = ByteBuf(256)
+            t.huffman_encode(Int(plain.unsafe_ptr()), len(plain), False, coded)
+            var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=coded.ptr())
+            for k in range(coded.readable()):
+                data.append(p[unsafe_offset=k])
+            _ = coded^
+        if len(data) > 0:
+            if round % 5 == 1:
+                data[(r >> 8) % len(data)] ^= UInt8(1 << ((r >> 5) & 7))
+            elif round % 5 == 2:
+                data.resize((r >> 8) % len(data) + 1, 0)
+            elif round % 5 == 3:
+                for _ in range(1 + (r >> 8) % 4):
+                    data.append(UInt8(255) if (r >> 11) % 8 != 0 else UInt8((r >> 14) & 255))
+        var want = List[UInt8]()
+        var ok = _decode_by_the_bit(codes, data, want)
+        var out = ByteBuf(8)
+        assert_equal(t.huffman_decode(Int(data.unsafe_ptr()), len(data), out), ok, String("round ", round))
+        if ok:
+            assert_equal(out.readable(), len(want))
+            assert_true(len(want) == 0 or bytes_equal(out.read_ptr(), Int(want.unsafe_ptr()), len(want)))
+        taken += Int(ok)
+        refused += Int(not ok)
+        _ = data^
+        _ = want^
+        _ = plain^
+        _ = out^
+    assert_true(taken > 5000 and refused > 5000, String(taken, " taken, ", refused, " refused"))
 
 
 def test_malformed_blocks() raises:

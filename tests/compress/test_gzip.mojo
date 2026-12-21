@@ -383,6 +383,95 @@ def test_length_limits_keep_codes_complete() raises:
         assert_equal(kraft, 1 << max_bits, String(nsym, " symbols, ", max_bits, " bits"))
 
 
+def _lengths_by_the_tree(freq: List[Int], nsym: Int, max_bits: Int) -> List[Int]:
+    """Code lengths by the plain method: the tree made node by node, every node's depth
+    read off it, and the ones past `max_bits` brought back as zlib's gen_bitlen does."""
+    var keys = List[Int]()
+    for s in range(nsym):
+        if freq[s] > 0:
+            keys.append((freq[s] << 9) | s)
+    sort(keys)
+    var m = len(keys)
+    var weight = List[Int]()
+    for k in keys:
+        weight.append(k >> 9)
+    var parent = List[Int](length=2 * m, fill=0)
+    var leaf = 0
+    var node = m
+    for _ in range(m - 1):
+        var made = len(weight)
+        var sum = 0
+        for _ in range(2):
+            var take_leaf = leaf < m and (node >= made or weight[leaf] <= weight[node])
+            var k = leaf if take_leaf else node
+            if take_leaf:
+                leaf += 1
+            else:
+                node += 1
+            sum += weight[k]
+            parent[k] = made
+        weight.append(sum)
+    var root = 2 * m - 2
+    var depth = List[Int](length=2 * m, fill=0)
+    var overflow = 0
+    for k in range(root - 1, -1, -1):
+        depth[k] = depth[parent[k]] + 1
+        overflow += Int(depth[k] > max_bits)
+    var count = List[Int](length=max_bits + 1, fill=0)
+    for k in range(m):
+        count[min(depth[k], max_bits)] += 1
+    while overflow > 0:
+        var bits = max_bits - 1
+        while count[bits] == 0:
+            bits -= 1
+        count[bits] -= 1
+        count[bits + 1] += 2
+        count[max_bits] -= 1
+        overflow -= 2
+    var lens = List[Int](length=nsym, fill=0)
+    var i = 0
+    for bits in range(max_bits, 0, -1):
+        for _ in range(count[bits]):
+            lens[keys[i] & 511] = bits
+            i += 1
+    return lens^
+
+
+def test_code_lengths_are_the_plain_methods() raises:
+    # Random counts of every shape: few symbols and all of them, even and steep enough
+    # to run far past both limits (15 bits, and 7 for the code of the lengths).
+    var sc = _Scratch()
+    var x: UInt64 = 1951
+    var limited = 0
+    for round in range(6000):
+        x = x * 6364136223846793005 + 1442695040888963407
+        var nsym = [286, 30, 19][round % 3]
+        var max_bits = [15, 15, 7][round % 3]
+        var used = 2 + Int((x >> 33) % UInt64(nsym - 1))
+        var steep = Int((x >> 20) % 21)
+        var freq = List[Int](length=nsym, fill=0)
+        for k in range(used):
+            x = x * 6364136223846793005 + 1442695040888963407
+            # (Weights stay under the 2^30 symbols a block could ever have.)
+            freq[(k * 7 + round) % nsym] = 1 + (Int((x >> 33) % 1000) << (k % (steep + 1))) // (1 + Int((x >> 50) % 900))
+        var some = 0
+        for f in freq:
+            some += Int(f > 0)
+        if some < 2:
+            continue
+        var got = List[Int](length=nsym, fill=0)
+        _build_lengths(freq, nsym, max_bits, got, sc)
+        var want = _lengths_by_the_tree(freq, nsym, max_bits)
+        var room = 0
+        for s in range(nsym):
+            assert_equal(got[s], want[s], String("round ", round, ", symbol ", s))
+            if got[s] > 0:
+                room += 1 << (max_bits - got[s])
+                limited += Int(got[s] == max_bits)
+        assert_equal(room, 1 << max_bits, "not a complete code")
+    assert_true(limited > 1000, "the limits were hardly reached")
+
+
 def test_runs_round_trip_at_every_level() raises:
     # Long runs of single bytes, whose code-length frequencies are skewed,
     # through every level.
