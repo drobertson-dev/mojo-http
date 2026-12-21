@@ -134,3 +134,147 @@ index fecc456cf1e1ab85d92d23ba53f3e3936006fd27..35fe88dcc10c3c3198ca1fa38c529bde
    // We need to dry run the body evaluation until we get to a stable
    // continue set.
    loopBodySets.dryRun = true;
+diff --git a/Mojo/test/mojo-integration/loop_else_jumps.mojo b/Mojo/test/mojo-integration/loop_else_jumps.mojo
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca4aedfdb2ec12636bb4154bd89753d9c1040209
+--- /dev/null
++++ b/Mojo/test/mojo-integration/loop_else_jumps.mojo
+@@ -0,0 +1,138 @@
++# ===----------------------------------------------------------------------=== #
++# Copyright (c) 2026, Modular Inc. All rights reserved.
++#
++# Licensed under the Apache License v2.0 with LLVM Exceptions:
++# https://llvm.org/LICENSE.txt
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# ===----------------------------------------------------------------------=== #
++# RUN: %mojo %s | FileCheck %s
++
++# A `break` or a `continue` in a loop's `else` clause leaves, or goes on with,
++# the loop around it, though it stands in the inner loop once that is lowered.
++# The lifetime check gives it the outer loop's sets: every value made is
++# destroyed once, whichever way the loops are left.
++
++struct Counts:
++    var made: Int
++    var drops: Int
++
++    def __init__(out self):
++        self.made = 0
++        self.drops = 0
++
++
++comptime CountsPtr = Pointer[Counts, MutUntrackedOrigin]
++
++
++struct Counted(Movable):
++    var counts: CountsPtr
++
++    @no_inline
++    def __init__(out self, counts: CountsPtr):
++        self.counts = counts
++        self.counts[].made += 1
++
++    @no_inline
++    def __deinit__(deinit self):
++        self.counts[].drops += 1
++
++    @no_inline
++    def peek(self) -> Int:
++        return 3
++
++
++@no_inline
++def break_from_else(p: CountsPtr) -> Int:
++    var t = Counted(p)
++    var u = 0
++    for _ in range(0, 5):
++        u = 0
++        while u < 2:
++            u += 1
++        else:
++            break
++    return t.peek() + u
++
++
++@no_inline
++def continue_from_else(p: CountsPtr) -> Int:
++    var r = 0
++    for _ in range(3):
++        var y = Counted(p)
++        var u = 0
++        r += 1
++        while u < 2:
++            u += y.peek()
++        else:
++            continue
++    return r
++
++
++@no_inline
++def break_from_else_on_one_pass(p: CountsPtr, m: Int) -> Int:
++    var t = Counted(p)
++    var u = 0
++    for i in range(3):
++        u = 0
++        while u < 2:
++            u += 1
++        else:
++            if i == m:
++                break
++        t = Counted(p)
++    return t.peek() + u
++
++
++@no_inline
++def continue_from_else_on_one_pass(p: CountsPtr, m: Int) -> Int:
++    var t = Counted(p)
++    var u = 0
++    var i = 0
++    while i < 3:
++        i += 1
++        for j in range(2):
++            u += j
++        else:
++            if i == m:
++                continue
++            u += t.peek()
++        t = Counted(p)
++    return u
++
++
++def main():
++    var counts = Counts()
++    var p = Pointer(to=counts).unsafe_origin_cast[MutUntrackedOrigin]()
++
++    # CHECK: break 5 made 1 drops 1
++    var r = break_from_else(p)
++    print("break", r, "made", p[].made, "drops", p[].drops)
++
++    # CHECK: continue 3 made 3 drops 3
++    p[] = Counts()
++    r = continue_from_else(p)
++    print("continue", r, "made", p[].made, "drops", p[].drops)
++
++    # CHECK: break on pass 0: 5 made 1 drops 1
++    # CHECK: break on pass 1: 5 made 2 drops 2
++    # CHECK: break on pass 2: 5 made 3 drops 3
++    # CHECK: break on pass 3: 5 made 4 drops 4
++    for m in range(4):
++        p[] = Counts()
++        r = break_from_else_on_one_pass(p, m)
++        print("break on pass", String(m, ":"), r, "made", p[].made, "drops", p[].drops)
++
++    # CHECK: continue on pass 0: 12 made 4 drops 4
++    # CHECK: continue on pass 1: 9 made 3 drops 3
++    # CHECK: continue on pass 2: 9 made 3 drops 3
++    # CHECK: continue on pass 3: 9 made 3 drops 3
++    for m in range(4):
++        p[] = Counts()
++        r = continue_from_else_on_one_pass(p, m)
++        print("continue on pass", String(m, ":"), r, "made", p[].made, "drops", p[].drops)
++    _ = counts^

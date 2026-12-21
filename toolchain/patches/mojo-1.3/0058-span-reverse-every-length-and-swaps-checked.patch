@@ -39,11 +39,59 @@ index bd6acd2d8d1a8a1dfc0726b755309e9ed2b6e9bf..62103715a85c37be1975f43048ae40a9
              raise Error(
                  "index out of bounds (length: ",
                  length,
+diff --git a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+index 33e62b84bd5d28d3e1ae026c84a61386d4541967..df3546b0cc9041aac59486aefeabed56d21ba93d 100644
+--- a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
++++ b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+@@ -81,5 +81,24 @@ def test_negative_end() raises:
+     )
+ 
+ 
++def test_swap_elements_out_of_range() raises:
++    var l: List = [1, 2, 3]
++
++    def at_the_length() raises {mut l} -> None:
++        l.swap_elements(0, 3)
++
++    def negative() raises {mut l} -> None:
++        l.swap_elements(-1, 0)
++
++    _assert_aborts(
++        at_the_length,
++        contains="The indices provided to swap_elements must be within the range",
++    )
++    _assert_aborts(
++        negative,
++        contains="The indices provided to swap_elements must be within the range",
++    )
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()
 diff --git a/Mojo/stdlib/test/collections/test_span.mojo b/Mojo/stdlib/test/collections/test_span.mojo
-index f980678f88f1357748c86adfde8cda48e75ad9cc..6b9fddbbf5008770f9fd1662a9fd551100566ff1 100644
+index f980678f88f1357748c86adfde8cda48e75ad9cc..b19844d7ce7ee31f0d11f684170279959b892ed5 100644
 --- a/Mojo/stdlib/test/collections/test_span.mojo
 +++ b/Mojo/stdlib/test/collections/test_span.mojo
-@@ -337,6 +337,34 @@ def test_merge() raises:
+@@ -319,6 +319,18 @@ def test_swap_elements() raises:
+ 
+     with assert_raises(contains="index out of bounds"):
+         s2.swap_elements(0, 4)
++    # An index equal to the length names no element, and neither does a
++    # negative one.
++    with assert_raises(contains="index out of bounds"):
++        s2.swap_elements(0, 3)
++    with assert_raises(contains="index out of bounds"):
++        s2.swap_elements(3, 0)
++    with assert_raises(contains="index out of bounds"):
++        s2.swap_elements(-1, 0)
++    with assert_raises(contains="index out of bounds"):
++        s2.swap_elements(0, -1)
++    assert_equal(l2[0], "hey")
++    assert_equal(l2[2], "hi")
+ 
+ 
+ def test_merge() raises:
+@@ -337,6 +349,34 @@ def test_merge() raises:
      assert_equal(b, [0, 5, 10])
  
  
@@ -78,3 +126,27 @@ index f980678f88f1357748c86adfde8cda48e75ad9cc..6b9fddbbf5008770f9fd1662a9fd5511
  def test_reverse() raises:
      def _test_dtype[D: DType]() raises:
          var forward: Array[Scalar[D], 11] = [
+diff --git a/Mojo/stdlib/test/collections/test_span_bounds_abort.mojo b/Mojo/stdlib/test/collections/test_span_bounds_abort.mojo
+index 8d63350114f86977426918e4976e45a7add74f12..6f12d5b3e43bd8d342b63b238fc0b75322109a17 100644
+--- a/Mojo/stdlib/test/collections/test_span_bounds_abort.mojo
++++ b/Mojo/stdlib/test/collections/test_span_bounds_abort.mojo
+@@ -81,5 +81,19 @@ def test_negative_end() raises:
+     )
+ 
+ 
++def test_copy_from_another_length() raises:
++    var short: List = [1, 2, 3]
++    var long: List = [1, 2, 3, 4, 5, 6, 7, 8]
++
++    def longer_source() raises {mut short, long} -> None:
++        Span(short).copy_from(Span(long))
++
++    def shorter_source() raises {short, mut long} -> None:
++        Span(long).copy_from(Span(short))
++
++    _assert_aborts(longer_source, contains="Spans must be of equal length")
++    _assert_aborts(shorter_source, contains="Spans must be of equal length")
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

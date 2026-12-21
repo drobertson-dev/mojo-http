@@ -2,7 +2,7 @@ diff --git a/Mojo/stdlib/std/memory/memory.mojo b/Mojo/stdlib/std/memory/memory.
 index 733e5e74492609f0ecc8e0296161a11765c3523c..914133dd06e8edf045ff7fef3532fa81951a5efb 100644
 --- a/Mojo/stdlib/std/memory/memory.mojo
 +++ b/Mojo/stdlib/std/memory/memory.mojo
-@@ -304,20 +304,10 @@
+@@ -304,20 +304,10 @@ def _memcpy_impl(
          )
          return
  
@@ -31,7 +31,7 @@ diff --git a/Mojo/stdlib/test/memory/test_memory.mojo b/Mojo/stdlib/test/memory/
 index 02ecee3791b7d1f21d4a6b6f6581ec29a7a685ef..78f6d0dd997bb1ba37271fd14e08086aac944700 100644
 --- a/Mojo/stdlib/test/memory/test_memory.mojo
 +++ b/Mojo/stdlib/test/memory/test_memory.mojo
-@@ -98,6 +98,33 @@
+@@ -98,6 +98,33 @@ def test_memcpy() raises:
      _ = pair2
  
  

@@ -58,3 +58,69 @@ index 30eb4ac3d54e2fc9172d7bae7684bfcd751f38e0..e000493cda3101ea9a63f79bf965c7c9
          return ThinAllocation[T](
              unsafe_owned_ptr=_alloc_bytes(
                  layout.as_byte_layout()
+diff --git a/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo b/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
+index 707dfa40e48f11120793512d2167a0b3b3de8e72..1d6294f46eb2c00127976a732e4ff0b1cafc5b27 100644
+--- a/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
++++ b/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
+@@ -18,6 +18,8 @@
+ # RUN: not not %t 5 2>&1 | FileCheck --check-prefix CHECK_5 %s
+ # RUN: not not %t 6 2>&1 | FileCheck --check-prefix CHECK_6 %s
+ # RUN: not not %t 7 2>&1 | FileCheck --check-prefix CHECK_7 %s
++# RUN: not not %t 8 2>&1 | FileCheck --check-prefix CHECK_8 %s
++# RUN: not not %t 9 2>&1 | FileCheck --check-prefix CHECK_9 %s
+ 
+ 
+ from std.sys.arg import argv
+@@ -61,3 +63,9 @@ def main() raises:
+         var s = String("😌😃")
+         # CHECK_7: is not a codepoint boundary.
+         var _y = s[byte=0:5]
++    elif test == "8":
++        # CHECK_8: chr(-159) is not a valid Unicode codepoint
++        var _c = chr(len(argv()) - 161)
++    elif test == "9":
++        # CHECK_9: chr(4294967393) is not a valid Unicode codepoint
++        var _c = chr(len(argv()) + 4294967391)
+diff --git a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+index df3546b0cc9041aac59486aefeabed56d21ba93d..8065cb73a178c6cca747c519de61eeeb9f1248a0 100644
+--- a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
++++ b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+@@ -100,5 +100,38 @@ def test_swap_elements_out_of_range() raises:
+     )
+ 
+ 
++def test_negative_length() raises:
++    var l: List = [1, 2, 3]
++
++    def shrink() raises {mut l} -> None:
++        l.shrink(-1)
++
++    def resize() raises {mut l} -> None:
++        l.resize(-1, 0)
++
++    def resize_uninit() raises {mut l} -> None:
++        l.resize(unsafe_uninit_length=-1)
++
++    _assert_aborts(shrink, contains="the new length is negative")
++    _assert_aborts(resize, contains="the new length is negative")
++    _assert_aborts(resize_uninit, contains="the new length is negative")
++
++
++def test_capacity_of_more_bytes_than_can_be() raises:
++    """A count whose bytes pass the largest `Int` is refused: the product
++    would wrap to a small allocation that claims the whole capacity."""
++    var l = List[UInt128]()
++
++    def capacity() raises -> None:
++        var huge = List[UInt128](capacity=1 << 60)
++        _ = len(huge)
++
++    def reserve() raises {mut l} -> None:
++        l.reserve(1 << 60)
++
++    _assert_aborts(capacity, contains="more bytes than can be allocated")
++    _assert_aborts(reserve, contains="more bytes than can be allocated")
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

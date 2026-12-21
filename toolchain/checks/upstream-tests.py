@@ -38,7 +38,10 @@ def main():
                                  ROOT / 'build/toolchain/work/modular-1.3')).resolve(strict=True)
     out = ROOT / 'build/toolchain/results' / a.label
     out.mkdir(parents=True, exist_ok=False)
-    command = ['./bazelw', 'test', '--remote_downloader=', '--remote_cache=',
+    revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    # The version flags are source-build.py's: others would build the compiler again.
+    command = ['./bazelw', 'test', '--//:mojo_version_label=', f'--//:modular_version_sha={revision[:8]}',
+               '--remote_downloader=', '--remote_cache=',
                '--remote_upload_local_results=false', '--bes_backend=', '--bes_results_url=',
                f'--jobs={a.jobs}', f'--local_resources=memory={a.memory_mib}',
                '--keep_going', '--test_output=errors', '--test_summary=terse', *TARGETS]

@@ -2,7 +2,7 @@ diff --git a/Mojo/lib/Transforms/FrameData.cpp b/Mojo/lib/Transforms/FrameData.c
 index 2cf86df52133b9391a8bba6ccdfc3384c65e5513..dcc5b8c11581230bc5d8769c6744e6e5c6e7633b 100644
 --- a/Mojo/lib/Transforms/FrameData.cpp
 +++ b/Mojo/lib/Transforms/FrameData.cpp
-@@ -26,22 +26,31 @@
+@@ -26,22 +26,31 @@ using namespace CO;
  // Frame argument cloning
  //===----------------------------------------------------------------------===//
  
@@ -40,7 +40,7 @@ index 2cf86df52133b9391a8bba6ccdfc3384c65e5513..dcc5b8c11581230bc5d8769c6744e6e5
          continue;
        if (!frame.crossesSuspend(use))
          continue;
-@@ -75,6 +84,7 @@
+@@ -75,6 +84,7 @@ struct CloneFrameArgs {
  
    ImplicitLocOpBuilder &builder;
    FrameInterface &frame;
@@ -48,7 +48,7 @@ index 2cf86df52133b9391a8bba6ccdfc3384c65e5513..dcc5b8c11581230bc5d8769c6744e6e5
    DenseMap<Operation *, SmallVector<ClonedFor>> clonesOf;
    mlir::DominanceInfo &dominanceInfo;
  };
-@@ -86,6 +96,7 @@
+@@ -86,6 +96,7 @@ void M::KGEN::cloneFrameArgs(FuncOp funcOp, ImplicitLocOpBuilder &b,
    auto insertPoint = b.saveInsertionPoint();
    CloneFrameArgs cloner(b, frame, domInfo);
    funcOp.walk([&](Operation *user) {
@@ -60,7 +60,7 @@ diff --git a/Mojo/lib/Transforms/FrameEvaluation.cpp b/Mojo/lib/Transforms/Frame
 index c61f446aae599dff7942d27725f1677de74714e4..41765ecae1465f44144b4a5e0c22c53fd8f4fd47 100644
 --- a/Mojo/lib/Transforms/FrameEvaluation.cpp
 +++ b/Mojo/lib/Transforms/FrameEvaluation.cpp
-@@ -34,7 +34,8 @@
+@@ -34,7 +34,8 @@ namespace {
  /// propagation through the loops the CFG closes.
  ///
  /// Blocks unreachable from the entry keep an empty live-in set.
@@ -70,7 +70,7 @@ index c61f446aae599dff7942d27725f1677de74714e4..41765ecae1465f44144b4a5e0c22c53f
    unsigned numValues = analysis.allValues.size();
    DenseMap<VirtualBlock, BitVector> liveIn;
    for (auto &[head, info] : analysis.cfg)
-@@ -57,13 +58,12 @@
+@@ -57,13 +58,12 @@ BitVector liveAnalysisTwoPass(const Analysis &analysis, bool isHot) {
      frameValues |= liveIn.at(resumeBlock);
    if (!isHot)
      frameValues |= liveIn.at(analysis.entryBlock);
@@ -89,7 +89,7 @@ index c61f446aae599dff7942d27725f1677de74714e4..41765ecae1465f44144b4a5e0c22c53f
    return frameValues;
  }
  
-@@ -208,7 +208,7 @@
+@@ -208,7 +208,7 @@ void M::KGEN::evaluateFrameByLiveness(
  
    Analysis analysis = analyze(originalFunction);
    SuspendCrossings crossings(analysis);
@@ -98,35 +98,11 @@ index c61f446aae599dff7942d27725f1677de74714e4..41765ecae1465f44144b4a5e0c22c53f
    auto frame = std::make_unique<LiveFrame>(
        std::move(analysis), std::move(frameValues), std::move(crossings), isHot);
    rematerializeFrameValues(originalFunction, *frame);
-diff --git a/Mojo/lib/Transforms/SuspendCrossings.h b/Mojo/lib/Transforms/SuspendCrossings.h
-index ac55201cc8964bbfab6222e576066acfa84cd99a..e3c62224f5e06338dadf87496be6a75d0f2bf8c0 100644
---- a/Mojo/lib/Transforms/SuspendCrossings.h
-+++ b/Mojo/lib/Transforms/SuspendCrossings.h
-@@ -33,6 +33,10 @@
-     return reachableFrom.at(to).test(blockIndex.at(from));
-   }
- 
-+  bool canReachSuspend(VirtualBlock block) const {
-+    return beforeSuspend.test(blockIndex.at(block));
-+  }
-+
-   bool isAfterSuspend(VirtualBlock block) const {
-     return suspendFrom.at(block).test(entryIndex);
-   }
-@@ -61,6 +65,8 @@
-   /// Bit `i` is set iff there exists a path from entry to block `i`
-   /// without hitting a suspension point.
-   BitVector reachableWithoutSuspend;
-+  /// Blocks from which a suspension is possible, including its body.
-+  BitVector beforeSuspend;
-   unsigned entryIndex = 0;
- };
- 
 diff --git a/Mojo/lib/Transforms/SuspendCrossings.cpp b/Mojo/lib/Transforms/SuspendCrossings.cpp
 index 64d4e2e982c9e01d00e9b37888e91107e54e603b..3ebb94a9e468b8fece9495af7a3b52f6c67ad029 100644
 --- a/Mojo/lib/Transforms/SuspendCrossings.cpp
 +++ b/Mojo/lib/Transforms/SuspendCrossings.cpp
-@@ -86,8 +86,14 @@
+@@ -86,8 +86,14 @@ M::KGEN::SuspendCrossings::SuspendCrossings(const Analysis &analysis) {
          worklist.insert(successor);
    }
    entryIndex = blockIndex.at(analysis.entryBlock);
@@ -144,11 +120,35 @@ index 64d4e2e982c9e01d00e9b37888e91107e54e603b..3ebb94a9e468b8fece9495af7a3b52f6
 +    }
 +  }
  }
+diff --git a/Mojo/lib/Transforms/SuspendCrossings.h b/Mojo/lib/Transforms/SuspendCrossings.h
+index ac55201cc8964bbfab6222e576066acfa84cd99a..e3c62224f5e06338dadf87496be6a75d0f2bf8c0 100644
+--- a/Mojo/lib/Transforms/SuspendCrossings.h
++++ b/Mojo/lib/Transforms/SuspendCrossings.h
+@@ -33,6 +33,10 @@ public:
+     return reachableFrom.at(to).test(blockIndex.at(from));
+   }
+ 
++  bool canReachSuspend(VirtualBlock block) const {
++    return beforeSuspend.test(blockIndex.at(block));
++  }
++
+   bool isAfterSuspend(VirtualBlock block) const {
+     return suspendFrom.at(block).test(entryIndex);
+   }
+@@ -61,6 +65,8 @@ private:
+   /// Bit `i` is set iff there exists a path from entry to block `i`
+   /// without hitting a suspension point.
+   BitVector reachableWithoutSuspend;
++  /// Blocks from which a suspension is possible, including its body.
++  BitVector beforeSuspend;
+   unsigned entryIndex = 0;
+ };
+ 
 diff --git a/Mojo/test/kgen/transforms/lower-async-functions.mlir b/Mojo/test/kgen/transforms/lower-async-functions.mlir
 index 1099b3ef7035e75aaba4f70ead0f6723273da752..862a91f24c79a254f325cb03c377d54f603b4a9f 100644
 --- a/Mojo/test/kgen/transforms/lower-async-functions.mlir
 +++ b/Mojo/test/kgen/transforms/lower-async-functions.mlir
-@@ -2116,3 +2116,102 @@
+@@ -2116,3 +2116,102 @@ module attributes {M.target_info = #M.target<triple="", arch="", features="", da
      hlcf.return %co : !co.routine
    }
  }

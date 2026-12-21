@@ -18,3 +18,49 @@ index 9d64de728b2fccadf0940232d9ed54e0789af507..a1e9e5596f7b3e254e533bf0cb1a7537
          self._grow_amortized(self._len + count)
          self._annotate_increase(count)
          var v_ptr = Pointer(to=value).unsafe_bitcast[Scalar[dtype]]()
+diff --git a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+index 8065cb73a178c6cca747c519de61eeeb9f1248a0..3ee5e0cf68b361b9611e5d106f2b56f63781cdf6 100644
+--- a/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
++++ b/Mojo/stdlib/test/collections/test_list_bounds_abort.mojo
+@@ -16,7 +16,7 @@
+ #
+ # ===----------------------------------------------------------------------=== #
+ 
+-from std.testing import _assert_aborts, TestSuite
++from std.testing import _assert_aborts, assert_equal, TestSuite
+ 
+ 
+ def test_end_oob() raises:
+@@ -133,5 +133,32 @@ def test_capacity_of_more_bytes_than_can_be() raises:
+     _assert_aborts(reserve, contains="more bytes than can be allocated")
+ 
+ 
++def test_extend_by_a_count_outside_the_vector() raises:
++    """`extend` takes `count` elements of a vector. A count below zero would
++    take the list's length down, and one past the vector's width would copy
++    what lies after it: both are refused."""
++    var l: List[Int64] = [1, 2]
++
++    def below_zero() raises {mut l} -> None:
++        l.extend(SIMD[DType.int64, 4](3, 4, 5, 6), count=-1)
++
++    def far_below_zero() raises {mut l} -> None:
++        l.extend(SIMD[DType.int64, 4](3, 4, 5, 6), count=-(1 << 61))
++
++    def past_the_vector() raises {mut l} -> None:
++        l.extend(SIMD[DType.int64, 4](3, 4, 5, 6), count=5)
++
++    _assert_aborts(below_zero, contains="count must be within")
++    _assert_aborts(far_below_zero, contains="count must be within")
++    _assert_aborts(past_the_vector, contains="count must be within")
++
++    # None of the vector, and the whole of it, are counts like any other.
++    l.extend(SIMD[DType.int64, 4](3, 4, 5, 6), count=0)
++    assert_equal(len(l), 2)
++    l.extend(SIMD[DType.int64, 4](3, 4, 5, 6), count=4)
++    assert_equal(len(l), 6)
++    assert_equal(l[5], 6)
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

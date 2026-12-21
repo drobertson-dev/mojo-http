@@ -135,19 +135,19 @@
       },
       {
         "path": "toolchain/patches/mojo-1.3/0056-lifetime-check-break-finds-its-loop.patch",
-        "sha256": "4c0ca88c401f88c6f0cda794a1ebe927d9eefad6fbc532bbdde429a783b9e656"
+        "sha256": "784f9d24a88bf286424e24ed01eb414d6dea862cfa9f391c6cf7fb0ddb5b7bad"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0057-tempfile-new-private-files-under-names-from-the-system.patch",
-        "sha256": "714bd7843ecc680cbeed48a6946eebf510463cb79240aa4cec6c20a772b18e22"
+        "sha256": "17d10b6334565d9243533dd7426aa54540efabcc3cbebc4a5ea523ccdb3b52f8"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0058-span-reverse-every-length-and-swaps-checked.patch",
-        "sha256": "0bd33f3b71ebeeee5c0fb55e5f8259bceb1e0466836f038a5bd87c0caaefb604"
+        "sha256": "1ab7e4dddb854610aa267a900e033cc8065032903fabda5042562034ac715c32"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0059-list-lengths-and-capacities-checked-chr-in-range.patch",
-        "sha256": "ed8ead62c1ed317a501322b52a4f1cfe10ec91d6ce0188aaa51cf1b1f21ff485"
+        "sha256": "c441843ed32e6bd229a894b304501212860b93aed6675bef9323df54faab485f"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0060-hot-resume-keeps-the-jumps-into-what-it-holds.patch",
@@ -179,23 +179,23 @@
       },
       {
         "path": "toolchain/patches/mojo-1.3/0069-a-loops-search-ends-only-on-what-its-body-gives-back.patch",
-        "sha256": "53dfa79ae5fc60baaf4e7354310453f3ab9c5ac9c9fe578e57d278ef33373fed"
+        "sha256": "cc73714ae414da3f10d293ec269ec430aae14639cd98ac13083802883c92a52d"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0070-tempfile-trees-removed-by-descriptor-and-given-names-made-new.patch",
-        "sha256": "825ede1b663658ea0a7cf60262318967ab151ee16758b1edadf4dcd209b12d00"
+        "sha256": "092fd2945b438a599bb6536ac9893fb0a1d7d56f264ad428080f4bfba1eee662"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0071-list-extend-by-a-vector-checks-its-count.patch",
-        "sha256": "c924d9b49fcca7ad8d7b3a2469b8368e4007ce35f42d23176e90420b0c5173c7"
+        "sha256": "d317bddf9e0daa18ff9ffa073d1c1f1a7d6b65ee36958c622a723ddea7a68118"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0072-string-repeat-checks-its-byte-count.patch",
-        "sha256": "c066fca44352f81e705aeca81f7331be6632befc7e3c0c0cdaee9ad903c6955e"
+        "sha256": "21f3444f600e119b10ae4340936bd755ac4f0c70fd2a7a048795a372cdcdf923"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0073-unsafe-alloc-refuses-a-count-below-zero.patch",
-        "sha256": "ba128b565ac4348ef525a08e47a7c74d491e8a3eeba762f5d46ebbce3df9d681"
+        "sha256": "955c8a958de4dd213c1b2a2f73ec2df52a975fb9d322db0b45caec480108b080"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0074-a-finally-that-always-jumps-ends-what-leaves-its-try.patch",
@@ -203,7 +203,7 @@
       },
       {
         "path": "toolchain/patches/mojo-1.3/0075-the-default-hasher-has-a-key-of-the-processs-own.patch",
-        "sha256": "9a77c95c6355cace5b6d45b6ac84e4301162b103dffea6489b19a55cc997c49d"
+        "sha256": "76cd84845b68bc916efc4dfcea2f83e3220af0f4ff837d1c8b7245d14f127d6f"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0077-align-functions-starts-every-function-at-a-multiple.patch",
@@ -219,15 +219,15 @@
       },
       {
         "path": "toolchain/patches/mojo-1.3/0080-keep-constant-aggregates-and-exit-temporaries-out-of-coroutine-frames.patch",
-        "sha256": "d3749e14a8a10e9a80deed273213d4c6ab76ce0d30f9405b70da8afa9317fb8d"
+        "sha256": "5b7c19537abd70077562bf37b07b2feef7789940838e12364dba65a5169f8c92"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0081-preserve-large-aggregate-arguments-in-memory.patch",
-        "sha256": "08f6430708622ca2a578d23b6269d951ecf265bbebda3e5f494a0d2770007b3b"
+        "sha256": "f224406c7be3dc0ea3104d905929a9991ff01825fd1047b911b5944d59a775aa"
       },
       {
         "path": "toolchain/patches/mojo-1.3/0082-lower-host-copies-with-llvm-memcpy.patch",
-        "sha256": "6db040490e9d72ade71044e0f080e923bb7016ecfdf777b73f9f226d933d48ef"
+        "sha256": "f9fd273eba1bd711cdea6d2cc43b809b89b51be1b4e8eefb06cba27af57814bc"
       }
     ],
     "linux-aarch64": [
@@ -254,7 +254,9 @@
     "Mojo/test/mojo-integration/comptime_for_else_jumps.mojo",
     "Mojo/test/mojo-integration/finally_that_always_jumps.mojo",
     "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo",
+    "Mojo/test/mojo-integration/loop_else_jumps.mojo",
     "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo",
+    "Mojo/test/mojo-integration/loop_with_no_way_out.mojo",
     "Mojo/test/mojo-integration/mojo_build_align_functions.mojo",
     "Mojo/test/mojo-parser/ownership/ownership_field_lifetimes.mojo"
   ],
@@ -332,16 +334,21 @@
       "Mojo/stdlib/std/python/python_object.mojo": "61c8c445d6b2badaa1ee3897f786647bea614252f633f46be4e4b9ec391194bf",
       "Mojo/stdlib/std/tempfile/tempfile.mojo": "3abd370286ad0287412c0338c5c145a9b8558bba0e976a2cde43a36916203295",
       "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo": "e55900e044db84ccdba0a1a7fb45e2968e24a9ea0d5bdbbcfbe34d49d04ed56d",
       "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "08e700a36da6e39785dee6c5e7188ac9f11116ce45da41317aebbc6628e33d70",
-      "Mojo/stdlib/test/collections/test_span.mojo": "1a0a5d3389f5f40319af4f1968af9cc37aab19928ede99ebccfa5eaaf948db9f",
+      "Mojo/stdlib/test/collections/test_list_bounds_abort.mojo": "18c231136a1c9e4683cc593d7bc479e97e91cc5f4411a3e15c3ef319ddad1cd7",
+      "Mojo/stdlib/test/collections/test_span.mojo": "65e585ccdd166bcb1bef5d31d254547536a128c738e95359f0a9a400bd378977",
+      "Mojo/stdlib/test/collections/test_span_bounds_abort.mojo": "efd25a8af29343213b5007cdf0caa9a566c9a451a19990e09b47b3652d7f33b0",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
-      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "700d3fd899408222f74d43a6e86ff4cd00f1467a5b9e6ac8f615b82b18444c27",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "994c7887455aa70e9fc02c3c4aed86031a007b8f4f1bca0846084c1e256fbb6d",
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "0875bbc37497cc430b75fc98d5afacd63a1429475a355d6fc3510f95d6256f6b",
+      "Mojo/stdlib/test/memory/test_alloc.mojo": "d2336f92a9f601cf08d0c4518094dae9a5245582ff4ab625f80dd9453eab9861",
       "Mojo/stdlib/test/memory/test_memory.mojo": "b0ab2cc40f75eb48960defc506bbcb05bff5cf32a3d4af58db0f25e50d99a3ca",
       "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
       "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/test/tempfile/test_tempfile.mojo": "61fe71cb8e410f0cbb4f2605f2843072b6f788842da443e25d26d642626040c4",
       "Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir": "3dbd0a4743c6b9837850b6c5489eb5cb20368efbdbd81bc08abaddbfa9ac4e76",
       "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "9fea18a7f186743267d20a8ac008652648359230938b8462b5485e966d8d79d2",
       "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
@@ -355,7 +362,9 @@
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
       "Mojo/test/mojo-integration/generic_traits.mojo": "98cb387e08e7a7623f28d5b0ef414cd6f767734c6de2f41e2ff89874c25cf75b",
+      "Mojo/test/mojo-integration/loop_else_jumps.mojo": "73e184d7eecbfe7d87a45762a68e030e25f81e771aaa85f02fa831b320408cc9",
       "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/test/mojo-integration/loop_with_no_way_out.mojo": "775e570ba7e90b73d0f4ce4a22681da67bd38b72611aa1f76f3bf1b7b6cce7ce",
       "Mojo/test/mojo-integration/moco_4146.mojo": "d624b5c5a1b5656e887aa49f194e4a9873b99fa23db01e87db2ad45e165166a3",
       "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "6b5e367e59333efb271265f139363f921bbee5c536337380a5aa52ae3595df09",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "17378fa63191fbba355df2e31933e3d5e86453116ee42afc0223900862d1bcea",
@@ -483,16 +492,21 @@
       "Mojo/stdlib/std/python/python_object.mojo": "61c8c445d6b2badaa1ee3897f786647bea614252f633f46be4e4b9ec391194bf",
       "Mojo/stdlib/std/tempfile/tempfile.mojo": "3abd370286ad0287412c0338c5c145a9b8558bba0e976a2cde43a36916203295",
       "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo": "e55900e044db84ccdba0a1a7fb45e2968e24a9ea0d5bdbbcfbe34d49d04ed56d",
       "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "08e700a36da6e39785dee6c5e7188ac9f11116ce45da41317aebbc6628e33d70",
-      "Mojo/stdlib/test/collections/test_span.mojo": "1a0a5d3389f5f40319af4f1968af9cc37aab19928ede99ebccfa5eaaf948db9f",
+      "Mojo/stdlib/test/collections/test_list_bounds_abort.mojo": "18c231136a1c9e4683cc593d7bc479e97e91cc5f4411a3e15c3ef319ddad1cd7",
+      "Mojo/stdlib/test/collections/test_span.mojo": "65e585ccdd166bcb1bef5d31d254547536a128c738e95359f0a9a400bd378977",
+      "Mojo/stdlib/test/collections/test_span_bounds_abort.mojo": "efd25a8af29343213b5007cdf0caa9a566c9a451a19990e09b47b3652d7f33b0",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
-      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "700d3fd899408222f74d43a6e86ff4cd00f1467a5b9e6ac8f615b82b18444c27",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "994c7887455aa70e9fc02c3c4aed86031a007b8f4f1bca0846084c1e256fbb6d",
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "0875bbc37497cc430b75fc98d5afacd63a1429475a355d6fc3510f95d6256f6b",
+      "Mojo/stdlib/test/memory/test_alloc.mojo": "d2336f92a9f601cf08d0c4518094dae9a5245582ff4ab625f80dd9453eab9861",
       "Mojo/stdlib/test/memory/test_memory.mojo": "b0ab2cc40f75eb48960defc506bbcb05bff5cf32a3d4af58db0f25e50d99a3ca",
       "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
       "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/test/tempfile/test_tempfile.mojo": "61fe71cb8e410f0cbb4f2605f2843072b6f788842da443e25d26d642626040c4",
       "Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir": "3dbd0a4743c6b9837850b6c5489eb5cb20368efbdbd81bc08abaddbfa9ac4e76",
       "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "9fea18a7f186743267d20a8ac008652648359230938b8462b5485e966d8d79d2",
       "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
@@ -506,7 +520,9 @@
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
       "Mojo/test/mojo-integration/generic_traits.mojo": "98cb387e08e7a7623f28d5b0ef414cd6f767734c6de2f41e2ff89874c25cf75b",
+      "Mojo/test/mojo-integration/loop_else_jumps.mojo": "73e184d7eecbfe7d87a45762a68e030e25f81e771aaa85f02fa831b320408cc9",
       "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/test/mojo-integration/loop_with_no_way_out.mojo": "775e570ba7e90b73d0f4ce4a22681da67bd38b72611aa1f76f3bf1b7b6cce7ce",
       "Mojo/test/mojo-integration/moco_4146.mojo": "d624b5c5a1b5656e887aa49f194e4a9873b99fa23db01e87db2ad45e165166a3",
       "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "6b5e367e59333efb271265f139363f921bbee5c536337380a5aa52ae3595df09",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "17378fa63191fbba355df2e31933e3d5e86453116ee42afc0223900862d1bcea",
@@ -635,16 +651,21 @@
       "Mojo/stdlib/std/python/python_object.mojo": "61c8c445d6b2badaa1ee3897f786647bea614252f633f46be4e4b9ec391194bf",
       "Mojo/stdlib/std/tempfile/tempfile.mojo": "3abd370286ad0287412c0338c5c145a9b8558bba0e976a2cde43a36916203295",
       "Mojo/stdlib/test/collections/string/test_atof.mojo": "7af951fac5aa05883fb8180a621a0bf29c2ac7b3c95cc94eef21f8e94b3ec83b",
+      "Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo": "e55900e044db84ccdba0a1a7fb45e2968e24a9ea0d5bdbbcfbe34d49d04ed56d",
       "Mojo/stdlib/test/collections/test_dict_compile_time.mojo": "08e700a36da6e39785dee6c5e7188ac9f11116ce45da41317aebbc6628e33d70",
-      "Mojo/stdlib/test/collections/test_span.mojo": "1a0a5d3389f5f40319af4f1968af9cc37aab19928ede99ebccfa5eaaf948db9f",
+      "Mojo/stdlib/test/collections/test_list_bounds_abort.mojo": "18c231136a1c9e4683cc593d7bc479e97e91cc5f4411a3e15c3ef319ddad1cd7",
+      "Mojo/stdlib/test/collections/test_span.mojo": "65e585ccdd166bcb1bef5d31d254547536a128c738e95359f0a9a400bd378977",
+      "Mojo/stdlib/test/collections/test_span_bounds_abort.mojo": "efd25a8af29343213b5007cdf0caa9a566c9a451a19990e09b47b3652d7f33b0",
       "Mojo/stdlib/test/ffi/test_global_drop.mojo": "d67720c6f88728584423e749d34e941a04fa57f28760aa2ac0ca2f15a30d3ee6",
       "Mojo/stdlib/test/ffi/test_global_key.mojo": "4701cb779f14565d0565e618d60d392b11dfa6392353004e4d6e48e3bede181c",
       "Mojo/stdlib/test/ffi/test_indexed_global_drop.mojo": "f3719b49081efe95e299c5ef19bd915a6e904edf74a11a1d53e05d15f3a275d0",
-      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "700d3fd899408222f74d43a6e86ff4cd00f1467a5b9e6ac8f615b82b18444c27",
+      "Mojo/stdlib/test/hashlib/test_default_hasher.mojo": "994c7887455aa70e9fc02c3c4aed86031a007b8f4f1bca0846084c1e256fbb6d",
       "Mojo/stdlib/test/hashlib/test_hash.mojo": "0875bbc37497cc430b75fc98d5afacd63a1429475a355d6fc3510f95d6256f6b",
+      "Mojo/stdlib/test/memory/test_alloc.mojo": "d2336f92a9f601cf08d0c4518094dae9a5245582ff4ab625f80dd9453eab9861",
       "Mojo/stdlib/test/memory/test_memory.mojo": "b0ab2cc40f75eb48960defc506bbcb05bff5cf32a3d4af58db0f25e50d99a3ca",
       "Mojo/stdlib/test/os/path/test_splitroot.mojo": "2db53dd55e03fc6bf69b1fa467593d911e434934208d264d0d0a4bd842edb9cb",
       "Mojo/stdlib/test/os/test_listdir.mojo": "b024abb03efa29b8cf8e0dd76ca4a7a7204ac7044dcbeea748c97aee76fec137",
+      "Mojo/stdlib/test/tempfile/test_tempfile.mojo": "61fe71cb8e410f0cbb4f2605f2843072b6f788842da443e25d26d642626040c4",
       "Mojo/test/kgen/hlcf-ir/hlcf-canonicalize.mlir": "3dbd0a4743c6b9837850b6c5489eb5cb20368efbdbd81bc08abaddbfa9ac4e76",
       "Mojo/test/kgen/hlcf-ir/hlcf-simplify-cf.mlir": "9fea18a7f186743267d20a8ac008652648359230938b8462b5485e966d8d79d2",
       "Mojo/test/kgen/kgen-tool/kgen-align-functions.mlir": "047ea58be77f4be77f3f941d73a5bc8a90af3aa7c07306d160cf8b0346477a43",
@@ -658,7 +679,9 @@
       "Mojo/test/mojo-integration/finally_that_always_jumps.mojo": "0e6bc2f82762f174233803a4a4a2637af14c9a33b463c8434cfe61fed5de63f5",
       "Mojo/test/mojo-integration/finally_that_always_jumps_except.mojo": "a5962747c146e81f5fe3efa19dfead4011c84ae49f15932d510cac0069cd27c4",
       "Mojo/test/mojo-integration/generic_traits.mojo": "98cb387e08e7a7623f28d5b0ef414cd6f767734c6de2f41e2ff89874c25cf75b",
+      "Mojo/test/mojo-integration/loop_else_jumps.mojo": "73e184d7eecbfe7d87a45762a68e030e25f81e771aaa85f02fa831b320408cc9",
       "Mojo/test/mojo-integration/loop_field_store_in_and_after.mojo": "3fb03bba5aec94494946ada3a9ad905095145210ce68c372f294474a494792ef",
+      "Mojo/test/mojo-integration/loop_with_no_way_out.mojo": "775e570ba7e90b73d0f4ce4a22681da67bd38b72611aa1f76f3bf1b7b6cce7ce",
       "Mojo/test/mojo-integration/moco_4146.mojo": "d624b5c5a1b5656e887aa49f194e4a9873b99fa23db01e87db2ad45e165166a3",
       "Mojo/test/mojo-integration/mojo_build_align_functions.mojo": "6b5e367e59333efb271265f139363f921bbee5c536337380a5aa52ae3595df09",
       "Mojo/test/mojo-parser/closures/sugared_fn_ptr_call.mojo": "17378fa63191fbba355df2e31933e3d5e86453116ee42afc0223900862d1bcea",

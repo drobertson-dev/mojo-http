@@ -202,3 +202,108 @@ index da37a28c35375d676f19df8b340a45f44f9d7a95..4e826de50c8f259a7f2c9b5c1861af16
          try:
              # TODO for now this name could be relative,
              # python implementation expands the path,
+diff --git a/Mojo/stdlib/test/tempfile/test_tempfile.mojo b/Mojo/stdlib/test/tempfile/test_tempfile.mojo
+index 1d8df4a1f87eb8f1ef96b7b1f7f5470f9d7235aa..227141dfcefca0e8e60e5823be6b43321da6f589 100644
+--- a/Mojo/stdlib/test/tempfile/test_tempfile.mojo
++++ b/Mojo/stdlib/test/tempfile/test_tempfile.mojo
+@@ -12,6 +12,7 @@
+ # ===----------------------------------------------------------------------=== #
+ 
+ import std.os
++from std.io.file import O_WRONLY
+ from std.os.path import exists, split
+ from std.pathlib import Path
+ from std.sys import size_of
+@@ -21,6 +22,11 @@ from std.tempfile import (
+     gettempdir,
+     mkdtemp,
+ )
++from std.tempfile.tempfile import (
++    _get_random_name,
++    _open_new,
++    _try_to_create_file,
++)
+ 
+ from std.testing import assert_equal, assert_false, assert_true, TestSuite
+ 
+@@ -262,5 +268,80 @@ def test_optional_named_temporary_file_uses_niche() raises:
+     assert_false(exists(file_path), "Failed to delete file " + file_path)
+ 
+ 
++def test_names_come_from_the_system() raises:
++    """A name is eight characters of the alphabet, and not one of a sequence
++    that begins again in every process."""
++    var first = _get_random_name()
++    var second = _get_random_name()
++    assert_equal(first.byte_length(), 8)
++    assert_true(first != second)
++    # What a process's first two names were while they came from
++    # `std.random`, whose seed is a constant.
++    assert_true(first != "hu1xiw5e" and second != "kbxygmj9")
++    for byte in first.as_bytes():
++        var c = Int(byte)
++        assert_true(
++            (c >= ord("a") and c <= ord("z"))
++            or (c >= ord("0") and c <= ord("9"))
++            or c == ord("_")
++        )
++
++
++def test_named_temporary_file_is_new_and_private() raises:
++    """A temporary file is made as it is opened, for its owner alone whatever
++    the umask, and what is written to it is in the file its name names."""
++    var dir = mkdtemp()
++    var first = NamedTemporaryFile(dir=dir, delete=False)
++    var second = NamedTemporaryFile(mode="rw", dir=dir, delete=False)
++    assert_true(first.name != second.name)
++    var first_name = String(first.name)
++    var second_name = String(second.name)
++    assert_equal(std.os.stat(first.name).st_mode & 0o777, 0o600)
++    assert_equal(std.os.stat(second.name).st_mode & 0o777, 0o600)
++    first.write("kept")
++    first^.close()
++    second.write("read back")
++    _ = second.seek(0)
++    assert_equal(second.read(), "read back")
++    second^.close()
++    with open(first_name, "r") as f:
++        assert_equal(f.read(), "kept")
++    std.os.remove(first_name)
++    std.os.remove(second_name)
++    std.os.rmdir(dir)
++
++
++def test_probe_makes_a_file_of_its_own_and_removes_it() raises:
++    """Finding out whether a directory can be written to leaves it as it
++    was."""
++    var dir = mkdtemp()
++    assert_true(_try_to_create_file(dir))
++    assert_equal(len(std.os.listdir(dir)), 0)
++    std.os.rmdir(dir)
++    assert_false(_try_to_create_file(dir))  # (no such directory now)
++
++
++def test_no_file_is_opened_at_a_name_in_use() raises:
++    """A name something is at already is refused: a file is left as it was,
++    and nothing is made where a symbolic link that leads nowhere points."""
++    var dir = mkdtemp()
++    var taken = String(dir, "/taken")
++    with open(taken, "w") as f:
++        f.write("as it was")
++    assert_equal(_open_new(taken, O_WRONLY), -1)
++    with open(taken, "r") as f:
++        assert_equal(f.read(), "as it was")
++
++    var link = String(dir, "/link")
++    var target = String(dir, "/target")
++    std.os.symlink(target, link)
++    assert_equal(_open_new(link, O_WRONLY), -1)
++    assert_false(exists(target))
++
++    std.os.remove(link)
++    std.os.remove(taken)
++    std.os.rmdir(dir)
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

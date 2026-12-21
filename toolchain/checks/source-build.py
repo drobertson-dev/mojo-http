@@ -47,6 +47,12 @@ revision = git('rev-parse', 'HEAD')
 if revision != a.revision:
     p.error(f'checkout must be pinned to {a.revision}; found {revision}')
 
+def version_flags(revision):
+    """The release tag's source is the release: `mojo --version` says so.
+    Without these the build calls itself 1.3.0.dev0 at revision deadbeef."""
+    return ['--//:mojo_version_label=', f'--//:modular_version_sha={revision[:8]}']
+
+
 def write_if_changed(path, text):
     if not path.is_file() or path.read_text() != text:
         path.write_text(text)
@@ -80,7 +86,7 @@ if sdk is not None:
 command = ['./bazelw', 'build',
            '--remote_upload_local_results=false', '--bes_backend=', '--bes_results_url=',
            f'--jobs={a.jobs}', f'--local_resources=memory={a.memory_mib}',
-           *platform_flags, a.target]
+           *version_flags(revision), *platform_flags, a.target]
 command[2:2] = (['--config=public-cache'] if a.cache == 'public' else
                 ['--remote_downloader=', '--remote_cache='])
 output = ROOT / 'build/toolchain/results'

@@ -15,3 +15,57 @@ index e000493cda3101ea9a63f79bf965c7c9d9ad3cb3..9ff9208beabe19aa87bc071316c0d893
              abort("alloc: the elements are more bytes than can be allocated")
      var pointer = _malloc[T](size_of_t * count, alignment=alignment)
      if unlikely(not pointer):
+diff --git a/Mojo/stdlib/test/memory/test_alloc.mojo b/Mojo/stdlib/test/memory/test_alloc.mojo
+index 03d48e06123309eea1417aa9dcc5bc29bfa5aff1..2cba3392f565c7414a396639501d78dc9edf0522 100644
+--- a/Mojo/stdlib/test/memory/test_alloc.mojo
++++ b/Mojo/stdlib/test/memory/test_alloc.mojo
+@@ -19,11 +19,13 @@ from std.memory.alloc import (
+     ManagedAllocation,
+     ThinAllocation,
+     Layout,
++    unsafe_alloc,
+ )
+-from std.sys import align_of, size_of
++from std.sys import align_of, get_defined_string, size_of
+ 
+ from test_utils import ObservableDel, check_niches, check_write_to
+ from std.testing import (
++    _assert_aborts,
+     assert_equal,
+     assert_false,
+     assert_true,
+@@ -418,5 +420,34 @@ def test_thin_allocation_niche() raises:
+     assert_false(none_engaged)
+ 
+ 
++def test_unsafe_alloc_refuses_a_count_below_zero() raises:
++    """A count below zero is refused, also where its byte count wraps to a
++    small one that could be allocated."""
++
++    def wraps_to_eight_bytes() raises -> None:
++        var count = -2305843009213693951
++        var pointer = unsafe_alloc[Int](count)
++        pointer[] = 1
++        pointer.unsafe_free()
++
++    def minus_one() raises -> None:
++        var pointer = unsafe_alloc[Int](-1)
++        pointer[] = 1
++        pointer.unsafe_free()
++
++    # With every assertion on, the assertion speaks before the check that a
++    # default build keeps.
++    comptime if get_defined_string["ASSERT", "safe"]() == "all":
++        _assert_aborts(
++            wraps_to_eight_bytes, contains="count must be non-negative"
++        )
++        _assert_aborts(minus_one, contains="count must be non-negative")
++    else:
++        _assert_aborts(
++            wraps_to_eight_bytes, contains="more bytes than can be allocated"
++        )
++        _assert_aborts(minus_one, contains="more bytes than can be allocated")
++
++
+ def main() raises:
+     TestSuite.discover_tests[__functions_in_module()]().run()

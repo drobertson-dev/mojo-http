@@ -28,3 +28,32 @@ index 59b904366a430e23abf08094dc981c6d0dedb2df..917c71cd62fd87681657febb815d3551
          var result = String(unsafe_uninit_length=n * length)
          var bytes = result.unsafe_as_bytes_mut()
          for i in range(n):
+diff --git a/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo b/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
+index 1d6294f46eb2c00127976a732e4ff0b1cafc5b27..f02c60d760e7432bc85afc1c6a15fc61e424f7a4 100644
+--- a/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
++++ b/Mojo/stdlib/test/collections/string/test_string_unicode_panic.mojo
+@@ -20,6 +20,9 @@
+ # RUN: not not %t 7 2>&1 | FileCheck --check-prefix CHECK_7 %s
+ # RUN: not not %t 8 2>&1 | FileCheck --check-prefix CHECK_8 %s
+ # RUN: not not %t 9 2>&1 | FileCheck --check-prefix CHECK_9 %s
++# RUN: not not %t 10 2>&1 | FileCheck --check-prefix CHECK_10 %s
++# RUN: not not %t 11 2>&1 | FileCheck --check-prefix CHECK_11 %s
++# RUN: not not %t 12 2>&1 | FileCheck --check-prefix CHECK_12 %s
+ 
+ 
+ from std.sys.arg import argv
+@@ -69,3 +72,14 @@ def main() raises:
+     elif test == "9":
+         # CHECK_9: chr(4294967393) is not a valid Unicode codepoint
+         var _c = chr(len(argv()) + 4294967391)
++    elif test == "10":
++        # (twice the largest `Int` wraps to -2)
++        # CHECK_10: String multiplication: the result is more bytes than can be
++        var _s = String("ab") * (len(argv()) + Int.MAX - 2)
++    elif test == "11":
++        # (three times this count wraps to -1)
++        # CHECK_11: String multiplication: the result is more bytes than can be
++        var _s = StringSlice("abc") * (len(argv()) + 6148914691236517203)
++    elif test == "12":
++        # CHECK_12: String(unsafe_uninit_length=): the length is negative
++        var _s = String(unsafe_uninit_length=len(argv()) - 3)
