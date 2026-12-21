@@ -8,8 +8,15 @@
   1.2.0). Of the 78 patches on 1.2.0, 28 are gone, because 1.3.0 does what
   they did; 50 are carried; and one is new, for a fault in a pass 1.3.0
   rewrote ([the toolchain's page](toolchain/README.md) says how each was
-  judged, and its notes list them). The library, its tests and the examples follow 1.3.0's standard
-  library; what the library offers is unchanged.
+  judged, and its notes list them). The library, its tests and the examples
+  follow 1.3.0's standard library; what the library offers is unchanged.
+  `mojo --version` prints the release it is built from.
+- **Three more patches make compiled code cheaper**
+  ([measurements](toolchain/NOTES.md#code-generation-on-mojo-130)). A
+  suspended task no longer keeps constants, or values used only on the way
+  out, in its frame. A call hands a large structure over by its address
+  instead of copying it in and out. A copy of memory uses the C library's
+  routine, or a few moves when the size is small and known.
 - **Three faults found in 1.3.0 on the way**, each with a patch and a
   report for Modular (reports 30 to 32 in `docs/upstream-reports/`): a
   variable set in a loop's `else` clause from the loop around it read back
@@ -48,9 +55,10 @@
   bring: a few clients may send most of the requests, and they can all be
   one worker's. A worker at work for 85% of its time while others are well
   below it now hands plain HTTP/1.1 connections on to them, each as its next
-  request begins, with the bytes already received and its place under
-  `max_connections`. Clients notice nothing: the connection stays open and
-  every request is answered in order. With 1,024 busy connections on two of
+  request begins, with the bytes already received. Under `max_connections`
+  its place goes with it, and back to the worker that accepted it when it
+  closes. Clients notice nothing: the connection stays open and every
+  request is answered in order. With 1,024 busy connections on two of
   eight workers and the other six idle, the server answered 1.4 million
   requests a second where it answered 0.17 million
   ([measurements](bench/README.md#uneven-load-on-eight-workers)).
@@ -110,6 +118,10 @@
   refuses it:** more than 1000 fields, or a field whose name and value
   come to more than 1 MiB as sent, is a 400 with Starlette's words, where
   any number of fields was taken before.
+- **Compressing takes less CPU, for the same output.** The match search
+  compares its first candidate directly, passes over bytes that begin no
+  match, keeps its tables at hand, and writes a match's length and distance
+  together: 3% less time on the benchmark's JSON bodies.
 - **Decompression copies repeated data in runs, not a byte at a time.**
   A match whose source overlaps what it writes (a run of one byte, a
   short repeating pattern) is copied in runs that double, and any other in
@@ -121,10 +133,10 @@
   parser target: a gzip or deflate body decoded by `mojo_http.compress`
   (1 MiB at most), JSON by `JsonDocument`, a form by `read_form`.
 - **Unused code is gone, and HPACK and QPACK share their coders.**
-  Twenty-one functions that nothing called were removed, none of them
-  documented: among them `Request.body_ptr()`,
-  `mojo_http.http.static.resolve_file` and
-  `mojo_http.platform.thread.pin_thread`. QPACK reads and writes prefix
+  Some twenty-five functions that nothing called were removed, none of
+  them documented: among them `Request.body_ptr()`,
+  `mojo_http.http.static.resolve_file`, and `pin_thread` and `cpu_count`
+  of `mojo_http.platform.thread`. So were 600 imports nothing used. QPACK reads and writes prefix
   integers and string literals with HPACK's functions, and five
   byte-by-byte comparisons became one, `bytes_equal`.
 - **`pixi run lanes` runs only the check lanes a change reaches**
