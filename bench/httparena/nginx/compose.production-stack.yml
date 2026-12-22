@@ -22,7 +22,7 @@ services:
       - ${DATA_DIR}/static:/data/static:ro
     depends_on:
       authsvc:
-        condition: service_started
+        condition: service_healthy
       server:
         condition: service_started
 
@@ -63,6 +63,14 @@ services:
     environment:
       - JWT_SECRET=httparena-bench-secret-do-not-use-in-production
       - AUTHSVC_LISTEN=0.0.0.0:9090
+    # The edge starts once this answers: until then every /api request is a 500.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/_health"]
+      interval: 30s
+      timeout: 2s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
 
   server:
     build: ../mojo-http
