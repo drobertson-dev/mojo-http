@@ -37,7 +37,7 @@ const plot = computed(() =>
     <h1>Benchmark <em>results</em></h1>
 
     <section class="checks bench-box" aria-labelledby="checks-title">
-      <h2 id="checks-title">Local checks <span>Development builds</span></h2>
+      <h2 id="checks-title">Local checks <span>Mojo HTTP 0.0.11</span></h2>
       <NuxtLink to="/docs/protocols#protocol-conformance">
         <b><ListChecks :size="18" /> Protocol conformance <ArrowRight :size="15" /></b>
         <strong>645 <span>/ 645</span></strong>
@@ -45,11 +45,8 @@ const plot = computed(() =>
       </NuxtLink>
       <NuxtLink to="/docs/protocols#resilience">
         <b><Activity :size="18" /> Resilience <ArrowRight :size="15" /></b>
-        <strong>37 <span>/ 37</span></strong>
-        <small
-          >Workloads passed in a 4 GiB container. Six more require <code>/parse</code> and remain
-          untested.</small
-        >
+        <strong>43 <span>/ 43</span></strong>
+        <small>Workloads passed in a 4 GiB container.</small>
       </NuxtLink>
     </section>
 

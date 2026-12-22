@@ -12,7 +12,7 @@ measure it on our own machines beside HttpArena's other entries.
 The direct entry opts into conformance checks for HTTP/1.1, HTTP/2,
 HTTP/3 and WebSocket, plus the resilience suite. The
 [local results](../../docs/PROTOCOLS.md#httparena-checks) list the cases
-run and the workloads the entry does not yet support.
+and workloads run.
 
 - `server.mojo`: the endpoints the profiles call, on mojo_http's `Router`:
   - `GET`/`POST /baseline11` and `GET /baseline2`: sum the query's

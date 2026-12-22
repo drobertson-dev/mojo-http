@@ -6,12 +6,11 @@ and [security guidance](../SECURITY.md) before running a public service.
 
 ## HttpArena checks
 
-The project ran HttpArena’s suites locally on development builds.
-The published throughput charts for v0.0.5 cover an earlier build.
+The project ran HttpArena’s suites locally on the 0.0.11 release.
 
 ### Protocol conformance
 
-All **645 scored cases passed** across the four suites on `7c82359`.
+All **645 scored cases passed** across the four suites.
 
 | Protocol | Suite | Passed |
 |---|---|---:|
@@ -30,14 +29,13 @@ as HTTP/1.1, which explains the different h2spec result below.
 
 ### Resilience
 
-Mojo HTTP stayed responsive in **37 of 37 workloads run** with the
+Mojo HTTP stayed responsive in **43 of 43 workloads run** with the
 [automatic memory budget](DEPLOYING.md#memory). Each test used a fresh
 container with two CPUs and 4 GiB of memory. The local run used 20,000
 connections where the public runner uses 32,768.
 
-Five workloads previously exhausted the container’s memory. All five
-passed in the full run and on two repeat runs. **Six additional workloads
-remain untested** because the entry does not implement `/parse`.
+Six of the workloads send JSON, forms and compressed bodies to the
+entry’s `/parse` route, which 0.0.11’s entry added.
 
 ## HTTP/1.1 (RFC 9112)
 

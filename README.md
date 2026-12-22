@@ -121,25 +121,11 @@ it as one, failures, cancellations and concurrency included.
 
 ## Benchmarks
 
-In local [HttpArena checks](docs/PROTOCOLS.md#httparena-checks), development
-builds passed all 645 scored protocol cases and stayed responsive in all
-37 resilience workloads run. Six more workloads require a `/parse` route
-and remain untested.
+The badges at the top are HttpArena's own, and follow its latest run of the
+[entry](bench/httparena/README.md).
 
-These charts show the [official HttpArena run](https://github.com/http-arena/HttpArena/pull/1893#issuecomment-7278567672)
-of the [0.0.5 submission](https://github.com/http-arena/HttpArena/pull/1893)
-on 30 November 2026. The same build ran across 26 distinct profiles.
-See the [entry](bench/httparena/README.md) for the test setup.
-
-![Scores by workload family in the November run](docs/images/families-dark.png)
-
-Profile by profile, against the best untuned framework that ran each:
-
-![Each of the 26 profiles beside the best untuned framework that ran it: mojo-http is ahead on 21](docs/images/profiles-dark.png)
-
-And in requests per second, beside frameworks in wide use:
-
-![Requests per second on eight profiles, beside ntex, actix, fiber, Vert.x, Drogon, Bun, ASP.NET and others](docs/images/rps-dark.png)
+In local [HttpArena checks](docs/PROTOCOLS.md#httparena-checks), 0.0.11
+passed all 645 scored protocol cases and all 43 resilience workloads.
 
 The [benchmark history](bench/README.md) has this project's own
 measurements, workload by workload, and what each change did to them.
@@ -148,8 +134,6 @@ measurements, workload by workload, and what each change did to them.
 
 Every layer is Mojo, from the io_uring driver to the FastAPI-shaped layer;
 the one outside dependency is AWS-LC, for cryptographic primitives.
-
-![The layers, from the application down to the toolchain, and four of the design's ideas: requests parsed in place, pinned workers that fold onto two cores when idle, backpressure by buffer starvation, a cache-aware buffer pool](docs/images/architecture-dark.png)
 
 [Architecture](docs/ARCHITECTURE.md) describes each layer and the rules
 between them.
