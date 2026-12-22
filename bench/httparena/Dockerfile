@@ -1,6 +1,6 @@
 # mojo-http's HttpArena entry: the server in this directory (server.mojo,
 # an application on mojo-http's Router) built against mojo-http at the commit
-# pinned below, by the compiler that commit pins: Mojo 1.2.0 with mojo-http's
+# pinned below, by the compiler that commit pins: Mojo 1.3.0 with mojo-http's
 # patches, which `pixi run toolchain-install` downloads from the project's
 # release and holds to its SHA-256. The server is built for the machine the
 # image is built on, as mojo-http's own shipped builds are: every function
@@ -8,7 +8,7 @@
 FROM ubuntu:24.04
 ARG PIXI_VERSION=0.62.2
 ARG MOJO_HTTP_REPO=https://github.com/drobertson-dev/mojo-http
-ARG MOJO_HTTP_COMMIT=08137afbfcd56a54696137e3386c95fbd6c5b58a
+ARG MOJO_HTTP_COMMIT=d448da60421d4452460608b5e45a591feb96930f
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
     && rm -rf /var/lib/apt/lists/*
