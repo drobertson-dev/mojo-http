@@ -5,10 +5,12 @@ Probe p11 verified that coroutines created and resumed on such threads work,
 including frames allocated on one thread and resumed on another.
 """
 
+from std.atomic import Atomic, Ordering
 from std.ffi import external_call, c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 from std.os import abort
 from std.sys.info import CompilationTarget
+from std.sys.intrinsics import llvm_intrinsic
 
 from .signal import block_stop_signals
 
@@ -120,3 +122,54 @@ def move_thread(tid: Int, cpus: List[Int], first: Int, count: Int = 1) -> Bool:
         return rc == 0
     else:
         return False
+
+
+@always_inline
+def _cpu_pause():
+    """Hint to the core while waiting on a spinlock."""
+    comptime if CompilationTarget.is_x86():
+        llvm_intrinsic["llvm.x86.sse2.pause", NoneType]()
+    elif CompilationTarget.has_neon():
+        llvm_intrinsic["llvm.aarch64.hint", NoneType](Int32(1))
+
+
+@no_inline
+def _spin_lock_slow(mut a: Atomic[Int]):
+    """Contended spinlock path: test-and-test-and-set with pause and OS yield.
+
+    Spins on relaxed loads so waiters do not steal the cache line from the lock
+    holder, and yields the thread every 64 spins to avoid starving a preempted
+    holder on oversubscribed CPUs or small containers.
+    """
+    var spins = 0
+    while True:
+        while a.load[ordering=Ordering.relaxed]() != 0:
+            _cpu_pause()
+            spins += 1
+            if spins >= 64:
+                _ = external_call["sched_yield", c_int]()
+                spins = 0
+        var expected = 0
+        if a.compare_exchange[
+            success_ordering=Ordering.acquire,
+            failure_ordering=Ordering.relaxed,
+        ](expected, 1):
+            return
+
+
+@always_inline
+def spin_lock(mut a: Atomic[Int]):
+    """Acquire an `Atomic[Int]` spinlock (0 = unlocked, 1 = locked)."""
+    var expected = 0
+    if a.compare_exchange[
+        success_ordering=Ordering.acquire,
+        failure_ordering=Ordering.relaxed,
+    ](expected, 1):
+        return
+    _spin_lock_slow(a)
+
+
+@always_inline
+def spin_unlock(mut a: Atomic[Int]):
+    """Release an `Atomic[Int]` spinlock."""
+    a.store[ordering=Ordering.release](0)

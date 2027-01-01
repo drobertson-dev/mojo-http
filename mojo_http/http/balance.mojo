@@ -46,6 +46,7 @@ from std.ffi import c_int
 from std.memory import alloc, dealloc, Layout, ThinAllocation
 
 from mojo_http.platform.socket import Ipv6, sys_close
+from mojo_http.platform.thread import spin_lock as _lock, spin_unlock as _unlock
 from mojo_http.runtime.executor import ExecPtr, executor_load
 from mojo_http.runtime.notice import Notice, post_notice
 from .buffer import ByteBuf
@@ -69,19 +70,6 @@ comptime BALANCE_GAP = 250
 comptime BALANCE_ABOVE = BALANCE_GAP // 2
 """And how far above the mean of all the workers it must be itself: one worker's
 figure a little low in one window is no reason for the rest to send it theirs."""
-
-
-@always_inline
-def _lock(mut a: Atomic[Int]):
-    while True:
-        var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-
-
-@always_inline
-def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.release](0)
 
 
 # ------------------------------------------------- a connection in transit

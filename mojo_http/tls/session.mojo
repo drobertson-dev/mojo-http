@@ -64,6 +64,7 @@ from std.atomic import Atomic, Ordering
 from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy
 
 from mojo_http.http.buffer import ByteBuf, copy_bytes
+from mojo_http.platform.thread import spin_lock as _lock, spin_unlock as _unlock
 from mojo_http.net.tcp import TcpStream
 from mojo_http.net.transport import (
     PROTO_H2,
@@ -255,19 +256,6 @@ def tls_cert_release(addr: Int):
     if c[].refs.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         c.unsafe_deinit_pointee()
         dealloc(ThinAllocation(unsafe_owned_ptr=c).unsafe_with_layout(Layout[TlsCert].single()))
-
-
-@always_inline
-def _lock(mut a: Atomic[Int]):
-    while True:
-        var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-
-
-@always_inline
-def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.release](0)
 
 
 struct TlsConfig(Movable):

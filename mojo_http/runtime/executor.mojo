@@ -18,6 +18,7 @@ from std.os import abort
 from std.sys import align_of, size_of
 
 from mojo_http.platform.clock import WorkerClock, counter_trusted, thread_cpu_ns
+from mojo_http.platform.thread import spin_lock as _lock, spin_unlock as _unlock
 from mojo_http.platform.tls import current_executor_addr, set_current_executor
 from ._coro import (
     Coroutine,
@@ -1123,19 +1124,6 @@ def request_stop(ex: ExecPtr):
     return; a task that ignores it keeps the executor running."""
     _ = ex[].stop_flag.fetch_add[ordering=Ordering.release](1)
     ex[].io.poller.wake()
-
-
-@always_inline
-def _lock(mut a: Atomic[Int]):
-    while True:
-        var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-
-
-@always_inline
-def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.release](0)
 
 
 def remote_wake(ex: ExecPtr, token: WaitToken):

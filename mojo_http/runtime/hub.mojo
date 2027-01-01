@@ -46,25 +46,14 @@ from std.collections import Dict
 from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
+from mojo_http.platform.thread import spin_lock as _lock, spin_unlock as _unlock
+
 from ._coro import suspend_into
 from .executor import _cont_slot, current_executor
 from .notice import Notice, _notice_step, post_notice, rearm_notice
 from .task import Status
 
 comptime DEFAULT_MAX_PENDING = 1024
-
-
-@always_inline
-def _lock(mut a: Atomic[Int]):
-    while True:
-        var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-
-
-@always_inline
-def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.release](0)
 
 
 # ------------------------------------------------------------- a message
