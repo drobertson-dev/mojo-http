@@ -85,6 +85,7 @@ from mojo_http.runtime.io import (
     src_at,
 )
 from mojo_http.platform.clock import deadline_after, ms_to_ns
+from mojo_http.platform.thread import spin_lock, spin_unlock
 from mojo_http.runtime.io_wait import (
     io_begin_sleep,
     io_begin_wait,
@@ -446,15 +447,14 @@ def _unix_held() -> Pointer[_UnixHeld, MutUntrackedOrigin]:
         abort("mojo_http: no room for the Unix socket table")
 
 
+@always_inline
 def _held_enter(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
-    while True:
-        var expected = 0
-        if h[].busy.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
+    spin_lock(h[].busy)
 
 
+@always_inline
 def _held_leave(h: Pointer[_UnixHeld, MutUntrackedOrigin]):
-    h[].busy.store[ordering=Ordering.release](0)
+    spin_unlock(h[].busy)
 
 
 def _take_unix_lock(path: StringSpan, lock_path: StringSpan) raises -> Int:

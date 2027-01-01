@@ -31,6 +31,7 @@ from std.memory import dealloc, Layout, ThinAllocation
 from std.memory.alloc import unsafe_alloc
 
 from mojo_http.platform.clock import deadline_after, monotonic_ns, ms_to_ns
+from mojo_http.platform.thread import spin_lock, spin_unlock
 
 comptime _SHARDS = 64
 comptime _LOOKS = 8
@@ -72,19 +73,14 @@ struct _Shard(Movable):
 comptime _ShardPtr = Pointer[_Shard, MutUntrackedOrigin]
 
 
+@always_inline
 def _lock(s: _ShardPtr):
-    var spins = 0
-    while True:
-        var expected = 0
-        if s[].lock.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-        spins += 1
-        if spins > 64:
-            _ = external_call["sched_yield", c_int]()
+    spin_lock(s[].lock)
 
 
+@always_inline
 def _unlock(s: _ShardPtr):
-    s[].lock.store[ordering=Ordering.release](0)
+    spin_unlock(s[].lock)
 
 
 def _mix(x: UInt64) -> UInt64:

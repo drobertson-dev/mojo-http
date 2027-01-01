@@ -58,6 +58,7 @@ from mojo_http.http.server import ERR_TOO_LARGE
 from mojo_http.http.websocket import WS_TEXT, WebSocket, close_code_ok, is_upgrade
 from mojo_http.net.tcp import LISTEN_FD_ENV, bind_unix, unbind_unix, unix_path
 from mojo_http.platform.socket import set_nonblocking
+from mojo_http.platform.thread import spin_lock as _lock, spin_unlock as _unlock
 from mojo_http.runtime import Status, spawn
 from mojo_http.runtime.executor import DRIVE_DONE, RawTask, raw_cancel
 from mojo_http.runtime.io import ERR_CANCELLED
@@ -420,19 +421,6 @@ def _queues(count: Int, inline: Bool, capi: _CApi, proxy: Int) raises -> Int:
     for i in range(count):
         m.unsafe_ptr().unsafe_offset(i).unsafe_write(_Queue(Int(fds[2 * i]), Int(fds[2 * i + 1]), inline, capi, proxy))
     return Int(m^.unsafe_leak())
-
-
-@always_inline
-def _lock(mut a: Atomic[Int]):
-    while True:
-        var expected = 0
-        if a.compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, 1):
-            return
-
-
-@always_inline
-def _unlock(mut a: Atomic[Int]):
-    a.store[ordering=Ordering.release](0)
 
 
 def _queue_call(queue: Int, call: Int):
