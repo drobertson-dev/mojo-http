@@ -53,8 +53,8 @@ UNIMPLEMENTED.
 Not done: retries, load balancing over several addresses, keepalive
 pings.
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers over heap records.
+Awaiting functions keep compact frames; the protocol work lives in `@no_inline`
+helpers over heap records.
 """
 
 from std.atomic import Atomic, Ordering

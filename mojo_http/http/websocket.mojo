@@ -134,7 +134,7 @@ handler returned 0 and the connection (the stream) didn't fail.
 
 from std.ffi import external_call
 from std.sys import get_defined_int
-from std.memory import alloc, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
+from std.memory import alloc, bitcast, dealloc, Layout, ThinAllocation, unsafe_memcpy, unsafe_memmove
 
 from mojo_http.net.transport import WANT_READ, WANT_WRITE
 from mojo_http.platform.clock import deadline_after
@@ -977,20 +977,8 @@ def _fail(c: ConnPtr, w: _WsPtr, code: Int) -> Int:
 @always_inline
 def _xor8(addr: Int, key: UInt64):
     """XOR the eight bytes at `addr` (any alignment) with `key`."""
-    var w = UInt64(0)
-    var wp = Int(Pointer(to=w))
-    unsafe_memcpy(
-        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=wp),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr),
-        count=8,
-    )
-    w ^= key
-    unsafe_memcpy(
-        dest=Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr),
-        src=Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=wp),
-        count=8,
-    )
-    _ = w  # read through an Int address: keep it alive to here (envelope rule 8)
+    var p = Pointer[UInt8, MutUntrackedOrigin](unsafe_from_address=addr)
+    p.unsafe_store(p.unsafe_load[width=8]() ^ bitcast[DType.uint8, 8](key))
 
 
 def _unmask(p: Int, n: Int, mask: Int, phase: Int):

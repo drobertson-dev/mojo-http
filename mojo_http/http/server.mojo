@@ -16,8 +16,7 @@ Architecture:
   read head -> [100 Continue] -> read body (Content-Length or chunked) ->
   call the handler -> write the response -> next request or close. The
   connection's coroutine only loops `step / suspend` with one Int across the
-  suspension, so parsing and connection state never depend on coroutine
-  lowering (see docs/ASYNC-ENVELOPE.md).
+  suspension, keeping each connection's coroutine frame tiny.
 - Bytes move through the connection's transport (`mojo_http/net/transport.mojo`:
   plain TCP or TLS), which never waits: the state machine waits on the socket
   in whichever direction the transport asks for.
@@ -119,7 +118,7 @@ from .parser import (
     is_head_method,
     find_head_end,
     load4,
-    parse_head_at,
+    parse_complete_head,
 )
 from .response import DateCache, reason_phrase
 from .settings import load_settings
@@ -2459,7 +2458,7 @@ def _head_arrived(ca: Int, c: ConnPtr, cfg: ServerConfig, p: Int, limit: Int, av
         _head_error(c, 431)  # whole head arrived in one read
         return
     exec_at(_ctx(c[].ctx)[].executor)[].io.bufs.take_fields(c[].head.headers)
-    var end = parse_head_at(p, limit, Pointer(to=c[].head).unsafe_origin_cast[MutUntrackedOrigin]())
+    var end = parse_complete_head(p, limit, c[].head)
     if end < 0:
         _head_error(c, -end)
         return

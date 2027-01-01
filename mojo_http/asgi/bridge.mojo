@@ -729,7 +729,7 @@ __async def _asgi_endpoint(req: Request, res: Response) -> Int:
     if streams_in:
         _start_reader(call, req)
     # Python's commands, each with the notice: the whole response, or the
-    # next piece to write. Exits are inside the loop (docs/ASYNC-ENVELOPE.md).
+    # next piece to write.
     while True:
         var st = __await wait_notice(_notice_addr(call))
         if st != Status.OK:
@@ -1555,11 +1555,11 @@ def _py_poll_fd(server: PythonObject) raises -> PythonObject:
 
 # -------------------------------------- functions for Python, without a module
 #
-# Mojo 1.2's PythonModuleBuilder lays out CPython's module struct with the
-# default build's object header, so it crashes on a free-threaded CPython,
-# whose header is larger. A PyMethodDef has no object header and the same
-# layout in both builds: these functions are made from one each
-# (PyCMethod_New), and set on a plain `types.ModuleType`.
+# Each callback is exposed via PyCMethod_New on a plain `types.ModuleType`
+# rather than `PythonModuleBuilder`, avoiding single-phase extension init
+# (which declares Py_MOD_GIL_USED and would re-enable the GIL on a
+# free-threaded CPython). PyMethodDef has no object header and the same
+# layout across GIL and free-threaded builds.
 
 comptime _METH_VARARGS = Int32(1)
 comptime _CFunction = def(PyObjectPtr, PyObjectPtr) thin abi("C") -> PyObjectPtr

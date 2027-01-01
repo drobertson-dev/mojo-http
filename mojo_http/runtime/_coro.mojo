@@ -1,6 +1,6 @@
 """Coroutine bridge: the only module that touches Mojo's private coroutine API.
 
-Everything here depends on Mojo 1.1.0/1.2.0 internals from `std.builtin._coroutine`.
+Everything here depends on Mojo 1.3 internals from `std.builtin._coroutine`.
 The behaviour relied on is pinned by `probes/` (see `probes/README.md`):
 
 - Calling an `__async def` returns an unstarted frame. We install a result slot
@@ -29,7 +29,7 @@ comptime CompletionFn = def(Int) thin -> None
 comptime NoOrigins = origin_of()._mlir_origin
 """The empty origin set. A coroutine typed `Coroutine[T, NoOrigins]` borrows
 nothing from its caller (all arguments were passed by value), so it may
-outlive the caller's frame. `spawn` requires this; see docs/ASYNC-ENVELOPE.md."""
+outlive the caller's frame. `spawn` requires this."""
 
 
 struct _Ctx(TrivialRegisterPassable):

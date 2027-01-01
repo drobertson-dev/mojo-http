@@ -5,8 +5,7 @@ The loop's work is synchronous (`QuicServer.step`): read every datagram
 waiting, hand each to its connection (by Destination Connection ID; a new
 one for a client's first Initial), run due timers, let the application
 (HTTP/3, or a test's) act on each connection's streams, and send what the
-connections have. The coroutine around it (`serve_quic`) only waits, as
-the async envelope needs (rules 3, 6, 7: one loop, left by returning):
+connections have. The coroutine around it (`serve_quic`) only waits:
 for a datagram, the next deadline, the application's tasks returning
 (`joining`), or a `wake` (a handler wrote to a stream).
 

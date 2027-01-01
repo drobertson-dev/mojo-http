@@ -95,12 +95,9 @@ struct RecordKeys(Movable):
     """One direction's record protection: the AEAD context, its IV and
     the record sequence number.
 
-    Whole numbers only, and few of them. Mojo 1.2 hands a struct to
-    a method that changes it one field at a time, and takes it back the same
-    way, an array's elements each as a field: with the IV and the key kept
-    here as arrays of bytes, a record sealed or opened was some fifty
-    arguments in and fifty back, on both sides of the call
-    (bench/README.md)."""
+    Kept compact (scalar fields only, with the 12-byte IV split into
+    `UInt32` + `UInt64` so XORing the 64-bit sequence number is a single
+    integer op)."""
 
     var _ctx: Int
     """The AEAD context for the key, or 0: before `set`, and while `park` has it

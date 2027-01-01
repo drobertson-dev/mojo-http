@@ -42,7 +42,7 @@ writes bytes (`encode_bytes`, into a `ByteBuf`), not a String: `send_json`
 puts a value straight into a response's body, `to_json` copies the bytes
 into a String once.
 
-Decoding recurses once per level of the type, and Mojo 1.2 refuses a
+Decoding recurses once per level of the type, and Mojo refuses a
 model that contains itself (`List[Self]`), so the input can't drive the
 recursion deeper than the type. `MAX_DEPTH` guards it should that change:
 past it, the input is refused as malformed. Skipped values (unknown
@@ -946,7 +946,7 @@ def encode[T: AnyType](ref v: T, mut out: String):
     var b = ByteBuf(256)
     encode_bytes(v, b)
     out += span(b.read_ptr(), b.readable())
-    _ = b^  # alive until copied (rule 8)
+    _ = b^  # keep buffer alive until copied
 
 
 def write_float(f: Float64, mut out: String):
@@ -954,7 +954,7 @@ def write_float(f: Float64, mut out: String):
     var room = Array[UInt8, 32](uninitialized=True)
     var p = Int(room.unsafe_ptr())
     out += span(p, _float_chars(f, p))
-    _ = room^  # alive until copied (rule 8)
+    _ = room^  # keep stack buffer alive until copied
 
 
 def _float_chars(f: Float64, d: Int) -> Int:
@@ -1034,7 +1034,7 @@ def to_json[T: AnyType](ref v: T) -> String:
     var b = ByteBuf(256)
     encode_bytes(v, b)
     var out = String(span(b.read_ptr(), b.readable()))
-    _ = b^  # alive until copied: its address is all the String had (rule 8)
+    _ = b^  # keep buffer alive until copied into String
     return out^
 
 

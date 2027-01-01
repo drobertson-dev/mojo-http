@@ -118,12 +118,9 @@ trait AsyncCleanup(_DependencyValue):
     connection returned over the network, say). A function-scope one is
     awaited in the request's own task; a request-scope one runs in a task
     the server supervises (after the response, or before a failing
-    request's), even when the client has left. The
-    value is taken by `ref`, in the conformance too (`ref value: Int`): with
-    a plain borrowed one, Mojo 1.2 can't build a generic call when the value
-    is register-passable (probes/crashers/c13)."""
+    request's), even when the client has left."""
 
-    __async def cleanup(self, ref value: Self.Out, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Self.Out, ending: Ending, context: CleanupContext) raises:
         ...
 
 

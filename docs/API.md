@@ -769,7 +769,7 @@ struct Session(Resolver, Cleanup):
 struct Upstream(Resolver, AsyncCleanup):           # a cleanup that waits
     comptime Out = Int
     ...
-    async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         _ = await client.request(context.context(), goodbye)
 
 
@@ -823,8 +823,6 @@ struct Transfer(Route):
   - A function-scope one's waits are the request's own.
   - The context, and every copy of it, goes stale when its call returns.
   - A route with an async cleanup is served async.
-  - The conformance takes `ref value`:
-    `async def cleanup(self, ref value: Int, ...)`.
 - **Lifetimes:** a request-scope cleanup can't depend, directly or through
   other dependencies, on a function-scope one, which would be cleaned up
   first. `add` refuses such a route. FastAPI only checks direct uses.

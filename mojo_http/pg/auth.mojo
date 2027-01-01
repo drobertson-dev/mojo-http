@@ -181,8 +181,7 @@ struct Scram(Movable):
         self.why = String()
 
     def __deinit__(deinit self):
-        # Each wipe, then the list's own end: an address doesn't keep it
-        # alive (docs/ASYNC-ENVELOPE.md, rule 8).
+        # Keep each list alive through `wipe`, since it takes an Int address.
         wipe(Int(self.password.unsafe_ptr()), len(self.password))
         _ = self.password^
         wipe(Int(self.salted.unsafe_ptr()), len(self.salted))

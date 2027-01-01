@@ -52,10 +52,12 @@ detail)` sends `{"detail": ...}` with that status; any other error a 500.
 What `handle` returns is sent as JSON with the route's `status` (200
 unless the route sets it); 204 and 304 send no body.
 
-Endpoints are synchronous and run on the request's worker, after the whole
-body has arrived (`max_body`). Each worker serves its own copy of the
-`Api`, state included: like an application under several uvicorn workers,
-a per-worker store isn't shared between workers.
+`Route` endpoints run synchronously on the request's worker after the body
+has arrived (`max_body`); `AsyncRoute` endpoints (and routes with async
+dependencies or multipart forms) run asynchronously on the worker. Each
+worker serves its own copy of the `Api`, state included: like an
+application under several uvicorn workers, a per-worker store isn't shared
+between workers.
 """
 
 from std.collections.string.string_span import get_static_string
@@ -641,23 +643,22 @@ trait _Depending(Input):
         ...
 
 
-struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out, *, scope: StaticString = "request"](Copyable, _Depending):
+struct Depends[T: _DependencyValue, *, scope: StaticString = "request"](Copyable, _Depending):
     """A dependency's value: `T.resolve(req)` for a `Dependency`, `T` itself
     filled for `Inputs`, `T.resolve()` for a `Resolver`. Each dependency
     runs at most once per request; every `Depends` of it gets a copy of its
-    value. (`V` is `T.Out`: a field typed `T.Out` directly doesn't build on
-    Mojo 1.2.) `scope="function"` runs T's cleanup (`Cleanup`) once the
+    value. `scope="function"` runs T's cleanup (`Cleanup`) once the
     handler is done, before the response goes out; the same dependency at
     both scopes resolves once for each."""
 
-    comptime Value = Self.V
+    comptime Value = Self.T.Out
     comptime Dep = Self.T
     comptime source = _DEPENDS
     comptime scoped = False
     comptime lifetime = Self.scope
-    var value: Self.V
+    var value: Self.T.Out
 
-    def __init__(out self, var value: Self.V):
+    def __init__(out self, var value: Self.T.Out):
         self.value = value^
 
     @staticmethod
@@ -665,21 +666,21 @@ struct Depends[T: _DependencyValue, V: Copyable & Deinitable = T.Out, *, scope: 
         return List[String]()
 
 
-struct Security[T: _DependencyValue, *scopes: StaticString, V: Copyable & Deinitable = T.Out](Copyable, _Depending):
+struct Security[T: _DependencyValue, *scopes: StaticString](Copyable, _Depending):
     """FastAPI's `Security(dep, scopes=[...])`: a `Depends` that asks for
     OAuth2 scopes, `Security[CurrentUser, "items"]`. The scopes reach a
     `SecurityScopes` field below it, and the document's `security` for the
     schemes below it. A dependency that uses scopes runs once per request
     per set of scopes."""
 
-    comptime Value = Self.V
+    comptime Value = Self.T.Out
     comptime Dep = Self.T
     comptime source = _DEPENDS
     comptime scoped = len(Self.scopes) > 0
     comptime lifetime = "request"
-    var value: Self.V
+    var value: Self.T.Out
 
-    def __init__(out self, var value: Self.V):
+    def __init__(out self, var value: Self.T.Out):
         self.value = value^
 
     @staticmethod
@@ -834,10 +835,9 @@ def _serve[R: Route](req: Request, res: Response):
 
 
 def _resolve[R: _RouteMetadata](req: Request, res: Response, mut deps: _Deps) -> Int:
-    """A synchronous route's dependencies, then `_conclude`. `deps` is an
-    argument, so its initialization is done before the helpers use it
-    through its address (a local's stores could be dropped: the envelope's
-    rule 8)."""
+    """Resolve a synchronous route's dependencies, then call `_conclude`.
+    `deps` is passed by `mut` so it stays live across the address-based
+    helper calls."""
     var ctx = Int(Pointer(to=deps))
     var rec = _route_rec(req)
     if (_ApiRoutePtr(unsafe_from_address=rec)[].bodied if rec != 0 else _json_bodied[R](deps.overrides)):
@@ -1598,11 +1598,11 @@ def _extra_of[U: _Depending & Copyable & Deinitable](mut s: Schemas) -> _Extra:
     return e^
 
 
-def _extra_bodies[U: _Depending & Copyable & Deinitable](reg: Int, names: Int, embed: Int):
-    _eff_body_names[_One[U]](reg, Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=names)[], Pointer[Bool, MutUntrackedOrigin](unsafe_from_address=embed)[])
+def _extra_bodies[U: _Depending & Copyable & Deinitable](reg: Int, mut names: List[String], mut embed: Bool):
+    _eff_body_names[_One[U]](reg, names, embed)
 
 
-def _no_bodies(reg: Int, names: Int, embed: Int):
+def _no_bodies(reg: Int, mut names: List[String], mut embed: Bool):
     pass
 
 
@@ -1707,10 +1707,10 @@ comptime _OvQuery = def(Int) thin -> Bool
 """Something of the replacement's effective tree: (the overrides) -> it."""
 comptime _OvFree = def(Int) thin -> None
 """The values of the replacement's own dependencies: (the `_Deps`)."""
-comptime _OvBodies = def(Int, Int, Int) thin -> None
-"""The replacement's tree's body inputs: (the overrides, a `List[String]`
-of names, a `Bool`, whether one is declared embedded), added to."""
-comptime _OvCheck = def(Int, Int, Bool, StringSpan) thin -> String
+comptime _OvBodies = def(Int, mut List[String], mut Bool) thin -> None
+"""The replacement's tree's body inputs: (the overrides, names, whether one is
+declared embedded), added to."""
+comptime _OvCheck = def(Int, mut List[StaticString], Bool, StringSpan) thin -> String
 """The replacement's effective tree checked: (the overrides, the stack of
 replacements being expanded, under a request-scope cleanup, the route's
 path) -> a problem, or ""."""
@@ -1916,16 +1916,7 @@ def _eff_body_names[T: AnyType](reg: Int, mut names: List[String], mut embed: Bo
         comptime if conforms_to(types[i], _Depending):
             var o = _override_index(reg, reflect[types[i].Dep].name())
             if o >= 0:
-                # The heap holds them for the call (envelope rule 8).
-                var n = unsafe_alloc[List[String]](1)
-                n.unsafe_write(names.copy())
-                var e = unsafe_alloc[Bool](1)
-                e.unsafe_write(embed)
-                _ov(reg, o).bodies(reg, Int(n), Int(e))
-                names = n[].copy()
-                embed = e[]
-                _destroy[List[String]](Int(n))
-                _destroy[Bool](Int(e))
+                _ov(reg, o).bodies(reg, names, embed)
             else:
                 comptime if _with_inputs[types[i].Dep]():
                     _eff_body_names[types[i].Dep](reg, names, embed)
@@ -1969,7 +1960,7 @@ def _eff_has_body_tree[T: AnyType](reg: Int) -> Bool:
     return len(names) > 0
 
 
-def _eff_route_check[R: AnyType](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+def _eff_route_check[R: AnyType](reg: Int, mut stack: List[StaticString], under_request: Bool, path: StringSpan) -> String:
     """`_eff_check_tree` for a route, and, as `add` checks the declared
     graph, no Form or File inputs beside a JSON Body."""
     var err = _eff_check_tree[R](reg, stack, under_request, path)
@@ -1980,7 +1971,7 @@ def _eff_route_check[R: AnyType](reg: Int, stack: Int, under_request: Bool, path
     return String()
 
 
-def _eff_check_tree[T: AnyType](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+def _eff_check_tree[T: AnyType](reg: Int, mut stack: List[StaticString], under_request: Bool, path: StringSpan) -> String:
     """T's effective tree: no override cycle (a replacement whose tree
     leads back to it), no request-scope cleanup over a function-scope one,
     no path input missing from the route's path."""
@@ -1994,13 +1985,12 @@ def _eff_check_tree[T: AnyType](reg: Int, stack: Int, under_request: Bool, path:
                 var ov = _ov(reg, o)
                 if under_request and ov.has_cleanup and FT.lifetime == "function":
                     return String(ov.replacement, " (overriding ", ov.original, ") has a function-scope cleanup under a request-scope one (cleaned up first)")
-                var st = Pointer[List[StaticString], MutUntrackedOrigin](unsafe_from_address=stack)
-                for k in range(len(st[])):
-                    if st[][k] == ov.replacement:
+                for k in range(len(stack)):
+                    if stack[k] == ov.replacement:
                         return String("the override of ", ov.original, " leads back to its replacement ", ov.replacement, ": a cycle")
-                st[].append(ov.replacement)
+                stack.append(ov.replacement)
                 err = ov.check(reg, stack, under_request or (ov.has_cleanup and FT.lifetime == "request"), path)
-                _ = st[].pop()
+                _ = stack.pop()
             else:
                 comptime cleans = _has_cleanup[FT.Dep]()
                 if under_request and cleans and FT.lifetime == "function":
@@ -2015,14 +2005,9 @@ def _eff_check_tree[T: AnyType](reg: Int, stack: Int, under_request: Bool, path:
 
 
 def _effective_problem(check: _RouteCheck, reg: Int, path: StringSpan) -> String:
-    """A route's effective graph checked (`_eff_check_tree`), with the stack
-    of replacements on the heap (the checks append to it through its
-    address: a local's could be dropped, envelope rule 8)."""
-    var stack = unsafe_alloc[List[StaticString]](1)
-    stack.unsafe_write(List[StaticString]())
-    var err = check(reg, Int(stack), False, path)
-    _destroy[List[StaticString]](Int(stack))
-    return err^
+    """A route's effective graph checked (`_eff_check_tree`)."""
+    var stack = List[StaticString]()
+    return check(reg, stack, False, path)
 
 
 def _path_inputs_in[D: AnyType](path: StringSpan) -> String:
@@ -2105,9 +2090,9 @@ def _ov_free[U: _DependencyValue](ctx: Int):
         _free_deps[U](ctx)
 
 
-def _ov_bodies[U: _DependencyValue](reg: Int, names: Int, embed: Int):
+def _ov_bodies[U: _DependencyValue](reg: Int, mut names: List[String], mut embed: Bool):
     comptime if _with_inputs[U]():
-        _eff_body_names[U](reg, Pointer[List[String], MutUntrackedOrigin](unsafe_from_address=names)[], Pointer[Bool, MutUntrackedOrigin](unsafe_from_address=embed)[])
+        _eff_body_names[U](reg, names, embed)
 
 
 def _ov_has_form[U: _DependencyValue](reg: Int) -> Bool:
@@ -2116,7 +2101,7 @@ def _ov_has_form[U: _DependencyValue](reg: Int) -> Bool:
     return False
 
 
-def _ov_check[U: _DependencyValue](reg: Int, stack: Int, under_request: Bool, path: StringSpan) -> String:
+def _ov_check[U: _DependencyValue](reg: Int, mut stack: List[StaticString], under_request: Bool, path: StringSpan) -> String:
     comptime if _with_inputs[U]():
         var err = _path_inputs_in[U](path)
         if err.byte_length() > 0:
@@ -3531,7 +3516,7 @@ struct ApiRouter[S: Copyable & Deinitable = NoState](Movable):
         self.add[R]("DELETE", path, summary=summary, tags=tags)
 
 
-comptime _RouteCheck = def(Int, Int, Bool, StringSpan) thin -> String
+comptime _RouteCheck = _OvCheck
 comptime _RoutePlan = def(Int, Int) thin -> None
 """A route's plan worked out: (the overrides or 0, its `_ApiRoute`)."""
 
@@ -3553,16 +3538,7 @@ def _route_plan[R: AnyType](reg: Int, rec: Int):
                     names.append(n.copy())
             forms = forms or e.has_form
         else:
-            # The heap holds them for the call (envelope rule 8).
-            var nb = unsafe_alloc[List[String]](1)
-            nb.unsafe_write(names.copy())
-            var eb = unsafe_alloc[Bool](1)
-            eb.unsafe_write(embed)
-            e.bodies(reg, Int(nb), Int(eb))
-            names = nb[].copy()
-            embed = eb[]
-            _destroy[List[String]](Int(nb))
-            _destroy[Bool](Int(eb))
+            e.bodies(reg, names, embed)
             forms = forms or e.forms(reg)
     if reg == 0:
         _body_names[R](names, embed, own=False)

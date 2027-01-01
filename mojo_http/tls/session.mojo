@@ -734,7 +734,7 @@ def _send_hello_retry(t: TlsPtr, msg: Int, msg_len: Int, ch: ClientHello, chosen
         append_plaintext(t[].tx, CT_HANDSHAKE, hrr.read_ptr(), hrr.readable())
         t[].tx.append_str(_CCS_RECORD)
         t[].ccs_sent = True
-    _ = hrr^  # keep alive past the copy (envelope rule 8)
+    _ = hrr^  # keep buffer alive past copy
     t[].hello1_psk = ch.psk_identities_len > 0
     if not hello_retry_digest(msg, msg_len, Int(t[].hello1.unsafe_ptr())):
         return ALERT_INTERNAL_ERROR
@@ -954,7 +954,7 @@ def _client_hello(t: TlsPtr, msg: Int, msg_len: Int, sc: ScratchPtr) -> Int:
         _q(t)[].out[QUIC_INITIAL].append(sh.read_ptr(), sh.readable())
     else:
         append_plaintext(t[].tx, CT_HANDSHAKE, sh.read_ptr(), sh.readable(), cfg[].max_fragment)
-    _ = sh^  # keep alive: `sh.readable()` would otherwise end it before the copy (envelope rule 8)
+    _ = sh^  # keep buffer alive past copy (`sh.readable()` would otherwise be its last use)
     if not t[].ccs_sent and not t[].quic:
         # Always, as BoringSSL does: every TLS 1.3 client must drop it
         # (RFC 8446 5), and middleboxes expect it.

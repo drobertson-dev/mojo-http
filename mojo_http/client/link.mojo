@@ -10,9 +10,8 @@ each embeds a `Link` in its connection record and calls these functions,
 which return what happened and never call back: the protocol decides what a
 failure means for what it has queued, and says it in its own words.
 
-Everything here is synchronous and works on a `LinkPtr` into the record
-(the async envelope: the drivers' frames hold Ints; a `mut` struct passed by
-value is copied field by field on this compiler).
+Everything here is synchronous and operates on a `LinkPtr` into the
+connection record, keeping coroutine frames small.
 """
 
 from std.memory import unsafe_memmove

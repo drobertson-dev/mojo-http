@@ -15,8 +15,7 @@ timers from one socket.
             _ = __await sock.wait(next_timer_ns)    # 0 or ERR_TIMED_OUT
 
 Buffers and peer addresses are passed as addresses (a peer's is a
-`SockAddrIn6`'s, PEER_SIZE bytes), so a task keeps only Ints across its
-waits (docs/ASYNC-ENVELOPE.md).
+`SockAddrIn6`'s, PEER_SIZE bytes), keeping task coroutine frames small.
 
 A send the kernel can't take now (its buffer full) is dropped and
 reported (`SEND_DROPPED`): QUIC's loss recovery resends what mattered.
@@ -165,7 +164,7 @@ def route_by_connection_id(fd: Int) -> Bool:
         fprog.append(len(program))
         fprog.append(Int(program.unsafe_ptr()))
         var r = external_call["setsockopt", c_int](c_int(fd), SOL_SOCKET, c_int(_SO_ATTACH_REUSEPORT_CBPF), fprog.unsafe_ptr(), c_int(16))
-        _ = program^  # alive through the call (rule 8)
+        _ = program^  # keep BPF program alive through setsockopt
         _ = fprog^
         return r == 0
     else:

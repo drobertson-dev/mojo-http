@@ -109,7 +109,7 @@ struct Returned(AsyncCleanup, Resolver):
     def resolve(self) raises -> Int:
         return 7
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         _ = __await context.context().sleep_ms(1)
 
 

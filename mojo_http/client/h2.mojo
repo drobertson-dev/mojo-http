@@ -62,8 +62,8 @@ another connection. A connection that fails takes its streams with it
 Not done: server push (refused in SETTINGS), priorities (ignored), the
 extended CONNECT.
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers over heap records.
+Awaiting functions keep compact frames (holding only handles/Ints across
+suspensions); the protocol work lives in `@no_inline` helpers over heap records.
 """
 
 from std.memory import dealloc, Layout, ThinAllocation

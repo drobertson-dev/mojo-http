@@ -23,8 +23,8 @@ sending one before it takes the next. A close goes across with its code
 and reason; either side vanishing closes the other. An upstream that
 answers the handshake with anything else has that response passed on.
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers.
+Awaiting functions keep compact frames; the relay work lives in `@no_inline`
+helpers.
 """
 
 from std.memory import dealloc, Layout, ThinAllocation

@@ -1,6 +1,6 @@
 """Basic awaitables: yielding, sleeping, cancellation checkpoints.
 
-All of them are inline awaitables (see docs/ASYNC-ENVELOPE.md):
+All of them are inline awaitables:
 the condition is checked first and the task only suspends when it must.
 """
 

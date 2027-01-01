@@ -179,7 +179,7 @@ struct AsyncTranslate(AsyncCleanup, Resolver):
         log("at:setup")
         return 0
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         var st = __await context.context().sleep_ms(10)
         log(String("at:exit ", "slept" if st == Status.OK else "cancelled", " ", told(ending)))
         if ending.failed and ending.status == 0:
@@ -196,7 +196,7 @@ struct Overdue[raises_late: Bool](AsyncCleanup, Resolver):
         log("od:setup")
         return 0
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         var st = __await context.context().sleep_ms(2000)
         log(String("od:exit ", "slept" if st == Status.OK else "cancelled", " ", told(ending)))
         comptime if Self.raises_late:
@@ -239,7 +239,7 @@ struct Pool(AsyncCleanup, Resolver):
         log("pool:setup")
         return 7
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         var st = __await context.context().sleep_ms(20)
         log(String("pool:exit ", "slept" if st == Status.OK else "cancelled", " deadline:", context.deadline_ns() > 0, " ", told(ending)))
 
@@ -253,7 +253,7 @@ struct Slow(AsyncCleanup, Resolver):
     def resolve(self) raises -> Int:
         return 0
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         keep(context)
         var t0 = now_ns()
         var st = __await context.context().sleep_ms(2000)
@@ -271,7 +271,7 @@ struct Upstream[own_ms: Int](AsyncCleanup, Resolver):
     def resolve(self) raises -> Int:
         return 0
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         # Built by a call that doesn't raise: a raising one's result, live
         # across the wait, doesn't build (the envelope's rule 12).
         var c = context.context()

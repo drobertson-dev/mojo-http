@@ -116,7 +116,7 @@ def move_thread(tid: Int, cpus: List[Int], first: Int, count: Int = 1) -> Bool:
                 return False
             mask[cpu // 64] |= UInt64(1) << UInt64(cpu % 64)
         var rc = external_call["sched_setaffinity", c_int](c_int(tid), _CPU_WORDS * 8, mask.unsafe_ptr())
-        _ = mask^  # alive through the call (rule 8)
+        _ = mask^  # keep affinity mask alive through syscall
         return rc == 0
     else:
         return False

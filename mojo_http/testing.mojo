@@ -82,8 +82,7 @@ struct TestResponse(Movable):
 
 struct _Exchange(Movable):
     """One request on its way, and its outcome: on the heap while the
-    request's task runs (the async envelope: the task's frame holds its
-    address)."""
+    request's task runs."""
 
     var request: OutRequest
     var redirects: Int

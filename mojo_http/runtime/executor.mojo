@@ -5,7 +5,7 @@ One executor owns a set of tasks and runs them on the calling thread:
     loop:
         fire expired timers
         resume a bounded batch of ready tasks
-        if nothing is ready: wait for the next deadline (or I/O, Milestone 2)
+        if nothing is ready: wait for I/O or the next deadline
 
 The executor records the task it is resuming in `current`; awaitables use it
 to register waits. Tasks never migrate between executors.

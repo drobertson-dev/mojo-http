@@ -153,7 +153,7 @@ struct AsyncTranslate(AsyncCleanup, Resolver):
         begin()
         return 0
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         _ = __await context.context().sleep_ms(10)
         log(String("at:exit ", told(ending)))
         end()
@@ -198,7 +198,7 @@ struct Pool(AsyncCleanup, Resolver):
         begin()
         return 7
 
-    __async def cleanup(self, ref value: Int, ending: Ending, context: CleanupContext) raises:
+    __async def cleanup(self, value: Int, ending: Ending, context: CleanupContext) raises:
         _ = __await context.context().sleep_ms(20)
         log(String("pool:exit ", told(ending)))
         end()

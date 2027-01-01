@@ -50,9 +50,8 @@ there is no list of addresses the client won't go to (docs/OUTBOUND.md,
 
 Not done, on purpose: decompression, cookies, proxies, retries.
 
-Its frame holds Ints only, and each wait is the last thing in its
-statement: the work is in `@no_inline` helpers on the heap's `_Call` (the
-async envelope, docs/ASYNC-ENVELOPE.md)."""
+Awaiting functions keep compact frames (holding only the heap `_Call`
+address across suspensions); the protocol work lives in `@no_inline` helpers."""
 
 from std.ffi import c_int
 from std.memory import dealloc, Layout, ThinAllocation, unsafe_memmove
@@ -1349,10 +1348,8 @@ struct Upload(Movable):
 
     @always_inline
     __async def write_bytes(self, addr: Int, n: Int, deadline_ns: Int = -1) -> Int:
-        """`write`, of `n` bytes at an address: for a piece that is written
-        again and again in a loop (Mojo 1.2 doesn't build a `String` made
-        before a loop and read in it after an `__await`; take its address
-        and length before the loop instead)."""
+        """`write`, of `n` bytes at an address; the caller keeps the buffer
+        alive until the write finishes."""
         var call = self._call
         _upload_piece(call, addr, n, deadline_ns)
         _ = __await _run(call)
@@ -1447,7 +1444,7 @@ def _hop_next(pool: Int, hop: Int, call: Int) -> Int:
     h[].outcome = _call_finish(call)
     if not h[].outcome.is_success() or h[].left == 0:
         return 0
-    ref response = Pointer[Response, MutUntrackedOrigin](unsafe_from_address=h[].outcome._value)[]
+    ref response = h[].outcome._value.value()
     var status = response.status
     if status != 301 and status != 302 and status != 303 and status != 307 and status != 308:
         return 0
@@ -1548,9 +1545,6 @@ struct Client(ImplicitlyCopyable):
         absolute time on the monotonic clock (`perf_counter_ns()`, the
         executor's), or -1 for 30 s from now. One already past fails at
         once with ERR_TIMED_OUT."""
-        # One wait loop, its exit inside, then a single return: the shape
-        # that still builds when the caller raises right after awaiting
-        # this (the envelope's rule 6).
         var call = _call_new(self._state, request, deadline_ns)
         while True:
             var step = _call_step(call)

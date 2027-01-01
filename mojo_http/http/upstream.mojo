@@ -101,8 +101,8 @@ is out it's tried again. A request sent and lost or answered late stays a
     ...
     return __await group.forward(req, res)
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers over heap records.
+Awaiting functions keep compact frames; the proxy work lives in `@no_inline`
+helpers over heap records.
 """
 
 from std.atomic import Atomic, Ordering

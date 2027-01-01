@@ -31,8 +31,8 @@ and so is a response that has sent nothing for that long while nothing
 of the request's body went up either. A response quiet while the body is
 still moving is waited for.
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers.
+Awaiting functions keep compact frames; the relay work lives in `@no_inline`
+helpers.
 """
 
 from std.memory import dealloc, Layout, ThinAllocation

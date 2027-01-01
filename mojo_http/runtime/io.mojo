@@ -198,8 +198,7 @@ struct IoSource(Movable):
     """Write interest was registered (needed to deregister precisely)."""
     var w_done: Int
     """Bytes of the current `write_all` already sent. Operation progress lives
-    here, not in coroutine locals: awaitables carry only a status code across
-    their suspension (docs/ASYNC-ENVELOPE.md)."""
+    here so awaitable frames stay small across suspensions."""
     var next_free: Int
     var peer: Int
     """An accepted connection's peer: its IPv4 address (host order) << 16
@@ -1871,9 +1870,8 @@ def dispatch_events(io_addr: Int, n: Int, mut woken: List[WaitToken]):
 #     while code == IO_PENDING:
 #         suspend_into(slot); code = step(resumed)
 #
-# so a single Int is the only value live across the suspension. This keeps
-# every awaitable out of the Mojo 1.1.0/1.2.0 lowering bugs around state in
-# suspending loops (probes p14, r01); all progress lives in the IoSource.
+# so a single Int is the only value live across the suspension and all
+# operation progress lives in the IoSource.
 # --------------------------------------------------------------------------
 
 comptime IO_PENDING = -(1 << 60)

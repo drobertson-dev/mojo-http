@@ -1188,7 +1188,7 @@ struct Template[T: AnyType](Movable):
             var s = List[UInt8]()
             self._string(v, s, False)
             escape_html(Int(s.unsafe_ptr()), len(s), out)
-            _ = s^  # the address doesn't keep it alive (ASYNC-ENVELOPE.md, rule 8)
+            _ = s^  # keep buffer alive past Int address read
         else:
             self._string(v, out, False)
 

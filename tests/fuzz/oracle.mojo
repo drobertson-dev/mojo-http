@@ -340,7 +340,7 @@ def main() raises:
             var agree = o.is_success() == s.is_success()
             if o.is_success() and s.is_success():
                 var streamed = s.take_value()
-                ref whole = Pointer[Response, MutUntrackedOrigin](unsafe_from_address=o._value)[]
+                ref whole = o._value.value()
                 agree = whole.status == streamed.status and whole.body == streamed.body and whole.reusable == streamed.reusable
             if not agree:
                 out = String('{"error":-1,"why":"the stream and the whole response disagree"}')

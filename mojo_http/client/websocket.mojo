@@ -44,8 +44,8 @@
 
 No permessage-deflate: none is offered, so a server can't use it.
 
-The frames of the awaiting functions hold Ints only (the async envelope);
-the work is in `@no_inline` helpers over a heap record.
+Awaiting functions keep compact frames; the protocol work lives in `@no_inline`
+helpers over a heap record.
 """
 
 from std.memory import dealloc, Layout, ThinAllocation

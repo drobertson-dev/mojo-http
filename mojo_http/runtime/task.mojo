@@ -150,8 +150,8 @@ struct WaitToken(TrivialRegisterPassable):
 
 @fieldwise_init
 struct Status(Equatable, TrivialRegisterPassable, Writable):
-    """Outcome of a runtime wait. Awaitables return this instead of raising,
-    because awaited raising helpers do not compile on Mojo 1.1.0 or 1.2.0."""
+    """Outcome of a runtime wait (returned as a plain value; call `check()`
+    to raise in a raising task)."""
 
     var code: Int
 

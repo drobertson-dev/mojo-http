@@ -1014,9 +1014,7 @@ def connect(
     """Awaitable: open a TCP connection on the running executor.
 
     With `attempts > 1`, refused/reset attempts (e.g. a full listen backlog)
-    are retried after `retry_delay_ms`. Prefer this over a retry loop in the
-    caller: on Mojo 1.1.0 and 1.2.0 a struct result reassigned inside a suspending loop
-    can come back corrupted (probes/repros/r01). `host` is IPv4 (or
+    are retried after `retry_delay_ms`. `host` is IPv4 (or
     `localhost`) or IPv6 (brackets optional)."""
     var v6 = Ipv6(0, 0)
     var ip = _IPV6 if parse_ipv6(_unbracket(host), v6) else parse_ipv4(host)
